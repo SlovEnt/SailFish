@@ -135,6 +135,8 @@ export default {
     smartPatrolDesc: 'AI auto-inspect multiple servers',
     watch: 'Watches',
     watchDesc: 'See your operations overview',
+    inspectionTemplate: 'Create Inspection Template',
+    inspectionTemplateDesc: 'Generate a template from one sentence, run it on a host group in one click',
     comingSoon: 'Coming Soon',
     recentConnections: 'Recent Connections',
     viewAllSessions: 'View All Sessions',

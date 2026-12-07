@@ -196,6 +196,19 @@ const showSmartPatrol = ref(false)
 const showAwaken = ref(false)
 const showWatchPanel = ref(false)
 const showInspectionPanel = ref(false)
+/** 巡检面板打开意图：true 表示从欢迎页「创建巡检模板」进来，直接落到新建 + 自然语言生成 */
+const inspectionPanelStartCreate = ref(false)
+
+const openInspectionPanel = () => {
+  inspectionPanelStartCreate.value = false
+  showInspectionPanel.value = true
+}
+
+// 从欢迎页打开巡检面板并直接新建（聚焦自然语言输入框）
+const openInspectionCreateFromWelcome = () => {
+  inspectionPanelStartCreate.value = true
+  showInspectionPanel.value = true
+}
 const watchPanelInitialTab = ref<string | undefined>(undefined)
 const isAwakened = ref(false)
 
@@ -1771,7 +1784,7 @@ onUnmounted(() => {
             @open-contacts="terminalStore.openContacts()"
             @open-memory="terminalStore.openMemory()"
             @open-watch="openWatchesFromWelcome"
-            @open-inspection="showInspectionPanel = true"
+            @open-inspection="openInspectionPanel"
             @open-awaken="showWatchPanel = false; showAwaken = true"
             @open-connection="openConnectionSettings"
             @open-settings="openConnectionSettings"
@@ -1841,6 +1854,7 @@ onUnmounted(() => {
           @open-session-manager="openSessionManagerFromWelcome"
           @open-smart-patrol="openSmartPatrolFromWelcome"
           @open-watches="openWatchesFromWelcome"
+          @open-inspection-create="openInspectionCreateFromWelcome"
         />
         <SmartPatrolPage
           v-if="showSmartPatrol && !terminalStore.secretaryPanel"
@@ -2057,6 +2071,7 @@ onUnmounted(() => {
     <InspectionPanel
       v-if="showInspectionPanel"
       :visible="showInspectionPanel"
+      :start-create="inspectionPanelStartCreate"
       @close="showInspectionPanel = false"
     />
 

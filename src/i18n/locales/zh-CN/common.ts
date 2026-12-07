@@ -135,6 +135,8 @@ export default {
     smartPatrolDesc: 'AI 自动巡检多台服务器',
     watch: '关切',
     watchDesc: '查看运营总览与监控',
+    inspectionTemplate: '创建巡检模板',
+    inspectionTemplateDesc: '用一句话生成巡检模板，选主机组一键执行',
     comingSoon: '即将推出',
     recentConnections: '最近连接',
     viewAllSessions: '查看全部会话',

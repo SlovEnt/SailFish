@@ -5,7 +5,7 @@
  */
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Bot, SquareTerminal, Monitor, Eye, Upload, Lightbulb } from 'lucide-vue-next'
+import { Bot, SquareTerminal, Monitor, Eye, Upload, Lightbulb, ClipboardCheck } from 'lucide-vue-next'
 import { useConfigStore, type SshSession } from '../stores/config'
 import { useTerminalStore } from '../stores/terminal'
 import MatrixRain from './EasterEgg/MatrixRain.vue'
@@ -170,6 +170,7 @@ const emit = defineEmits<{
   'open-session-manager': []
   'open-smart-patrol': []
   'open-watches': []
+  'open-inspection-create': []
 }>()
 
 const openAssistant = () => {
@@ -178,6 +179,10 @@ const openAssistant = () => {
 
 const openWatches = () => {
   emit('open-watches')
+}
+
+const openInspectionCreate = () => {
+  emit('open-inspection-create')
 }
 
 const { anomalyCount: watchAnomalyCount } = useWatchAnomalyCount()
@@ -407,6 +412,17 @@ onUnmounted(() => {
             <span v-if="watchAnomalyCount > 0" class="watch-anomaly-badge">
               {{ watchAnomalyCount > 99 ? '99+' : watchAnomalyCount }}
             </span>
+          </div>
+
+          <!-- 创建巡检模板（执行走 SSH 通道，与 SSH 卡同口径显隐） -->
+          <div v-if="canShowSsh" class="action-card" @click="openInspectionCreate">
+            <div class="card-icon inspection">
+              <ClipboardCheck :size="24" :stroke-width="1.5" />
+            </div>
+            <div class="card-content">
+              <div class="card-title">{{ t('welcome.inspectionTemplate') }}</div>
+              <div class="card-desc">{{ t('welcome.inspectionTemplateDesc') }}</div>
+            </div>
           </div>
 
           <!-- 智能巡检（暂时隐藏）
@@ -855,11 +871,13 @@ onUnmounted(() => {
 .action-card:has(.card-icon.ssh) { --card-glow-color: var(--brand-ssh); }
 .action-card:has(.card-icon.patrol) { --card-glow-color: var(--brand-patrol); }
 .action-card:has(.card-icon.watch) { --card-glow-color: #f59e0b; }
+.action-card:has(.card-icon.inspection) { --card-glow-color: #2dd4bf; }
 
 .action-card:nth-child(1) { animation-delay: 0.10s; }
 .action-card:nth-child(2) { animation-delay: 0.16s; }
 .action-card:nth-child(3) { animation-delay: 0.22s; }
 .action-card:nth-child(4) { animation-delay: 0.28s; }
+.action-card:nth-child(5) { animation-delay: 0.34s; }
 
 @keyframes cardFadeIn {
   from { opacity: 0; }

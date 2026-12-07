@@ -9,7 +9,7 @@
  * 执行不走模型：复用终端通道（已有已连接标签页复用 pty，没有就建
  * 后台标签页，跑完关掉），见 stores/inspection。
  */
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X, Play, Plus, Trash2, ChevronDown, Sparkles } from 'lucide-vue-next'
 import { v4 as uuidv4 } from 'uuid'
@@ -23,7 +23,11 @@ const { t } = useI18n()
 const configStore = useConfigStore()
 const inspectionStore = useInspectionStore()
 
-const props = defineProps<{ visible: boolean }>()
+const props = defineProps<{
+  visible: boolean
+  /** 从欢迎页「创建巡检模板」进来：打开即落到新建草稿并聚焦自然语言输入框 */
+  startCreate?: boolean
+}>()
 const emit = defineEmits<{ close: [] }>()
 
 const UNGROUPED = '__ungrouped__'
@@ -38,6 +42,7 @@ const nlText = ref('')
 const nlGenerating = ref(false)
 const nlError = ref('')
 const nlNotice = ref('')
+const nlInputRef = ref<HTMLTextAreaElement | null>(null)
 
 const selectedTemplate = computed(
   () => inspectionStore.templates.find(t => t.id === selectedTemplateId.value) || null
@@ -170,10 +175,24 @@ function formatTime(ts: number): string {
   return new Date(ts).toLocaleString()
 }
 
+/** 落到新建草稿：一份未落库的空模板 + 聚焦自然语言输入框 */
+function startCreateDraft(): void {
+  const now = Date.now()
+  draft.value = { id: uuidv4(), name: '', checks: [], createdAt: now, updatedAt: now }
+  selectedTemplateId.value = null
+  selectedGroupId.value = ''
+  void nextTick(() => {
+    nlInputRef.value?.focus()
+    nlInputRef.value?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
 watch(() => props.visible, visible => {
   if (visible) {
     void inspectionStore.load().then(() => {
-      if (!selectedTemplateId.value && inspectionStore.templates.length > 0) {
+      if (props.startCreate) {
+        startCreateDraft()
+      } else if (!selectedTemplateId.value && inspectionStore.templates.length > 0) {
         selectTemplate(inspectionStore.templates[0])
       }
     })
@@ -181,7 +200,9 @@ watch(() => props.visible, visible => {
 })
 
 onMounted(() => {
-  void inspectionStore.load()
+  void inspectionStore.load().then(() => {
+    if (props.visible && props.startCreate) startCreateDraft()
+  })
 })
 </script>
 
@@ -226,6 +247,7 @@ onMounted(() => {
             <div class="nl-box">
               <div class="section-label">{{ t('inspection.nlTitle') }}</div>
               <textarea
+                ref="nlInputRef"
                 v-model="nlText"
                 class="field-input nl-input"
                 rows="4"

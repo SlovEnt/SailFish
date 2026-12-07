@@ -161,6 +161,53 @@ export function nextCompressedArchiveId(archives: Array<{ id: string }>): string
   return `ca-${max + 1}`
 }
 
+/**
+ * 后台压缩计划（快照）：回合结束时算好，摘要在回合外按它生成，
+ * 下一回合边界校验通过才换入。见 planBackgroundCompaction。
+ */
+export interface BackgroundCompactionPlan {
+  /** 快照时的完整消息（深拷贝）；摘要只针对这份生成，换入校验也以它为准 */
+  snapshotMessages: AiMessage[]
+  /** 保留最近几轮（写小结前已定，与回合内路径同一口径） */
+  keepRecent: number
+  /** 归档范围（快照坐标系，toCompress 取自快照本身） */
+  range: { lastUserIndex: number; toCompress: AiMessage[] }
+  /** B2 瘦身范围（快照坐标系） */
+  archiveRange: { fromIndex: number; toIndex: number }
+  /** 增量小结锚点（C2）；null 走全量 */
+  incremental: { previousSummary: string; archiveId: string; segmentStart: number } | null
+  /** 快照正文总字符数（日志用） */
+  snapshotChars: number
+}
+
+/** 后台压缩换入的结果：applied 已换入；stale 前缀已变、结果作废；noop 当前结构不可压缩 */
+export type BackgroundCompactionApply =
+  | { status: 'applied'; result: CompressResult }
+  | { status: 'stale' }
+  | { status: 'noop' }
+
+/** 消息比对指纹：剥掉跨回合不稳定的缓存断点标记，其余逐字比对 */
+function messageFingerprint(msg: AiMessage): string {
+  return JSON.stringify(msg, (key, value) => (key === '_cacheBreakpoint' ? undefined : value))
+}
+
+/**
+ * 当前历史是否仍以快照为前缀：长度不得短于快照，快照覆盖范围内逐条一致。
+ * 第 0 条 system 只验角色——下一回合的 system prompt 是重新生成的，文本可能不同，
+ * 但它不在摘要覆盖范围内（doCompress 会从当前历史里重新取 system）。
+ */
+export function backgroundSnapshotMatches(current: AiMessage[], snapshot: AiMessage[]): boolean {
+  if (current.length < snapshot.length) return false
+  for (let i = 0; i < snapshot.length; i++) {
+    if (i === 0 && snapshot[0].role === 'system') {
+      if (current[0].role !== 'system') return false
+      continue
+    }
+    if (messageFingerprint(current[i]) !== messageFingerprint(snapshot[i])) return false
+  }
+  return true
+}
+
 /** 压缩结果(供 compress_context 工具回报给 AI)。 */
 export interface CompressResult {
   beforeTokens: number
@@ -856,6 +903,110 @@ export class ContextWindowManager {
       log.warn(`Proactive compress stalled: only freed ${result.freedTokens} tokens, disabling further attempts this task`)
     }
     return result
+  }
+
+  /**
+   * 后台压缩的计划（快照）：回合结束时按当时的历史算好「压哪段、留几轮」，
+   * 并把完整消息深拷贝下来。摘要随后在回合循环之外针对这份快照生成，
+   * 下一回合边界再校验、换入——生成期间历史怎么长都不会让计划与实际错位。
+   *
+   * 规划口径与回合内主动压缩（compressByHandoff）完全一致：同一套范围计算、
+   * 同一个最小范围下限、同一个保留轮数决策、同一条增量小结（C2）锚点判定。
+   * 返回 null 的情形也一致：已判定压不动、没有可压缩范围、范围太小。
+   */
+  planBackgroundCompaction(run: AgentRun): BackgroundCompactionPlan | null {
+    if (this._proactiveCompressStalled) return null
+    const range = this.findCompressibleRange(run, 2)
+    if (!range) return null
+    const minRange = this.deps.minProactiveRangeTokens ?? ContextWindowManager.MIN_PROACTIVE_RANGE_TOKENS
+    const rangeTokens = this.measureMessages(
+      run,
+      range.lastUserIndex + 1,
+      range.lastUserIndex + 1 + range.toCompress.length
+    )
+    if (rangeTokens < minRange) {
+      log.info(`Background compaction skipped: compressible range too small (~${rangeTokens} tokens < ${minRange})`)
+      return null
+    }
+    const keepRecent = this.decideKeepRecent(run, range)
+    const effectiveRange = keepRecent === 2 ? range : this.findCompressibleRange(run, keepRecent)
+    if (!effectiveRange) return null
+
+    const snapshotMessages = JSON.parse(JSON.stringify(run.messages)) as AiMessage[]
+    // 归档范围换算到快照坐标系：下标与原 run 一致（深拷贝不变序），但对象取快照里的，
+    // 保证「摘要覆盖的消息」与「换入时归档的消息」是同一批内容
+    const snapshotRange = {
+      lastUserIndex: effectiveRange.lastUserIndex,
+      toCompress: snapshotMessages.slice(
+        effectiveRange.lastUserIndex + 1,
+        effectiveRange.lastUserIndex + 1 + effectiveRange.toCompress.length
+      )
+    }
+    const snapshotChars = snapshotMessages.reduce((n, m) => n + (m.content?.length ?? 0), 0)
+    log.info(
+      `Background compaction snapshot taken: ${snapshotMessages.length} messages, ${snapshotChars} chars, ` +
+      `keepRecent ${keepRecent}, archive ${snapshotRange.toCompress.length} messages`
+    )
+    return {
+      snapshotMessages,
+      keepRecent,
+      range: snapshotRange,
+      archiveRange: {
+        fromIndex: effectiveRange.lastUserIndex + 1,
+        toIndex: effectiveRange.lastUserIndex + 1 + effectiveRange.toCompress.length
+      },
+      incremental: this.planIncrementalSummary(run, effectiveRange),
+      snapshotChars
+    }
+  }
+
+  /**
+   * 按计划生成小结：走的还是 buildProactiveSummary 同一条路（增量锚点、B2 瘦身、
+   * 固定模板兜底都在实现方那边），输入换成计划里的快照。摘要失败/不可用时
+   * buildProactiveSummary 自行回退模板，不会抛——真抛出来由调用方按失败处理。
+   */
+  async generateBackgroundSummary(plan: BackgroundCompactionPlan): Promise<string> {
+    return this.buildProactiveSummary(
+      plan.snapshotMessages,
+      plan.keepRecent,
+      undefined,
+      plan.archiveRange,
+      plan.incremental
+    )
+  }
+
+  /**
+   * 把后台小结换进当前历史。换入前逐条校验：当前历史的前缀（快照覆盖的长度内）
+   * 必须与快照一致——快照之后只许追加，不许改动或截断。对不上就丢弃这次结果
+   * （stale），旧历史照用，绝不硬套一份对不上的摘要。
+   *
+   * 校验通过后走与回合内压缩完全相同的 compressWithRange：产物就是一条既有
+   * 格式的小结消息 + 一条归档，下游（组装、落盘、S5 老化）无感知差异。
+   */
+  applyBackgroundCompaction(
+    run: AgentRun,
+    plan: BackgroundCompactionPlan,
+    summary: string
+  ): BackgroundCompactionApply {
+    if (!backgroundSnapshotMatches(run.messages, plan.snapshotMessages)) {
+      log.info(
+        `Background compaction discarded-stale: history prefix changed since snapshot ` +
+        `(snapshot ${plan.snapshotMessages.length} messages, current ${run.messages.length})`
+      )
+      return { status: 'stale' }
+    }
+    const result = this.compressWithRange(run, summary, plan.keepRecent, plan.range)
+    if (!result) return { status: 'noop' }
+    this._enabled = true
+    if (result.freedTokens < ContextWindowManager.MIN_EFFECTIVE_FREED_TOKENS) {
+      this._proactiveCompressStalled = true
+      log.warn(`Background compaction stalled: only freed ${result.freedTokens} tokens, disabling further attempts this task`)
+    }
+    log.info(
+      `Background compaction swapped: freed ${result.freedTokens} tokens, kept recent ${result.keepRecent} rounds ` +
+      `(archive ${result.archiveId})`
+    )
+    return { status: 'applied', result }
   }
 
   /**

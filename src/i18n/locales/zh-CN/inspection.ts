@@ -17,6 +17,12 @@ export default {
     presetSelect: '选择一套预置模板',
     presetLoad: '载入为草稿',
     presetLoaded: '预置模板已载入草稿，请核对后点保存。',
+    trialTitle: '在一台主机试跑',
+    trialSelectHost: '选择一台主机',
+    trialRun: '试跑',
+    trialRunning: '试跑中…',
+    trialHint: '只在这一台上跑当前草稿：不保存、不进轮次、不参与差异对比。',
+    trialResultTitle: '试跑结果 · {name}',
     presets: {
       system: {
         name: '系统综合巡检',

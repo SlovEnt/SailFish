@@ -309,6 +309,18 @@ export const useInspectionStore = defineStore('inspection', () => {
     }
   }
 
+  /**
+   * 草稿单机试跑：只在指定的一台会话上把检查项跑一遍，结果只回给面板。
+   * 与 runInspection 明确分开——不存轮次快照、不更新 currentRun/lastDiff、
+   * 不参与差异对比；执行通道仍复用 runOnSession 的终端机制。
+   */
+  async function trialRun(template: InspectionTemplate, session: SshSession): Promise<InspectionHostResult | null> {
+    if (template.checks.length === 0) return null
+    const terminalStore = useTerminalStore()
+    cancelRequested.value = false
+    return runOnSession(terminalStore, template, session)
+  }
+
   function requestCancel(): void {
     cancelRequested.value = true
   }
@@ -333,6 +345,7 @@ export const useInspectionStore = defineStore('inspection', () => {
     sessionsOfGroup,
     sessionGroupName,
     runInspection,
+    trialRun,
     requestCancel,
   }
 })

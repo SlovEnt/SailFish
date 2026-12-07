@@ -17,6 +17,12 @@ export default {
     presetSelect: 'Choose a preset template',
     presetLoad: 'Load as draft',
     presetLoaded: 'Preset loaded as a draft. Review it, then save.',
+    trialTitle: 'Trial run on one host',
+    trialSelectHost: 'Choose a host',
+    trialRun: 'Trial run',
+    trialRunning: 'Running…',
+    trialHint: 'Runs the current draft on this one host only: nothing is saved, no round is recorded, no diff is computed.',
+    trialResultTitle: 'Trial result · {name}',
     presets: {
       system: {
         name: 'System Overview',

@@ -18,7 +18,7 @@ import { useInspectionStore } from '../stores/inspection'
 import { inspectionOutputExcerpt, summarizeInspectionRun } from '../utils/inspection'
 import { buildInspectionNlMessages, parseInspectionDraft } from '../utils/inspection-nl'
 import { INSPECTION_PRESETS } from '../utils/inspection-presets'
-import type { InspectionTemplate, InspectionCheck } from '../utils/inspection'
+import type { InspectionTemplate, InspectionCheck, InspectionHostResult } from '../utils/inspection'
 
 const { t } = useI18n()
 const configStore = useConfigStore()
@@ -48,6 +48,39 @@ const nlInputRef = ref<HTMLTextAreaElement | null>(null)
 const presetKey = ref('')
 const selectedPreset = computed(() => INSPECTION_PRESETS.find(p => p.key === presetKey.value) || null)
 
+const trialSessionId = ref('')
+const trialRunning = ref(false)
+const trialResult = ref<InspectionHostResult | null>(null)
+const trialExpanded = ref(new Set<string>())
+
+function resetTrial(): void {
+  trialResult.value = null
+  trialExpanded.value = new Set()
+}
+
+async function runTrial(): Promise<void> {
+  if (!draft.value || trialRunning.value) return
+  const session = configStore.sshSessions.find(s => s.id === trialSessionId.value)
+  if (!session) return
+  trialRunning.value = true
+  resetTrial()
+  try {
+    trialResult.value = await inspectionStore.trialRun(
+      JSON.parse(JSON.stringify(draft.value)) as InspectionTemplate,
+      session
+    )
+  } finally {
+    trialRunning.value = false
+  }
+}
+
+function toggleTrialOutput(key: string): void {
+  const next = new Set(trialExpanded.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  trialExpanded.value = next
+}
+
 /** 从预置模板载入一份草稿：与自然语言生成同一口径，不落库、保存才入库 */
 function loadPresetDraft(): void {
   const preset = selectedPreset.value
@@ -71,6 +104,7 @@ function loadPresetDraft(): void {
   selectedGroupId.value = ''
   nlError.value = ''
   nlNotice.value = t('inspection.presetLoaded')
+  resetTrial()
 }
 
 const selectedTemplate = computed(
@@ -98,6 +132,7 @@ function selectTemplate(template: InspectionTemplate): void {
   selectedTemplateId.value = template.id
   draft.value = JSON.parse(JSON.stringify(template))
   selectedGroupId.value = template.hostGroupId || ''
+  resetTrial()
 }
 
 function newTemplate(): void {
@@ -142,6 +177,7 @@ async function generateDraftFromNl(): Promise<void> {
     }
     selectedTemplateId.value = null
     selectedGroupId.value = ''
+    resetTrial()
     nlNotice.value = parsed.droppedCount > 0
       ? `${t('inspection.nlGenerated')} ${t('inspection.nlDropped', { count: parsed.droppedCount })}`
       : t('inspection.nlGenerated')
@@ -210,6 +246,7 @@ function startCreateDraft(): void {
   draft.value = { id: uuidv4(), name: '', checks: [], createdAt: now, updatedAt: now }
   selectedTemplateId.value = null
   selectedGroupId.value = ''
+  resetTrial()
   void nextTick(() => {
     nlInputRef.value?.focus()
     nlInputRef.value?.scrollIntoView({ block: 'nearest' })
@@ -378,6 +415,41 @@ onMounted(() => {
             </div>
             <div v-else-if="selectedGroupId && sessionsInSelectedGroup.length === 0" class="empty-hint">
               {{ t('inspection.noSessionsInGroup') }}
+            </div>
+
+            <!-- 草稿单机试跑：只活在面板状态里，不落库、不进轮次 -->
+            <div class="trial-box">
+              <div class="section-label">{{ t('inspection.trialTitle') }}</div>
+              <div class="trial-row">
+                <select v-model="trialSessionId" class="field-input trial-select">
+                  <option value="" disabled>{{ t('inspection.trialSelectHost') }}</option>
+                  <option v-for="session in configStore.sshSessions" :key="session.id" :value="session.id">
+                    {{ session.name }} · {{ session.host }}
+                  </option>
+                </select>
+                <button
+                  class="add-btn"
+                  :disabled="trialRunning || inspectionStore.isRunning || draft.checks.length === 0 || !trialSessionId"
+                  @click="runTrial"
+                >
+                  <Play :size="14" />
+                  {{ trialRunning ? t('inspection.trialRunning') : t('inspection.trialRun') }}
+                </button>
+              </div>
+              <div class="nl-hint">{{ t('inspection.trialHint') }}</div>
+              <div v-if="trialResult" class="trial-results">
+                <div class="section-label">{{ t('inspection.trialResultTitle', { name: trialResult.sessionName }) }}</div>
+                <div v-for="result in trialResult.results" :key="result.checkId" class="result-row">
+                  <span class="status-chip" :class="result.status">{{ t(`inspection.${result.status}`) }}</span>
+                  <span class="result-name">{{ result.checkName }}</span>
+                  <span class="result-excerpt">{{ inspectionOutputExcerpt(result.output) }}</span>
+                  <button class="expand-btn" @click="toggleTrialOutput(result.checkId)">
+                    <ChevronDown :size="14" :class="{ open: trialExpanded.has(result.checkId) }" />
+                  </button>
+                  <div v-if="result.error" class="trial-error">{{ result.error }}</div>
+                  <pre v-if="trialExpanded.has(result.checkId)" class="result-output">{{ result.output }}</pre>
+                </div>
+              </div>
             </div>
           </div>
           <div v-else class="template-editor empty-hint">{{ t('inspection.noTemplates') }}</div>
@@ -722,6 +794,38 @@ onMounted(() => {
   font-size: 12px;
   color: #f56565;
   line-height: 1.5;
+  word-break: break-all;
+}
+
+.trial-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-color, #404040);
+}
+
+.trial-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.trial-select {
+  flex: 1;
+}
+
+.trial-results {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.trial-error {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: #f56565;
   word-break: break-all;
 }
 

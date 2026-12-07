@@ -174,6 +174,142 @@ export function sortInspectionDiff(items: InspectionDiffItem[]): InspectionDiffI
   })
 }
 
+const REPORT_STATUS_LABELS: Record<InspectionStatus, string> = {
+  pass: '通过',
+  fail: '异常',
+  error: '执行失败',
+  skipped: '已跳过',
+}
+
+const REPORT_DIFF_KIND_LABELS: Record<Exclude<InspectionDiffKind, 'unchanged'>, string> = {
+  added: '新增',
+  removed: '消失',
+  'status-changed': '状态变化',
+  'output-changed': '输出变化',
+}
+
+function reportTableCell(text: string): string {
+  return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+}
+
+export interface InspectionReportOptions {
+  /** 首次执行（基线轮）：没有上一轮可对比，报告措辞相应调整 */
+  isBaseline?: boolean
+}
+
+/**
+ * 把一轮巡检结果生成 Markdown 报告：标题与概览、变化与异常清单
+ * （置顶）、全量结果表、异常与变化项的完整输出（附后）。
+ * 输出文本直接用快照里已截断的口径（单项 ≤4000 字），不再二次加工。
+ */
+export function buildInspectionReport(
+  template: InspectionTemplate,
+  run: InspectionRun,
+  diff: InspectionDiffItem[],
+  options: InspectionReportOptions = {}
+): string {
+  const isBaseline = options.isBaseline === true
+  const summary = summarizeInspectionRun(run, diff.length)
+  const lines: string[] = []
+
+  lines.push(`# 巡检报告 · ${run.templateName || template.name}`)
+  lines.push('')
+  lines.push(`- 执行时间：${new Date(run.finishedAt).toLocaleString('zh-CN')}`)
+  lines.push(
+    `- 主机 ${summary.hostCount} 台 · 检查 ${summary.total} 项：通过 ${summary.pass} / 异常 ${summary.fail} / 执行失败 ${summary.error} / 已跳过 ${summary.total - summary.pass - summary.fail - summary.error}`
+  )
+  if (isBaseline) {
+    lines.push('- 与上一轮对比：首次执行，已存为基线，下轮起对比变化')
+  } else if (diff.length > 0) {
+    lines.push(`- 与上一轮对比：${diff.length} 处变化`)
+  } else {
+    lines.push('- 与上一轮对比：无变化')
+  }
+  lines.push('')
+
+  // 变化与异常清单（置顶）：差异项 + 不在差异里的异常/失败项（去重）
+  const sortedDiff = sortInspectionDiff(diff)
+  const diffKeys = new Set(sortedDiff.map(d => diffKey(d.sessionId, d.checkId)))
+  const anomalies: Array<{ host: InspectionHostResult; result: InspectionCheckResult }> = []
+  for (const host of run.hosts) {
+    for (const result of host.results) {
+      if ((result.status === 'fail' || result.status === 'error') && !diffKeys.has(diffKey(host.sessionId, result.checkId))) {
+        anomalies.push({ host, result })
+      }
+    }
+  }
+  lines.push('## 变化与异常')
+  lines.push('')
+  if (isBaseline) {
+    lines.push('本轮为基线轮，无上一轮可对比；以下只列本轮异常项。')
+    lines.push('')
+  }
+  if (sortedDiff.length === 0 && anomalies.length === 0) {
+    lines.push(isBaseline ? '本轮全部通过，无异常。' : '本轮无变化、无异常。')
+    lines.push('')
+  }
+  for (const item of sortedDiff) {
+    const kind = item.kind === 'unchanged' ? '' : REPORT_DIFF_KIND_LABELS[item.kind]
+    const status = item.nextStatus ? REPORT_STATUS_LABELS[item.nextStatus] : ''
+    lines.push(`- 【${status}】${item.sessionName} · ${item.checkName}${kind ? `（${kind}）` : ''}`)
+    if (item.prevExcerpt) lines.push(`  - 上次：${item.prevExcerpt}`)
+    if (item.nextExcerpt) lines.push(`  - 本次：${item.nextExcerpt}`)
+  }
+  for (const { host, result } of anomalies) {
+    lines.push(`- 【${REPORT_STATUS_LABELS[result.status]}】${host.sessionName} · ${result.checkName}`)
+    const excerpt = inspectionOutputExcerpt(result.output)
+    if (excerpt) lines.push(`  - 本次：${excerpt}`)
+    if (result.error) lines.push(`  - 错误：${result.error}`)
+  }
+  if (sortedDiff.length > 0 || anomalies.length > 0) lines.push('')
+
+  // 全量结果表
+  lines.push('## 全量结果')
+  for (const host of run.hosts) {
+    lines.push('')
+    lines.push(`### ${host.sessionName} · ${host.host}`)
+    lines.push('')
+    lines.push('| 检查项 | 状态 | 输出摘要 |')
+    lines.push('| --- | --- | --- |')
+    for (const result of host.results) {
+      const excerpt = inspectionOutputExcerpt(result.output) || (result.error ? result.error : '')
+      lines.push(`| ${reportTableCell(result.checkName)} | ${REPORT_STATUS_LABELS[result.status]} | ${reportTableCell(excerpt)} |`)
+    }
+  }
+  lines.push('')
+
+  // 附录：异常与变化项的完整输出（快照口径，已截断）
+  const detailKeys = new Set<string>([
+    ...sortedDiff.map(d => diffKey(d.sessionId, d.checkId)),
+    ...anomalies.map(a => diffKey(a.host.sessionId, a.result.checkId)),
+  ])
+  const details: Array<{ host: InspectionHostResult; result: InspectionCheckResult }> = []
+  for (const host of run.hosts) {
+    for (const result of host.results) {
+      if (detailKeys.has(diffKey(host.sessionId, result.checkId)) && (result.output || result.error)) {
+        details.push({ host, result })
+      }
+    }
+  }
+  if (details.length > 0) {
+    lines.push('## 输出详情（异常与变化项）')
+    for (const { host, result } of details) {
+      lines.push('')
+      lines.push(`### ${host.sessionName} · ${result.checkName}（${REPORT_STATUS_LABELS[result.status]}）`)
+      lines.push('')
+      if (result.error) lines.push(`错误：${result.error}`)
+      if (result.output) {
+        lines.push('```text')
+        lines.push(result.output)
+        lines.push('```')
+      }
+    }
+    lines.push('')
+  }
+
+  return lines.join('\n')
+}
+
 export interface InspectionRunSummary {
   total: number
   pass: number

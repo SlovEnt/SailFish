@@ -6,8 +6,10 @@ import {
   summarizeInspectionRun,
   truncateInspectionOutput,
   inspectionOutputExcerpt,
+  buildInspectionReport,
   type InspectionRun,
   type InspectionCheck,
+  type InspectionTemplate,
 } from './inspection'
 
 const check: InspectionCheck = {
@@ -131,5 +133,80 @@ describe('truncateInspectionOutput / excerpt', () => {
   })
   it('摘要取首个非空行', () => {
     expect(inspectionOutputExcerpt('\n  \nfirst line\nsecond')).toBe('first line')
+  })
+})
+
+describe('buildInspectionReport', () => {
+  const tpl: InspectionTemplate = {
+    id: 't1',
+    name: '盘前巡检',
+    checks: [check],
+    createdAt: 1,
+    updatedAt: 1,
+  }
+
+  it('基线轮：报告写明首次基线措辞，无异常时明说全部通过', () => {
+    const r = run([
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'pass', output: '/dev/sda1 50% /' },
+    ])
+    const md = buildInspectionReport(tpl, r, [], { isBaseline: true })
+    expect(md).toContain('# 巡检报告 · 盘前巡检')
+    expect(md).toContain('首次执行，已存为基线')
+    expect(md).toContain('本轮全部通过，无异常')
+    expect(md).toContain('| 磁盘 | 通过 |')
+    expect(md).not.toContain('## 输出详情')
+  })
+
+  it('基线轮含异常：异常项进置顶清单并附完整输出', () => {
+    const r = run([
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'fail', output: '/dev/sda1 100% /' },
+    ])
+    const md = buildInspectionReport(tpl, r, [], { isBaseline: true })
+    expect(md).toContain('以下只列本轮异常项')
+    expect(md).toContain('【异常】主机1 · 磁盘')
+    expect(md).toContain('## 输出详情（异常与变化项）')
+    expect(md).toContain('/dev/sda1 100% /')
+  })
+
+  it('全正常无变化轮：写明无变化无异常', () => {
+    const r = run([
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'pass', output: 'ok' },
+    ])
+    const md = buildInspectionReport(tpl, r, [])
+    expect(md).toContain('与上一轮对比：无变化')
+    expect(md).toContain('本轮无变化、无异常')
+  })
+
+  it('含状态翻转与输出变化：变化置顶、含上次/本此次摘要，异常不重复列', () => {
+    const prev = run([
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'pass', output: 'v1', checkId: 'c1', checkName: '甲' },
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'pass', output: 'same', checkId: 'c2', checkName: '乙' },
+    ])
+    const next = run([
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'fail', output: 'v2', checkId: 'c1', checkName: '甲' },
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'pass', output: 'changed', checkId: 'c2', checkName: '乙' },
+    ])
+    const diff = sortInspectionDiff(diffInspectionRuns(prev, next))
+    const md = buildInspectionReport(tpl, next, diff)
+    expect(md).toContain('2 处变化')
+    expect(md).toContain('【异常】主机1 · 甲（状态变化）')
+    expect(md).toContain('上次：v1')
+    expect(md).toContain('本次：v2')
+    expect(md).toContain('（输出变化）')
+    // 甲已在差异清单里，异常清单不得重复出现同一条
+    expect(md.match(/【异常】主机1 · 甲/g)).toHaveLength(1)
+    // 全量表与附录都在
+    expect(md).toContain('| 乙 | 通过 | changed |')
+    expect(md).toContain('## 输出详情（异常与变化项）')
+  })
+
+  it('输出沿用快照截断口径：截断标记原样进附录', () => {
+    const truncated = truncateInspectionOutput('x'.repeat(5000))
+    const r = run([
+      { sessionId: 's1', sessionName: '主机1', host: '10.0.10.2', status: 'fail', output: truncated },
+    ])
+    const md = buildInspectionReport(tpl, r, [], { isBaseline: true })
+    expect(md).toContain('输出过长，已截断，共 5000 字')
+    expect(md).toContain(truncated)
   })
 })

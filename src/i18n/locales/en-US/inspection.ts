@@ -23,6 +23,9 @@ export default {
     trialRunning: 'Running…',
     trialHint: 'Runs the current draft on this one host only: nothing is saved, no round is recorded, no diff is computed.',
     trialResultTitle: 'Trial result · {name}',
+    copyReport: 'Copy report',
+    reportCopied: 'Report copied',
+    downloadReport: 'Export report (.md)',
     presets: {
       system: {
         name: 'System Overview',

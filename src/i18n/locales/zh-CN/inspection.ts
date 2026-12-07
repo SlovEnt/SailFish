@@ -23,6 +23,9 @@ export default {
     trialRunning: '试跑中…',
     trialHint: '只在这一台上跑当前草稿：不保存、不进轮次、不参与差异对比。',
     trialResultTitle: '试跑结果 · {name}',
+    copyReport: '复制报告',
+    reportCopied: '报告已复制',
+    downloadReport: '导出报告 (.md)',
     presets: {
       system: {
         name: '系统综合巡检',

@@ -15,7 +15,7 @@ import { X, Play, Plus, Trash2, ChevronDown, Sparkles } from 'lucide-vue-next'
 import { v4 as uuidv4 } from 'uuid'
 import { useConfigStore } from '../stores/config'
 import { useInspectionStore } from '../stores/inspection'
-import { inspectionOutputExcerpt, summarizeInspectionRun } from '../utils/inspection'
+import { inspectionOutputExcerpt, summarizeInspectionRun, buildInspectionReport } from '../utils/inspection'
 import { buildInspectionNlMessages, parseInspectionDraft } from '../utils/inspection-nl'
 import { INSPECTION_PRESETS } from '../utils/inspection-presets'
 import type { InspectionTemplate, InspectionCheck, InspectionHostResult } from '../utils/inspection'
@@ -223,6 +223,55 @@ async function run(): Promise<void> {
   showAllResults.value = false
   expandedOutputs.value = new Set()
   await inspectionStore.runInspection(template, sessionsInSelectedGroup.value)
+}
+
+const reportCopied = ref(false)
+
+function currentReportMarkdown(): string | null {
+  const runResult = inspectionStore.currentRun
+  if (!runResult) return null
+  const tpl: InspectionTemplate = selectedTemplate.value || draft.value || {
+    id: runResult.templateId,
+    name: runResult.templateName,
+    checks: [],
+    createdAt: 0,
+    updatedAt: 0,
+  }
+  return buildInspectionReport(tpl, runResult, inspectionStore.lastDiff, {
+    isBaseline: inspectionStore.lastIsBaseline,
+  })
+}
+
+async function copyReport(): Promise<void> {
+  const md = currentReportMarkdown()
+  if (!md) return
+  try {
+    await navigator.clipboard.writeText(md)
+    reportCopied.value = true
+    setTimeout(() => { reportCopied.value = false }, 2000)
+  } catch {
+    // 剪贴板不可用时静默：用户还可以走下载
+  }
+}
+
+function downloadReport(): void {
+  const md = currentReportMarkdown()
+  const runResult = inspectionStore.currentRun
+  if (!md || !runResult) return
+  const stamp = new Date(runResult.finishedAt)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const datePart = `${stamp.getFullYear()}${pad(stamp.getMonth() + 1)}${pad(stamp.getDate())}-${pad(stamp.getHours())}${pad(stamp.getMinutes())}`
+  const safeName = (runResult.templateName || 'inspection').replace(/[\\/:*?"<>|]/g, '_')
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${safeName}-${datePart}.md`
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function toggleOutput(key: string): void {
@@ -465,6 +514,12 @@ onMounted(() => {
             <span v-else class="changed-tag">{{ t('inspection.changed', { count: inspectionStore.lastDiff.length }) }}</span>
             <button v-if="!inspectionStore.lastIsBaseline && inspectionStore.lastDiff.length > 0" class="toggle-btn" @click="showAllResults = !showAllResults">
               {{ showAllResults ? t('inspection.hideAll') : t('inspection.showAll') }}
+            </button>
+            <button class="toggle-btn" @click="copyReport">
+              {{ reportCopied ? t('inspection.reportCopied') : t('inspection.copyReport') }}
+            </button>
+            <button class="toggle-btn" @click="downloadReport">
+              {{ t('inspection.downloadReport') }}
             </button>
           </div>
 

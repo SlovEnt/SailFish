@@ -102,6 +102,14 @@ export const useInspectionStore = defineStore('inspection', () => {
     return template
   }
 
+  /** 把一份外部构造的模板（如自然语言生成的草稿）正式落库 */
+  function addTemplate(template: InspectionTemplate): InspectionTemplate {
+    const stored: InspectionTemplate = { ...template, updatedAt: Date.now() }
+    templates.value.push(stored)
+    void saveTemplates()
+    return stored
+  }
+
   function updateTemplate(template: InspectionTemplate): void {
     const index = templates.value.findIndex(t => t.id === template.id)
     if (index === -1) return
@@ -318,6 +326,7 @@ export const useInspectionStore = defineStore('inspection', () => {
     isRunning,
     load,
     createTemplate,
+    addTemplate,
     updateTemplate,
     deleteTemplate,
     runsOfTemplate,

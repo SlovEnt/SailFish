@@ -11,11 +11,12 @@
  */
 import { ref, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { X, Play, Plus, Trash2, ChevronDown } from 'lucide-vue-next'
+import { X, Play, Plus, Trash2, ChevronDown, Sparkles } from 'lucide-vue-next'
 import { v4 as uuidv4 } from 'uuid'
 import { useConfigStore } from '../stores/config'
 import { useInspectionStore } from '../stores/inspection'
 import { inspectionOutputExcerpt, summarizeInspectionRun } from '../utils/inspection'
+import { buildInspectionNlMessages, parseInspectionDraft } from '../utils/inspection-nl'
 import type { InspectionTemplate, InspectionCheck } from '../utils/inspection'
 
 const { t } = useI18n()
@@ -32,6 +33,11 @@ const draft = ref<InspectionTemplate | null>(null)
 const selectedGroupId = ref<string>('')
 const showAllResults = ref(false)
 const expandedOutputs = ref(new Set<string>())
+
+const nlText = ref('')
+const nlGenerating = ref(false)
+const nlError = ref('')
+const nlNotice = ref('')
 
 const selectedTemplate = computed(
   () => inspectionStore.templates.find(t => t.id === selectedTemplateId.value) || null
@@ -69,8 +75,49 @@ function saveDraft(): void {
   if (!draft.value) return
   draft.value.name = draft.value.name.trim() || t('inspection.templateNamePlaceholder')
   draft.value.hostGroupId = selectedGroupId.value || undefined
-  inspectionStore.updateTemplate(draft.value)
-  selectTemplate(draft.value)
+  // 已落库的模板走更新；还没落库的草稿（如自然语言生成的）点保存才正式入库
+  if (inspectionStore.templates.some(t => t.id === draft.value!.id)) {
+    inspectionStore.updateTemplate(draft.value)
+    selectTemplate(draft.value)
+  } else {
+    const stored = inspectionStore.addTemplate(JSON.parse(JSON.stringify(draft.value)))
+    selectTemplate(stored)
+  }
+}
+
+/**
+ * 自然语言建模板：把用户一句话发给当前模型一次性翻译成模板草稿。
+ * 草稿只进编辑区，不落库、不执行任何命令；用户核对后点保存才入库。
+ */
+async function generateDraftFromNl(): Promise<void> {
+  const description = nlText.value.trim()
+  if (!description || nlGenerating.value) return
+  nlGenerating.value = true
+  nlError.value = ''
+  nlNotice.value = ''
+  try {
+    const reply = await window.electronAPI.ai.chat(buildInspectionNlMessages(description))
+    const parsed = parseInspectionDraft(reply, () => uuidv4())
+    const now = Date.now()
+    draft.value = {
+      id: uuidv4(),
+      name: parsed.name,
+      checks: parsed.checks,
+      createdAt: now,
+      updatedAt: now,
+    }
+    selectedTemplateId.value = null
+    selectedGroupId.value = ''
+    nlNotice.value = parsed.droppedCount > 0
+      ? `${t('inspection.nlGenerated')} ${t('inspection.nlDropped', { count: parsed.droppedCount })}`
+      : t('inspection.nlGenerated')
+  } catch (err) {
+    nlError.value = t('inspection.nlError', {
+      msg: err instanceof Error ? err.message : String(err),
+    })
+  } finally {
+    nlGenerating.value = false
+  }
 }
 
 function deleteTemplate(template: InspectionTemplate): void {
@@ -175,6 +222,27 @@ onMounted(() => {
             <button class="add-btn" @click="newTemplate">
               <Plus :size="14" /> {{ t('inspection.newTemplate') }}
             </button>
+
+            <div class="nl-box">
+              <div class="section-label">{{ t('inspection.nlTitle') }}</div>
+              <textarea
+                v-model="nlText"
+                class="field-input nl-input"
+                rows="4"
+                :placeholder="t('inspection.nlPlaceholder')"
+              />
+              <button
+                class="add-btn"
+                :disabled="nlGenerating || !nlText.trim()"
+                @click="generateDraftFromNl"
+              >
+                <Sparkles :size="14" />
+                {{ nlGenerating ? t('inspection.nlGenerating') : t('inspection.nlGenerate') }}
+              </button>
+              <div class="nl-hint">{{ t('inspection.nlHint') }}</div>
+              <div v-if="nlNotice" class="nl-notice">{{ nlNotice }}</div>
+              <div v-if="nlError" class="nl-error">{{ nlError }}</div>
+            </div>
           </div>
 
           <!-- 模板编辑 + 执行 -->
@@ -549,6 +617,45 @@ onMounted(() => {
   gap: 6px;
   font-size: 12px;
   color: var(--text-secondary, #a0a0a0);
+}
+
+.nl-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-color, #404040);
+}
+
+.nl-input {
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.5;
+}
+
+.nl-box .add-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.nl-hint {
+  font-size: 11px;
+  color: var(--text-muted, #888);
+  line-height: 1.5;
+}
+
+.nl-notice {
+  font-size: 12px;
+  color: #48bb78;
+  line-height: 1.5;
+}
+
+.nl-error {
+  font-size: 12px;
+  color: #f56565;
+  line-height: 1.5;
+  word-break: break-all;
 }
 
 .run-bar {

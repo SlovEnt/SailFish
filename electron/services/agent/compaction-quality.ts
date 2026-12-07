@@ -104,7 +104,8 @@ export function parseStructuredSummary(text: string): Record<SummarySectionKey, 
     buf.length = 0
   }
   for (const line of lines) {
-    const m = /^##\s*(.+?)\s*$/.exec(line)
+    // 只认恰好二级的标题行（### 子标题是正文的一部分，不切段）
+    const m = /^##(?!#)\s*(.+?)\s*$/.exec(line)
     const key = m ? TITLE_TO_KEY.get(m[1]) : undefined
     if (key) {
       flush()
@@ -120,7 +121,7 @@ export function parseStructuredSummary(text: string): Record<SummarySectionKey, 
 /** 文本里是否至少认得出一段结构化标题。 */
 export function hasStructuredSections(text: string): boolean {
   return text.split('\n').some(line => {
-    const m = /^##\s*(.+?)\s*$/.exec(line)
+    const m = /^##(?!#)\s*(.+?)\s*$/.exec(line)
     return m ? TITLE_TO_KEY.has(m[1]) : false
   })
 }
@@ -287,12 +288,19 @@ export function extractKeyFacts(text: string): string[] {
   // 廉价预筛：关键事实必然含数字或 . : / = \ 之一，只对含这些字符的
   // 空白分隔片段跑正则。长工具输出里的大片填充文本（日志噪声、重复字符）
   // 就此跳过——否则「贪心词组 + 稀有点号」一类正则会在长串上反复回溯，
-  // 43 万字样本实测能慢到 10 秒以上。代价：key = value 带空格的写法、
-  // 含空格的路径抽不到，核对是兜底不是唯一防线，可接受。
-  const haystack = text
-    .split(/\s+/)
-    .filter(segment => /[\d.:/=\\]/.test(segment))
-    .join(' ')
+  // 43 万字样本实测能慢到 10 秒以上。命中片段的后一片段一并保留：
+  // 「176 字节」这类数字与单位被空格分开时，单位在后一片段里。
+  // 代价：key = value 带空格的写法、含空格的路径抽不到，
+  // 核对是兜底不是唯一防线，可接受。
+  const segments = text.split(/\s+/)
+  const kept: string[] = []
+  for (let i = 0; i < segments.length; i++) {
+    if (/[\d.:/=\\]/.test(segments[i])) {
+      kept.push(segments[i])
+      if (i + 1 < segments.length) kept.push(segments[i + 1])
+    }
+  }
+  const haystack = kept.join(' ')
   if (!haystack) return []
   const patterns: RegExp[] = [
     /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, // IPv4（可带端口）
@@ -302,7 +310,7 @@ export function extractKeyFacts(text: string): string[] {
     /(?:[A-Za-z]:\\|\/)(?:[^\s"'「」“”,，;；、）)\]]){1,200}/g, // 文件路径（Windows 盘符或 POSIX）
     /\b[\w-]{1,100}(?:\.[\w-]{1,60}){1,4}\.(?:md|ts|tsx|js|jsx|json|txt|log|ya?ml|toml|docx|xlsx|csv|sh|py|sql|conf|ini)\b/g, // 带扩展名的文件名
     /\bv?\d+\.\d+\.\d+(?:\.\d+)?\b/g, // 版本号
-    /\d[\d,]*(?:\.\d+)?\s*(?:万元|亿元|元|美元|%|％|GB|MB|KB|TB|毫秒|秒|分钟|小时|天|台|条|次|人|户|笔|个)/g, // 带单位数值
+    /\d[\d,]*(?:\.\d+)?\s*(?:万元|亿元|元|美元|%|％|GB|MB|KB|TB|字节|毫秒|秒|分钟|小时|天|台|条|次|人|户|笔|个)/g, // 带单位数值
     /[\w.-]{1,80}\s*=\s*[^\s,;，；、]{1,120}/g, // key=value
     /\b\d{6,}\b/g // 长数字串（单号/ID 等）
   ]
@@ -421,7 +429,16 @@ export function parseSummaryPatch(text: string): SummaryPatch {
   let mode: 'additions' | 'corrections' | null = null
   let currentSection: SummarySectionKey | null = null
   for (const line of lines) {
-    const h2 = /^##\s*(.+?)\s*$/.exec(line)
+    // 先判三级标题（补漏项的段名分组），否则会被二级标题正则误吞
+    const h3 = /^###\s*(.+?)\s*$/.exec(line)
+    if (h3) {
+      if (mode === 'additions') {
+        const key = TITLE_TO_KEY.get(h3[1])
+        if (key) currentSection = key
+      }
+      continue
+    }
+    const h2 = /^##(?!#)\s*(.+?)\s*$/.exec(line)
     if (h2) {
       if (PATCH_ADDITIONS_TITLES.has(h2[1])) { mode = 'additions'; currentSection = null; continue }
       if (PATCH_CORRECTIONS_TITLES.has(h2[1])) { mode = 'corrections'; currentSection = null; continue }
@@ -429,12 +446,6 @@ export function parseSummaryPatch(text: string): SummaryPatch {
       const key = TITLE_TO_KEY.get(h2[1])
       if (key && mode === 'additions') { currentSection = key; continue }
       mode = null
-      continue
-    }
-    const h3 = /^###\s*(.+?)\s*$/.exec(line)
-    if (h3 && mode === 'additions') {
-      const key = TITLE_TO_KEY.get(h3[1])
-      if (key) currentSection = key
       continue
     }
     const item = /^[-*]\s+(.+)$/.exec(line.trim())

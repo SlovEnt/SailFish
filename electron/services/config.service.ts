@@ -261,6 +261,7 @@ interface StoreSchema {
   autoFailoverModel: boolean  // 自动切换可用模型：当前模型重试仍失败时从列表第一个开始换（只改这场对话）
   compactionProfileId: string  // 压缩/交接小结专用模型 profile id：空 = 跟随会话模型；指向不存在的配置时同样跟随
   toolOutputAging: boolean  // 工具输出提前老化：发请求前把较旧的大块工具输出换成指针+摘录（只动副本，历史不改）；默认开
+  backgroundCompaction: boolean  // 后台压缩：回合结束在会话外异步写小结、下一回合边界换入，回合内不再停下来等压缩；默认开
   /** 它有多主动地把已经用不上的过程先交接掉 */
   proactiveCompact: ProactiveCompactStyle
   /** 替我审批：任务里本来要问用户的确认，先交给独立评审员看（默认关） */
@@ -401,6 +402,7 @@ const defaultConfig: StoreSchema = {
   autoFailoverModel: true,
   compactionProfileId: '',
   toolOutputAging: true,
+  backgroundCompaction: true,
   proactiveCompact: DEFAULT_PROACTIVE_COMPACT,
   autoApprovalReview: false,
   executionMode: 'relaxed',
@@ -1237,6 +1239,11 @@ export class ConfigService {
   /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
   isToolOutputAgingEnabled(): boolean {
     return this.store.get('toolOutputAging') !== false
+  }
+
+  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  isBackgroundCompactionEnabled(): boolean {
+    return this.store.get('backgroundCompaction') !== false
   }
 
   /**

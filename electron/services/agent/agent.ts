@@ -45,7 +45,7 @@ import { DEFAULT_AGENT_CONFIG } from './types'
 import { TaskMemoryStore } from './task-memory'
 import { Conversation, conversationPolicy } from '../conversation'
 import { broadcastConversationTitle, generateConversationTitle, shouldRefreshConversationTitle } from '../conversation/title-generator'
-import { ContextWindowManager, peelOpenToolTurn } from './context-window'
+import { ContextWindowManager, peelOpenToolTurn, type BackgroundCompactionPlan } from './context-window'
 import { slimConversationForSummary } from './summary-copy'
 import { ageToolOutputsForRequest } from './tool-output-aging'
 import { beginUserCompactTurn, cancelUserCompactTurn, failUserCompactTurn, finishUserCompactTurn } from './tools/context'
@@ -424,6 +424,18 @@ export abstract class Agent {
 
   /** 上下文窗口管理协作者(token估算/压力/压缩/工具序列修复)。构造时装配,见 _contextWindow。 */
   private _contextWindow!: ContextWindowManager
+
+  /**
+   * 后台压缩在途/待换入的任务（压缩三期）。回合结束时按会话 cache 前缀拍快照、
+   * 在回合外异步写小结，下一回合组装上下文前校验换入。同一会话同时只允许一个
+   * （single-flight）；会话清理时置 cancelled，迟到的结果一律作废。
+   */
+  private _bgCompactionJob?: {
+    plan: BackgroundCompactionPlan
+    state: 'running' | 'ready'
+    summary?: string
+    cancelled: boolean
+  }
 
   /** 用量是否已到高水位：委托给 ContextWindowManager（≥85% 后不回退）。
    *  SailFish.getAvailableTools 用它决定要不要带上按水位才出现的附属能力。 */
@@ -1903,6 +1915,11 @@ export abstract class Agent {
    * 清理资源
    */
   cleanup(): void {
+    // 后台压缩任务随会话一起取消：在途的摘要生成回来后自行作废，不留半成品
+    if (this._bgCompactionJob) {
+      this._bgCompactionJob.cancelled = true
+      this._bgCompactionJob = undefined
+    }
     // 先收尾：攒着没写的快照在 cleanupRun 里 flush；先清定时器会让最后一次快照丢掉
     if (this.currentRun) {
       this.cleanupRun(this.currentRun)
@@ -2459,9 +2476,12 @@ export abstract class Agent {
         log.warn('taskSupervisor 完成回流失败:', err)
       }
     }
+    // 回合结束：用量过阈值就把自动压缩转去后台（快照 + 会话外写小结），
+    // 不占本回合的收尾，也不阻塞下一回合开工
+    this.maybeStartBackgroundCompaction(run)
     this.settleIfDiscarded()
   }
-  
+
   // ==================== 会话持久化 ====================
   
   /** 这场对话里已有的原文归档种进当前 run，编号接着往下走，取回也能对上。 */
@@ -3839,7 +3859,11 @@ export abstract class Agent {
       run.taskMessageLog.push({ ...this._unrecordedReply })
       this._unrecordedReply = null
     }
-    
+
+    // 后台压缩换入点：上一回合在会话外写好的小结，只在这里（本回合组装上下文
+    // 发出第一个请求之前）校验换入，回合中途不动历史
+    this.applyPendingBackgroundCompaction(run)
+
     // 创建工具执行器配置
     const toolExecutorConfig = this.createToolExecutorConfig(run)
     
@@ -4029,7 +4053,9 @@ export abstract class Agent {
     // - 本方法：DeepSeek 等"不报 context_length_exceeded 但会默默截断"的 provider 主力
     // - emergencyCompress：OpenAI 等"会真报错"的 provider 兜底
     // 不限次数：压缩会作废真实用量锚点，要等下一次 API 响应才可能再压，天然隔开轮次
-    if (this._contextWindow.shouldProactiveCompress(run)) {
+    // 后台压缩开着时让位：自动压缩改走回合结束的后台路径（会话外写小结、下一回合
+    // 边界换入），回合内不再停下来等；两条路不得同时压同一会话。紧急压缩兜底不受影响。
+    if (!this.isBackgroundCompactionEnabled() && this._contextWindow.shouldProactiveCompress(run)) {
       const compressed = await this._contextWindow.proactiveCompress(run)
       if (compressed) {
         this._conversation?.setWorkingContext(run.messages)
@@ -7306,7 +7332,75 @@ export abstract class Agent {
   // 以下逻辑（token 估算 / 用量压力 / 上下文压缩 / 工具调用序列修复）已抽到
   // ContextWindowManager 协作者（./context-window.ts），Agent 通过 this._contextWindow 调用。
   // contextManagementEnabled 也委托给该管理器的 enabled getter。
-  
+
+  /** 后台压缩是否生效：子智能体不走（它的历史由父级管理），配置明确关掉也不走 */
+  private isBackgroundCompactionEnabled(): boolean {
+    if (this.isSubAgent()) return false
+    return this.services.configService?.isBackgroundCompactionEnabled?.() === true
+  }
+
+  /**
+   * 回合结束时调用：用量已过自动压缩阈值就拍快照、在回合外异步写小结。
+   * 快照取会话的 cache 前缀（commitRun 刚落定的那份，正是下一回合要带的历史），
+   * 计划与摘要生成全部复用 ContextWindowManager 的既有口径，不另写一套。
+   * 摘要生成不阻塞任何回合；失败只记日志，旧历史照用。
+   */
+  private maybeStartBackgroundCompaction(run: AgentRun): void {
+    if (!this.isBackgroundCompactionEnabled() || this._sessionDiscarded) return
+    if (this._bgCompactionJob) {
+      log.info('Background compaction skipped: a job is already in flight for this session')
+      return
+    }
+    const prefix = this._conversation?.getCachePrefix()
+    if (!prefix?.length) return
+    // 触发判定与计划都对着 cache 前缀算：它就是下一回合的实际历史
+    const snapshotRun = { messages: prefix, compressedArchives: run.compressedArchives } as AgentRun
+    if (!this._contextWindow.shouldProactiveCompress(snapshotRun)) return
+    const plan = this._contextWindow.planBackgroundCompaction(snapshotRun)
+    if (!plan) return
+
+    const job: NonNullable<Agent['_bgCompactionJob']> = { plan, state: 'running', cancelled: false }
+    this._bgCompactionJob = job
+    const sessionTag = this._sessionId ?? this._agentId ?? 'unknown'
+    log.info(
+      `Background compaction started: session=${sessionTag}, snapshot ${plan.snapshotMessages.length} messages / ${plan.snapshotChars} chars`
+    )
+    void (async () => {
+      try {
+        const summary = await this._contextWindow.generateBackgroundSummary(plan)
+        if (job.cancelled || this._bgCompactionJob !== job) {
+          log.info('Background compaction result discarded: job was cancelled or superseded')
+          return
+        }
+        job.summary = summary
+        job.state = 'ready'
+        log.info(
+          `Background compaction summary ready: session=${sessionTag}, summary ${summary.length} chars (snapshot ${plan.snapshotChars} chars)`
+        )
+      } catch (err) {
+        if (this._bgCompactionJob === job) this._bgCompactionJob = undefined
+        log.warn(`Background compaction failed: ${err instanceof Error ? err.message : err}`)
+      }
+    })()
+  }
+
+  /**
+   * 下一回合组装上下文之前调用：有就绪的后台小结就校验换入。
+   * 换入与否都消费掉这次结果——前缀已变（stale）说明历史被别的路径改过，
+   * 这份摘要作废，下一轮回合结束时会按新历史重新触发。
+   * 换入成功后按既有检查点路径落盘一次，让重开的会话直接从小结后接着。
+   */
+  private applyPendingBackgroundCompaction(run: AgentRun): void {
+    const job = this._bgCompactionJob
+    if (!job || job.state !== 'ready' || !job.summary) return
+    this._bgCompactionJob = undefined
+    const outcome = this._contextWindow.applyBackgroundCompaction(run, job.plan, job.summary)
+    if (outcome.status !== 'applied') return
+    this._conversation?.setWorkingContext(run.messages)
+    this._conversation?.adoptCompressedArchives(run.compressedArchives)
+    this.saveCheckpoint(run)
+  }
+
   /**
    * 根据程序设置的语言生成语言提示
    */

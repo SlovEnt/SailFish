@@ -45,7 +45,7 @@ import { DEFAULT_AGENT_CONFIG } from './types'
 import { TaskMemoryStore } from './task-memory'
 import { Conversation, conversationPolicy } from '../conversation'
 import { broadcastConversationTitle, generateConversationTitle, shouldRefreshConversationTitle } from '../conversation/title-generator'
-import { ContextWindowManager, peelOpenToolTurn, type BackgroundCompactionPlan } from './context-window'
+import { ContextWindowManager, peelOpenToolTurn, backgroundSnapshotMatches, type BackgroundCompactionPlan } from './context-window'
 import { slimConversationForSummary } from './summary-copy'
 import { ageToolOutputsForRequest } from './tool-output-aging'
 import { beginUserCompactTurn, cancelUserCompactTurn, failUserCompactTurn, finishUserCompactTurn } from './tools/context'
@@ -437,6 +437,23 @@ export abstract class Agent {
     cancelled: boolean
   }
 
+  /**
+   * 滚动预摘要（压缩四期）：还没到正式压缩阈值时，后台先把可压缩段整理成
+   * 一份预摘要存着；正式压缩触发时它作增量锚点被采用，只摘新增尾段。
+   * _bgRollingJob 是正在生成的滚动任务（与正式后台压缩各自 single-flight，
+   * 正式任务优先，在途滚动任务会被它取消）；_bgRollingSummary 是已就绪的
+   * 预摘要（覆盖到的下标 + 生成时的快照，锚点采用前要拿快照校验前缀）。
+   * 正式换入成功、会话清理时一并作废——历史已经变了，旧预摘要不再对得上。
+   */
+  private _bgRollingJob?: { cancelled: boolean }
+  private _bgRollingSummary?: {
+    /** 预摘要覆盖段的起止下标（生成时快照的坐标系） */
+    coverFromIndex: number
+    coverToIndex: number
+    snapshotMessages: AiMessage[]
+    summary: string
+  }
+
   /** 用量是否已到高水位：委托给 ContextWindowManager（≥85% 后不回退）。
    *  SailFish.getAvailableTools 用它决定要不要带上按水位才出现的附属能力。 */
   protected get contextManagementEnabled(): boolean { return this._contextWindow.enabled }
@@ -521,6 +538,18 @@ export abstract class Agent {
       shouldNudgeModelToCompact: () =>
         !this.isSubAgent() && this.services.configService?.getProactiveCompact?.() !== 'off',
       summarizeMessages: (opts) => this.summarizeForCompression(opts),
+      // 压缩四期原语：按指令问一段独立材料（分块/合并/校验共用），
+      // 与 summarizeMessages 同一条预算与专用模型通道
+      summarizeSegment: (opts) => this.askCompactionText(opts.conversation, opts.instruction, opts.purpose),
+      refreshMemoryBeforeHandoff: (conversation) => this.refreshMemoryBeforeHandoff(conversation),
+      getRollingSummaryAnchor: (messages, fromIndex, toIndex) =>
+        this.getRollingSummaryAnchor(messages, fromIndex, toIndex),
+      getCompactionQualityFlags: () => ({
+        chunking: this.services.configService?.isCompactionChunkingEnabled?.() ?? true,
+        structured: this.services.configService?.isCompactionStructuredSummaryEnabled?.() ?? true,
+        verify: this.services.configService?.isCompactionVerifySummaryEnabled?.() ?? true,
+        rolling: this.services.configService?.isCompactionRollingSummaryEnabled?.() ?? true
+      }),
       reportUsage: (tokens, cacheHitRate) => {
         // updatePressure 拿到 API 精确值时刷新上下文栏（不靠 lastStep）。
         const next: AgentContextBar = {
@@ -1920,6 +1949,12 @@ export abstract class Agent {
       this._bgCompactionJob.cancelled = true
       this._bgCompactionJob = undefined
     }
+    // 滚动预摘要同理：任务取消、存量作废
+    if (this._bgRollingJob) {
+      this._bgRollingJob.cancelled = true
+      this._bgRollingJob = undefined
+    }
+    this._bgRollingSummary = undefined
     // 先收尾：攒着没写的快照在 cleanupRun 里 flush；先清定时器会让最后一次快照丢掉
     if (this.currentRun) {
       this.cleanupRun(this.currentRun)
@@ -4390,9 +4425,11 @@ export abstract class Agent {
       userHint?: string
       archiveRange?: { fromIndex: number; toIndex: number }
       /** 增量小结（C2）：conversation 只是「上次小结 + 新增段」，改用合并提示词 */
-      incremental?: { previousSummary: string; archiveId: string }
+      incremental?: { previousSummary: string; archiveId: string; source?: 'archive' | 'rolling' }
       /** 增量时记忆刷新仍要吃完整对话原文，不许只喂新增段把长期记忆喂瘦 */
       memoryConversation?: AiMessage[]
+      /** 结构化摘要（压缩四期）：改用固定四段的提示词 */
+      format?: 'structured'
     }
   ): Promise<string | null> {
     const original = (opts.memoryConversation ?? opts.conversation).slice()
@@ -4400,12 +4437,21 @@ export abstract class Agent {
       return await this.requestCompressionSummary(opts)
     } finally {
       // 交接以后原文就不在了：拿这份原文问一次记忆。排在小结之后，同一份前缀，两次都接着缓存。
-      // 人在两轮之间点压缩时拼出来的那一轮没有主机身份，只用之前攒下的
-      const run = this.currentRun
-      if (run && !run.context.wakeup && original.length > 0) {
-        const targets = run.hostOperations ? this.memoryTargetsOf(run) : []
-        void this.getMemoryRefresher()?.beforeHandoff(original, targets)
-      }
+      this.refreshMemoryBeforeHandoff(original)
+    }
+  }
+
+  /**
+   * 交接前拿原文刷一次长期记忆。人在两轮之间点压缩时拼出来的那一轮没有
+   * 主机身份，只用之前攒下的。主路径（summarizeForCompression）在小结之后
+   * 调它；四期分块路径不经主路径，由引擎在生成成功后经 deps 补调同一个方法，
+   * 保证哪条管线交接、记忆刷新都不缺席。
+   */
+  private refreshMemoryBeforeHandoff(conversation: AiMessage[]): void {
+    const run = this.currentRun
+    if (run && !run.context.wakeup && conversation.length > 0) {
+      const targets = run.hostOperations ? this.memoryTargetsOf(run) : []
+      void this.getMemoryRefresher()?.beforeHandoff(conversation.slice(), targets)
     }
   }
 
@@ -4415,8 +4461,9 @@ export abstract class Agent {
       keepRecent: number
       userHint?: string
       archiveRange?: { fromIndex: number; toIndex: number }
-      incremental?: { previousSummary: string; archiveId: string }
+      incremental?: { previousSummary: string; archiveId: string; source?: 'archive' | 'rolling' }
       memoryConversation?: AiMessage[]
+      format?: 'structured'
     }
   ): Promise<string | null> {
     if (opts.conversation.length === 0) return null
@@ -4430,42 +4477,61 @@ export abstract class Agent {
       const after = sentConversation.reduce((n, m) => n + (m.content?.length ?? 0), 0)
       log.info(`Compaction summary copy slimmed: ${before} → ${after} chars`)
     }
-    // 小结最多写多少跟窗口走；提示词里的字数与发给接口的额度同出一处。
-    // 压缩专用模型（C1）：额度按它自己的窗口/输出上限算（B1 的比例/上下限不变）。
+    const promptKey = opts.format === 'structured'
+      ? opts.incremental
+        ? 'agent.compress_summary_incremental_structured_prompt'
+        : 'agent.compress_summary_structured_prompt'
+      : opts.incremental
+        ? 'agent.compress_summary_incremental_prompt'
+        : 'agent.compress_summary_prompt'
+    return this.askCompactionText(
+      sentConversation,
+      (chars) =>
+        [
+          t(promptKey, { budget: chars, keepRecent: opts.keepRecent }),
+          opts.userHint?.trim() ? t('agent.compress_summary_user_hint', { hint: opts.userHint.trim() }) : ''
+        ].filter(Boolean).join('\n\n'),
+      'Compaction summary'
+    )
+  }
+
+  /**
+   * 压缩问答的共同通道（四期原语 summarizeSegment 与主路径共用）：
+   * 给一段材料 + 一条指令，问一次、只取文字回答。预算与压缩主路径同源——
+   * 小结最多写多少跟窗口走；配了压缩专用模型（C1）时额度按它自己的
+   * 窗口/输出上限算，装不下这段材料就回退会话模型（小模型窗口小是常态，
+   * 不能因为配了快模型反而让摘要落空）。
+   *
+   * instruction 可以是函数：提示词里嵌的预算字数要等回退判定后才定版，
+   * 调用方给「按字数生成指令」的函数即可。
+   */
+  private async askCompactionText(
+    conversation: AiMessage[],
+    instruction: string | ((budgetChars: number) => string),
+    purpose: string
+  ): Promise<string | null> {
+    if (conversation.length === 0) return null
+    const buildInstruction = typeof instruction === 'function' ? instruction : () => instruction
     let budgetProfileId = this.resolveCompactionSummaryProfileId()
     let budget = this._contextWindow.getSummaryBudget(budgetProfileId)
-    const buildInstruction = (chars: number) =>
-      [
-        t(
-          opts.incremental
-            ? 'agent.compress_summary_incremental_prompt'
-            : 'agent.compress_summary_prompt',
-          {
-            budget: chars,
-            keepRecent: opts.keepRecent
-          }
-        ),
-        opts.userHint?.trim() ? t('agent.compress_summary_user_hint', { hint: opts.userHint.trim() }) : ''
-      ].filter(Boolean).join('\n\n')
     if (budgetProfileId) {
-      // 专用模型窗口装不下瘦身后的副本 → 回退会话模型：小模型窗口小是常态，
-      // 不能因为配了快模型反而让小结落空、只剩固定模板
+      // 专用模型窗口装不下这段材料 → 回退会话模型
       const estimate = this._contextWindow.estimateTotalTokens([
-        ...sentConversation,
+        ...conversation,
         { role: 'user' as const, content: buildInstruction(budget.chars) }
       ])
       if (estimate > this._contextWindow.getInputLimit(budget.outputTokens, budgetProfileId)) {
         log.warn(
-          `Compaction summary: dedicated profile ${budgetProfileId} cannot fit the summary copy ` +
+          `${purpose}: dedicated profile ${budgetProfileId} cannot fit the material ` +
           `(est ${estimate} tokens), falling back to the session profile`
         )
         budgetProfileId = undefined
         budget = this._contextWindow.getSummaryBudget()
       }
     }
-    return this.askAppendedInstruction(sentConversation, buildInstruction(budget.chars), {
+    return this.askAppendedInstruction(conversation, buildInstruction(budget.chars), {
       maxOutputTokens: budget.outputTokens,
-      purpose: 'Compaction summary',
+      purpose,
       continueInstruction: t('agent.compress_summary_continue'),
       ...(budgetProfileId ? { profileId: budgetProfileId } : {})
     })
@@ -7355,9 +7421,19 @@ export abstract class Agent {
     if (!prefix?.length) return
     // 触发判定与计划都对着 cache 前缀算：它就是下一回合的实际历史
     const snapshotRun = { messages: prefix, compressedArchives: run.compressedArchives } as AgentRun
-    if (!this._contextWindow.shouldProactiveCompress(snapshotRun)) return
+    if (!this._contextWindow.shouldProactiveCompress(snapshotRun)) {
+      // 还没到正式压缩阈值：看看要不要先把预摘要往前滚一截（压缩四期）
+      this.maybeRollRollingSummary(snapshotRun)
+      return
+    }
     const plan = this._contextWindow.planBackgroundCompaction(snapshotRun)
     if (!plan) return
+    // 正式压缩优先：在途的滚动任务取消（它攒的存量若已就绪则留着当锚点）
+    if (this._bgRollingJob) {
+      this._bgRollingJob.cancelled = true
+      this._bgRollingJob = undefined
+      log.info('Rolling pre-summary job cancelled: formal background compaction takes over')
+    }
 
     const job: NonNullable<Agent['_bgCompactionJob']> = { plan, state: 'running', cancelled: false }
     this._bgCompactionJob = job
@@ -7396,9 +7472,83 @@ export abstract class Agent {
     this._bgCompactionJob = undefined
     const outcome = this._contextWindow.applyBackgroundCompaction(run, job.plan, job.summary)
     if (outcome.status !== 'applied') return
+    // 历史已被小结替换，滚动预摘要覆盖的原文不复存在，存量作废
+    this._bgRollingSummary = undefined
     this._conversation?.setWorkingContext(run.messages)
     this._conversation?.adoptCompressedArchives(run.compressedArchives)
     this.saveCheckpoint(run)
+  }
+
+  /**
+   * 滚动预摘要（压缩四期）：正式阈值未到、且距上次覆盖点的新增量够大时，
+   * 在回合外把预摘要往前滚一截。计划与生成都复用 ContextWindowManager
+   * 既有口径（planRollingSummary + generateBackgroundSummary），产物只存
+   * 不换入；正式压缩时经 getRollingSummaryAnchor 作增量锚点采用。
+   * 失败只记日志：预摘要是攒着用的优化，缺了它正式压缩照常全量摘。
+   */
+  private maybeRollRollingSummary(snapshotRun: AgentRun): void {
+    if (this._bgRollingJob) return
+    if (this.services.configService?.isCompactionRollingSummaryEnabled?.() === false) return
+    const prev = this._bgRollingSummary
+      ? { coverToIndex: this._bgRollingSummary.coverToIndex, snapshotMessages: this._bgRollingSummary.snapshotMessages }
+      : null
+    const plan = this._contextWindow.planRollingSummary(snapshotRun, prev)
+    if (!plan || plan.rollingCoverToIndex === undefined) return
+
+    const job: NonNullable<Agent['_bgRollingJob']> = { cancelled: false }
+    this._bgRollingJob = job
+    const sessionTag = this._sessionId ?? this._agentId ?? 'unknown'
+    log.info(
+      `Rolling pre-summary started: session=${sessionTag}, snapshot ${plan.snapshotMessages.length} messages, ` +
+      `covers up to index ${plan.rollingCoverToIndex}`
+    )
+    void (async () => {
+      try {
+        const summary = await this._contextWindow.generateBackgroundSummary(plan)
+        if (job.cancelled || this._bgRollingJob !== job) {
+          log.info('Rolling pre-summary result discarded: job was cancelled or superseded')
+          return
+        }
+        this._bgRollingSummary = {
+          coverFromIndex: plan.archiveRange.fromIndex,
+          coverToIndex: plan.rollingCoverToIndex!,
+          snapshotMessages: plan.snapshotMessages,
+          summary
+        }
+        log.info(
+          `Rolling pre-summary ready: session=${sessionTag}, summary ${summary.length} chars, ` +
+          `covers up to index ${plan.rollingCoverToIndex}`
+        )
+      } catch (err) {
+        log.warn(`Rolling pre-summary failed: ${err instanceof Error ? err.message : err}`)
+      } finally {
+        if (this._bgRollingJob === job) this._bgRollingJob = undefined
+      }
+    })()
+  }
+
+  /**
+   * 滚动预摘要锚点（供 ContextWindowManager 的增量判定采用）：存量预摘要
+   * 必须仍对得上当前历史——生成时的快照是当前消息的前缀、覆盖范围起点
+   * 与本次归档段起点一致、覆盖点落在段内，才返回它；任一对不上返回 null，
+   * 并顺手清掉已失效的存量（历史被压缩/改写后它永远不会再对得上）。
+   */
+  private getRollingSummaryAnchor(
+    messages: AiMessage[],
+    fromIndex: number,
+    toIndex: number
+  ): { summary: string; coverToIndex: number } | null {
+    const rolling = this._bgRollingSummary
+    if (!rolling) return null
+    if (!backgroundSnapshotMatches(messages, rolling.snapshotMessages)) {
+      this._bgRollingSummary = undefined
+      return null
+    }
+    // 覆盖段起点必须与本次归档段起点逐点一致、覆盖点必须落在段内
+    // （之后还要有新增尾段可摘，否则预摘要已覆盖全段、无需再压）
+    if (rolling.coverFromIndex !== fromIndex) return null
+    if (rolling.coverToIndex <= fromIndex || rolling.coverToIndex >= toIndex) return null
+    return { summary: rolling.summary, coverToIndex: rolling.coverToIndex }
   }
 
   /**

@@ -17,6 +17,7 @@ import { useConfigStore } from '../stores/config'
 import { useInspectionStore } from '../stores/inspection'
 import { inspectionOutputExcerpt, summarizeInspectionRun } from '../utils/inspection'
 import { buildInspectionNlMessages, parseInspectionDraft } from '../utils/inspection-nl'
+import { INSPECTION_PRESETS } from '../utils/inspection-presets'
 import type { InspectionTemplate, InspectionCheck } from '../utils/inspection'
 
 const { t } = useI18n()
@@ -43,6 +44,34 @@ const nlGenerating = ref(false)
 const nlError = ref('')
 const nlNotice = ref('')
 const nlInputRef = ref<HTMLTextAreaElement | null>(null)
+
+const presetKey = ref('')
+const selectedPreset = computed(() => INSPECTION_PRESETS.find(p => p.key === presetKey.value) || null)
+
+/** 从预置模板载入一份草稿：与自然语言生成同一口径，不落库、保存才入库 */
+function loadPresetDraft(): void {
+  const preset = selectedPreset.value
+  if (!preset) return
+  const now = Date.now()
+  draft.value = {
+    id: uuidv4(),
+    name: t(`inspection.presets.${preset.key}.name`),
+    checks: preset.checks.map(c => ({
+      id: uuidv4(),
+      name: t(`inspection.presets.${preset.key}.checks.${c.key}`),
+      command: c.command,
+      expectContains: c.expectContains || '',
+      expectNotContains: c.expectNotContains || '',
+      expectNonEmpty: c.expectNonEmpty || false,
+    })),
+    createdAt: now,
+    updatedAt: now,
+  }
+  selectedTemplateId.value = null
+  selectedGroupId.value = ''
+  nlError.value = ''
+  nlNotice.value = t('inspection.presetLoaded')
+}
 
 const selectedTemplate = computed(
   () => inspectionStore.templates.find(t => t.id === selectedTemplateId.value) || null
@@ -264,6 +293,22 @@ onMounted(() => {
               <div class="nl-hint">{{ t('inspection.nlHint') }}</div>
               <div v-if="nlNotice" class="nl-notice">{{ nlNotice }}</div>
               <div v-if="nlError" class="nl-error">{{ nlError }}</div>
+            </div>
+
+            <div class="nl-box">
+              <div class="section-label">{{ t('inspection.presetTitle') }}</div>
+              <select v-model="presetKey" class="field-input">
+                <option value="" disabled>{{ t('inspection.presetSelect') }}</option>
+                <option v-for="preset in INSPECTION_PRESETS" :key="preset.key" :value="preset.key">
+                  {{ t(`inspection.presets.${preset.key}.name`) }}
+                </option>
+              </select>
+              <div v-if="selectedPreset" class="nl-hint">
+                {{ t(`inspection.presets.${selectedPreset.key}.desc`) }}
+              </div>
+              <button class="add-btn" :disabled="!selectedPreset" @click="loadPresetDraft">
+                {{ t('inspection.presetLoad') }}
+              </button>
             </div>
           </div>
 

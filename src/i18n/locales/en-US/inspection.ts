@@ -13,6 +13,37 @@ export default {
     nlGenerated: 'Draft generated. Review it, then save.',
     nlDropped: '{count} invalid check(s) were dropped.',
     nlError: 'Generation failed: {msg}. Try rephrasing.',
+    presetTitle: 'Start from a preset',
+    presetSelect: 'Choose a preset template',
+    presetLoad: 'Load as draft',
+    presetLoaded: 'Preset loaded as a draft. Review it, then save.',
+    presets: {
+      system: {
+        name: 'System Overview',
+        desc: 'Disk, inodes, memory and load — the overall state of the machine at a glance',
+        checks: { disk: 'Disk usage', inode: 'Inode usage', memory: 'Memory usage', load: 'System load' },
+      },
+      timeSync: {
+        name: 'Time Sync',
+        desc: 'Whether the clock is synchronized and the NTP service is running',
+        checks: { syncStatus: 'Sync status', ntpService: 'NTP service', clock: 'Current time' },
+      },
+      processes: {
+        name: 'Key Processes',
+        desc: 'Whether base processes like sshd, cron and rsyslog are alive',
+        checks: { sshd: 'sshd process', cron: 'Cron process', rsyslog: 'rsyslog process' },
+      },
+      logErrors: {
+        name: 'Log Error Keywords',
+        desc: 'Whether system, kernel and journal logs contain error / panic entries',
+        checks: { messages: 'System log errors', kernel: 'Kernel log errors', journal: 'Journal error entries' },
+      },
+      network: {
+        name: 'Network & Ports',
+        desc: 'Whether the gateway answers, the SSH port is listening and the hostname resolves',
+        checks: { gateway: 'Gateway reachable', sshPort: 'SSH port listening', dns: 'Hostname resolution' },
+      },
+    },
     templateName: 'Template name',
     templateNamePlaceholder: 'e.g. Pre-market check',
     hostGroup: 'Host group',

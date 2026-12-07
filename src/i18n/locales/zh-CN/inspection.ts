@@ -13,6 +13,37 @@ export default {
     nlGenerated: '草稿已生成，请核对后点保存。',
     nlDropped: '有 {count} 项不合规已被丢弃。',
     nlError: '生成失败：{msg}。可以换个说法再试。',
+    presetTitle: '从预置模板开始',
+    presetSelect: '选择一套预置模板',
+    presetLoad: '载入为草稿',
+    presetLoaded: '预置模板已载入草稿，请核对后点保存。',
+    presets: {
+      system: {
+        name: '系统综合巡检',
+        desc: '磁盘、inode、内存与负载，一眼看机器的整体状态',
+        checks: { disk: '磁盘用量', inode: 'inode 用量', memory: '内存用量', load: '系统负载' },
+      },
+      timeSync: {
+        name: '时间同步',
+        desc: '时钟是否已同步、NTP 服务是否在跑',
+        checks: { syncStatus: '同步状态', ntpService: 'NTP 服务', clock: '当前时间' },
+      },
+      processes: {
+        name: '关键进程存活',
+        desc: 'sshd、定时任务、日志服务等基础进程在不在',
+        checks: { sshd: 'sshd 进程', cron: '定时任务进程', rsyslog: 'rsyslog 进程' },
+      },
+      logErrors: {
+        name: '日志错误关键字',
+        desc: '系统日志、内核日志与 journal 里有没有 error / panic',
+        checks: { messages: '系统日志错误', kernel: '内核日志错误', journal: 'journal 错误条目' },
+      },
+      network: {
+        name: '网络连通与端口',
+        desc: '默认网关能不能通、SSH 端口在不在监听、主机名能不能解析',
+        checks: { gateway: '网关连通', sshPort: 'SSH 端口监听', dns: '主机名解析' },
+      },
+    },
     templateName: '模板名称',
     templateNamePlaceholder: '如：盘前巡检',
     hostGroup: '主机分组',

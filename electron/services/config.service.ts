@@ -262,6 +262,10 @@ interface StoreSchema {
   compactionProfileId: string  // 压缩/交接小结专用模型 profile id：空 = 跟随会话模型；指向不存在的配置时同样跟随
   toolOutputAging: boolean  // 工具输出提前老化：发请求前把较旧的大块工具输出换成指针+摘录（只动副本，历史不改）；默认开
   backgroundCompaction: boolean  // 后台压缩：回合结束在会话外异步写小结、下一回合边界换入，回合内不再停下来等压缩；默认开
+  compactionChunking: boolean  // 压缩四期·分块并行摘要：待摘历史超阈值时切块并行写分块摘要再合并；默认开
+  compactionStructuredSummary: boolean  // 压缩四期·结构化摘要：小结固定四段（已定事项/关键事实/未完成事项/关键原文），易错信息逐字引用；默认开
+  compactionVerifySummary: boolean  // 压缩四期·双遍校验回补：小结写完再对照原文校验一遍（模型补丁+程序逐字核对）；默认开
+  compactionRollingSummary: boolean  // 压缩四期·滚动预摘要：未到压缩阈值时后台先把预摘要往前滚，正式压缩时只摘新增尾段；默认开
   /** 它有多主动地把已经用不上的过程先交接掉 */
   proactiveCompact: ProactiveCompactStyle
   /** 替我审批：任务里本来要问用户的确认，先交给独立评审员看（默认关） */
@@ -403,6 +407,10 @@ const defaultConfig: StoreSchema = {
   compactionProfileId: '',
   toolOutputAging: true,
   backgroundCompaction: true,
+  compactionChunking: true,
+  compactionStructuredSummary: true,
+  compactionVerifySummary: true,
+  compactionRollingSummary: true,
   proactiveCompact: DEFAULT_PROACTIVE_COMPACT,
   autoApprovalReview: false,
   executionMode: 'relaxed',
@@ -1244,6 +1252,26 @@ export class ConfigService {
   /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
   isBackgroundCompactionEnabled(): boolean {
     return this.store.get('backgroundCompaction') !== false
+  }
+
+  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  isCompactionChunkingEnabled(): boolean {
+    return this.store.get('compactionChunking') !== false
+  }
+
+  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  isCompactionStructuredSummaryEnabled(): boolean {
+    return this.store.get('compactionStructuredSummary') !== false
+  }
+
+  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  isCompactionVerifySummaryEnabled(): boolean {
+    return this.store.get('compactionVerifySummary') !== false
+  }
+
+  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  isCompactionRollingSummaryEnabled(): boolean {
+    return this.store.get('compactionRollingSummary') !== false
   }
 
   /**

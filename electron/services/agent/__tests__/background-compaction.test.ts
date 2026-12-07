@@ -60,6 +60,9 @@ reportUsage: vi.fn(),
 invalidateTokenAnchor: () => conv.setLastPromptTokens(undefined),
 measureMessageRange: (from, to) => conv.measureMessageRange(from, to),
 summarizeMessages: opts?.summarize?? vi.fn().mockResolvedValue(SUMMARY),
+// 本文件验的是三期机制本身（快照/换入/作废）：四期质量管线全关，
+// 摘要逐字透传；四期行为由 compaction-quality.test.ts 覆盖
+getCompactionQualityFlags: () => ({ chunking: false, structured: false, verify: false, rolling: false }),
 minProactiveRangeTokens: 500
 }
 return { manager: new ContextWindowManager(deps), conv}

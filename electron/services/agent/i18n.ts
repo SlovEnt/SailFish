@@ -202,6 +202,106 @@ const translations = {
 除此之外的内容归档后都不在你眼前了——中间过程的工具输出、探测到的环境信息、失败的尝试、尚未反映在最终答复里的进展（例如已处理 30/57 这样的计数）。请写下你判断之后会用到、且无法从上面保留的内容里推知的信息。指向文件或资源的路径必须原样保留，不得改写或简化。这份小结一次最多输出 {budget} 字，到上限处输出会停下。
 
 这一步只写小结，不执行任何操作，因此直接输出正文即可。`,
+    'agent.compress_summary_structured_prompt': `这段对话即将被归档，由你写的这份小结替代。
+
+归档后你手上会有：
+- 本次会话中用户每次提出的原始请求（原文）
+- 每个已结束任务的最终答复与状态
+- 最近 {keepRecent} 轮完整对话（含工具调用与结果）
+- 你现在写的这份小结
+
+原文不会丢失，可用 recall(archive_id) 取回，但每次取回要花一次工具调用。
+
+除此之外的内容归档后都不在你眼前了——中间过程的工具输出、探测到的环境信息、失败的尝试、尚未反映在最终答复里的进展（例如已处理 30/57 这样的计数）。
+
+小结按下面四段写，段标题原样使用，每段没有内容时写「无」：
+## 已定事项
+已经确定下来的决定、约定与口径。
+## 关键事实
+之后会用到、且无法从上面保留内容里推知的事实与结论。
+## 未完成事项
+还没做完、还没结论、答应了要跟进的事，逐条列出。
+## 关键原文
+数字、IP、路径、命令、金额、日期、人名与决定原文等容易记错的信息，逐字抄录原文，不改写、不换算、不简写。
+
+这份小结一次最多输出 {budget} 字，到上限处输出会停下。这一步只写小结，不执行任何操作，因此直接输出正文即可。`,
+    'agent.compress_summary_incremental_structured_prompt': `这段对话之前已经处理过一次：对话开头是上次留下的交接小结，后面是那次小结之后新增的对话过程。现在这批新增过程也要归档，由你写的一份合并小结替代。
+
+归档后你手上会有：
+- 本次会话中用户每次提出的原始请求（原文）
+- 每个已结束任务的最终答复与状态
+- 最近 {keepRecent} 轮完整对话（含工具调用与结果，这部分没有重发给你）
+- 你现在写的这份合并小结
+
+原文不会丢失，可用 recall(archive_id) 取回，但每次取回要花一次工具调用。
+
+把上次小结与新增过程合并成一份完整小结：上次小结中仍然有效的内容沿用，已被新增进展取代的过时内容以新增过程为准。上次小结若是旧格式（没有分段），按内容归入下面四段。
+
+合并小结按下面四段写，段标题原样使用，每段没有内容时写「无」：
+## 已定事项
+已经确定下来的决定、约定与口径。
+## 关键事实
+之后会用到、且无法从上面保留内容里推知的事实与结论。
+## 未完成事项
+还没做完、还没结论、答应了要跟进的事，逐条列出。
+## 关键原文
+数字、IP、路径、命令、金额、日期、人名与决定原文等容易记错的信息，逐字抄录原文，不改写、不换算、不简写。
+
+这份小结一次最多输出 {budget} 字，到上限处输出会停下。这一步只写小结，不执行任何操作，因此直接输出正文即可。`,
+    'agent.compress_summary_previous_rolling': `[此前已在后台预先整理的小结（尚未正式归档）]\n\n{summary}`,
+    'agent.compress_chunk_prompt': `下面是一段较长对话中的第 {index} 块（共 {total} 块），这块对话即将随整段一起被归档。其他块由另外的摘要分别覆盖，最后会把各块摘要合并成一份完整小结。你只负责这一块。
+
+这块之外的内容不在你眼前：更早和更晚的对话、最后合并出的完整小结都不经过你。原文不会丢失，归档后可用 recall(archive_id) 取回。
+
+按下面四段写这一块的摘要，段标题原样使用，每段没有内容时写「无」：
+## 已定事项
+这一块里已经确定下来的决定、约定与口径。
+## 关键事实
+这一块里之后会用到、无法从别处推知的事实与结论。
+## 未完成事项
+这一块里还没做完、还没结论、答应了要跟进的事，逐条列出。
+## 关键原文
+数字、IP、路径、命令、金额、日期、人名与决定原文等容易记错的信息，逐字抄录原文，不改写、不换算、不简写。
+
+这块摘要一次最多输出 {budget} 字。这一步只写摘要，不执行任何操作，因此直接输出正文即可。`,
+    'agent.compress_merge_prompt': `下面是同一段长对话按先后切成的 {total} 份分块摘要，现在这段对话要归档，由你把它们合并成一份完整小结替代。分块摘要按时间顺序编号；标有「摘要失败」的一份不是摘要，是该块的原文摘录，内容同样要并入。
+
+归档后你手上会有：
+- 本次会话中用户每次提出的原始请求（原文）
+- 每个已结束任务的最终答复与状态
+- 最近 {keepRecent} 轮完整对话（含工具调用与结果）
+- 你现在写的这份合并小结
+
+原文不会丢失，可用 recall(archive_id) 取回，但每次取回要花一次工具调用。
+
+合并小结按下面四段写，段标题原样使用，每段没有内容时写「无」；同一件事在多块里出现的，以时间靠后的说法为准：
+## 已定事项
+已经确定下来的决定、约定与口径。
+## 关键事实
+之后会用到、且无法从上面保留内容里推知的事实与结论。
+## 未完成事项
+还没做完、还没结论、答应了要跟进的事，逐条列出。
+## 关键原文
+数字、IP、路径、命令、金额、日期、人名与决定原文等容易记错的信息，逐字抄录原文，不改写、不换算、不简写。
+
+这份小结一次最多输出 {budget} 字，到上限处输出会停下。这一步只写小结，不执行任何操作，因此直接输出正文即可。`,
+    'agent.compress_verify_prompt': `下面先给出一段对话的原文（可能已经瘦身，长工具输出只留了首尾），再给出为这段对话写的小结。这段对话即将归档，归档后只剩这份小结在眼前，原文要花一次工具调用才能取回。
+
+请把小结与原文对照，只输出补丁，不输出其他内容。补丁分两部分：
+
+## 补漏项
+原文里有、小结里缺失的内容，按它该归入的段分组列出（段名用小结里的段标题：已定事项 / 关键事实 / 未完成事项 / 关键原文），每条一行、以「- 」开头。重点看三处：已定下来的事有没有漏、还没做完的事有没有漏、数字/IP/路径/命令/金额/日期这类信息有没有漏。
+## 纠正
+小结里与原文对不上的数值或事实，每条一行、以「- 」开头，按这个格式写：「原文里的写法」→「小结里的写法」。
+
+没有要补的也没有要纠正的，就只输出一行：无补丁。
+
+这一步只输出补丁，不执行任何操作。`,
+    'agent.compress_chunk_placeholder': `[第 {index} 块（共 {total} 块）摘要失败，以下是该块原文的首尾摘录]\n\n{excerpt}`,
+    'agent.compress_program_added_facts': '（以下关键信息由程序逐字核对后补入：摘要中缺失，但原文里有）',
+    'agent.compress_previous_summary_label': '[上次小结]',
+    'agent.compress_chunk_label': '[第 {index} 块]',
+    'agent.compress_summary_label': '[小结]',
     'agent.companion_pick_prompt': `用户在联络对话里点了某一段的「从这里创建任务」，要把它开成一个新任务。
 新任务是一场全新的对话：它只知道被选中带进去的各段（每段含完整过程），其余聊过的事它都不知道。漏选相关的段，它就缺少做这件事需要的前文；多选无关的段，它就背着用不上的内容。第 {anchor} 段一定会带上，它之后的对话不会带进去。
 侧栏用一个短标题认出这场新任务（不超过 20 个汉字或等价长度）。这个标题只根据将被带进去的各段来起。
@@ -2338,6 +2438,106 @@ New progress, conclusions, and findings from the material after the previous sum
 Everything else will be out of your sight after archiving — intermediate tool output, environment details you probed, attempts that failed, and progress not yet reflected in any final reply (such as a count like 30/57 done). Write down what you judge you will need later and cannot infer from what is preserved above. Paths to files or resources must be preserved verbatim, never rewritten or shortened. This summary can be at most {budget} characters in one output; the output stops at that limit.
 
 This step only writes the summary and performs no action, so just output the text.`,
+    'agent.compress_summary_structured_prompt': `This conversation is about to be archived and replaced by the summary you write here.
+
+After archiving, what you will still have:
+- Every original request the user made in this session (verbatim)
+- The final reply and status of each finished task
+- The most recent {keepRecent} rounds of full conversation (including tool calls and results)
+- The summary you are writing now
+
+The originals are not lost: they can be retrieved with recall(archive_id), though each retrieval costs a tool call.
+
+Everything else will be out of your sight after archiving — intermediate tool output, environment details you probed, attempts that failed, and progress not yet reflected in any final reply (such as a count like 30/57 done).
+
+Write the summary in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it:
+## Decided
+Decisions, agreements, and conventions that have been settled.
+## Key facts
+Facts and conclusions you will need later and cannot infer from what is preserved above.
+## Open items
+Things not yet finished, not yet concluded, or promised for follow-up, one per line.
+## Verbatim facts
+Numbers, IPs, paths, commands, amounts, dates, names, and the exact wording of decisions — anything easy to get wrong — copied character for character, never paraphrased, converted, or shortened.
+
+This summary can be at most {budget} characters in one output; the output stops at that limit. This step only writes the summary and performs no action, so just output the text.`,
+    'agent.compress_summary_incremental_structured_prompt': `This conversation has been compacted once before: it opens with the handoff summary left by that compaction, followed by the conversation that accumulated after it. That newer part is now being archived too, replaced by one merged summary that you write.
+
+After archiving you will have:
+- The user's original requests from this session (verbatim)
+- The final reply and status of each finished task
+- The most recent {keepRecent} rounds of full conversation (including tool calls and results; these were not resent to you)
+- The merged summary you write now
+
+The originals are not lost: they can be retrieved with recall(archive_id), though each retrieval costs a tool call.
+
+Merge the previous summary and the new material into one complete summary: carry over what is still valid from the previous summary, and where the new material supersedes it, the new material wins. If the previous summary uses an older format (no sections), sort its content into the four sections below.
+
+Write the merged summary in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it:
+## Decided
+Decisions, agreements, and conventions that have been settled.
+## Key facts
+Facts and conclusions you will need later and cannot infer from what is preserved above.
+## Open items
+Things not yet finished, not yet concluded, or promised for follow-up, one per line.
+## Verbatim facts
+Numbers, IPs, paths, commands, amounts, dates, names, and the exact wording of decisions — anything easy to get wrong — copied character for character, never paraphrased, converted, or shortened.
+
+This summary can be at most {budget} characters in one output; the output stops at that limit. This step only writes the summary and performs no action, so just output the text.`,
+    'agent.compress_summary_previous_rolling': `[Summary prepared in the background earlier (not yet formally archived)]\n\n{summary}`,
+    'agent.compress_chunk_prompt': `Below is block {index} of {total} from a longer conversation; this block will be archived together with the whole conversation. Other blocks are summarized separately, and all block summaries are merged into one complete summary at the end. You are responsible only for this block.
+
+Anything outside this block is not in front of you: earlier and later conversation, and the final merged summary, do not pass through you. The originals are not lost: after archiving they can be retrieved with recall(archive_id).
+
+Write this block's summary in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it:
+## Decided
+Decisions, agreements, and conventions settled within this block.
+## Key facts
+Facts and conclusions from this block that will be needed later and cannot be inferred from elsewhere.
+## Open items
+Things from this block not yet finished, not yet concluded, or promised for follow-up, one per line.
+## Verbatim facts
+Numbers, IPs, paths, commands, amounts, dates, names, and the exact wording of decisions — anything easy to get wrong — copied character for character, never paraphrased, converted, or shortened.
+
+This block summary can be at most {budget} characters in one output. This step only writes the summary and performs no action, so just output the text.`,
+    'agent.compress_merge_prompt': `Below are {total} block summaries of the same long conversation, in time order. The conversation is about to be archived and replaced by one complete summary that you merge from them. A block marked "summary failed" is not a summary but a verbatim excerpt of that block; its content still has to be merged in.
+
+After archiving, what you will still have:
+- Every original request the user made in this session (verbatim)
+- The final reply and status of each finished task
+- The most recent {keepRecent} rounds of full conversation (including tool calls and results)
+- The merged summary you are writing now
+
+The originals are not lost: they can be retrieved with recall(archive_id), though each retrieval costs a tool call.
+
+Write the merged summary in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it. Where several blocks mention the same thing, the later block wins:
+## Decided
+Decisions, agreements, and conventions that have been settled.
+## Key facts
+Facts and conclusions you will need later and cannot infer from what is preserved above.
+## Open items
+Things not yet finished, not yet concluded, or promised for follow-up, one per line.
+## Verbatim facts
+Numbers, IPs, paths, commands, amounts, dates, names, and the exact wording of decisions — anything easy to get wrong — copied character for character, never paraphrased, converted, or shortened.
+
+This summary can be at most {budget} characters in one output; the output stops at that limit. This step only writes the summary and performs no action, so just output the text.`,
+    'agent.compress_verify_prompt': `Below is first the source text of a conversation (possibly slimmed: long tool outputs keep only head and tail), then the summary written for it. This conversation is about to be archived; afterwards only the summary remains in sight, and the originals cost a tool call to retrieve.
+
+Compare the summary against the source and output only a patch, nothing else. The patch has two parts:
+
+## Additions
+Content present in the source but missing from the summary, grouped by the section it belongs to (use the summary's section headings: Decided / Key facts / Open items / Verbatim facts), one item per line starting with "- ". Check three places in particular: settled decisions that were dropped, unfinished items that were dropped, and values such as numbers, IPs, paths, commands, amounts, and dates that were dropped.
+## Corrections
+Values or facts in the summary that do not match the source, one per line starting with "- ", in this format: "the source wording" → "the summary wording".
+
+If there is nothing to add and nothing to correct, output exactly one line: NO_PATCH.
+
+This step only outputs the patch and performs no action.`,
+    'agent.compress_chunk_placeholder': `[Block {index} of {total}: summary failed; below is a head-and-tail excerpt of that block's original text]\n\n{excerpt}`,
+    'agent.compress_program_added_facts': '(The following key items were added by programmatic verbatim check: missing from the summary, present in the source)',
+    'agent.compress_previous_summary_label': '[Previous summary]',
+    'agent.compress_chunk_label': '[Block {index}]',
+    'agent.compress_summary_label': '[Summary]',
     'agent.companion_pick_prompt': `The user clicked "Create task from here" on one segment of the companion conversation and wants to turn it into a new task.
 The new task is a brand-new conversation: it only knows the selected segments carried into it (each with its full process) and nothing else that was discussed. Leaving out a relevant segment means it lacks background it needs for this job; carrying an unrelated segment means it lugs around content it has no use for. Segment {anchor} is always carried, and nothing after it is.
 The sidebar recognizes this new task by a short title (about 8–10 words, under 40 characters). The title is based only on the segments that will be carried in.

@@ -14,6 +14,21 @@ import { estimateTextTokens } from './token-estimate'
 import { t } from './i18n'
 import { createLogger } from '../../utils/logger'
 import { resolveRequestBudget, resolveSummaryBudget, type SummaryBudget } from '../ai-request-budget'
+import { slimConversationForSummary } from './summary-copy'
+import {
+  chunkMessages,
+  messagesChars,
+  runWithConcurrency,
+  buildChunkPlaceholder,
+  normalizeStructuredSummary,
+  parseSummaryPatch,
+  applySummaryPatch,
+  programmaticVerifySummary,
+  DEFAULT_COMPACTION_QUALITY_FLAGS,
+  DEFAULT_COMPACTION_QUALITY_TUNABLES,
+  type CompactionQualityFlags,
+  type CompactionQualityTunables
+} from './compaction-quality'
 
 const log = createLogger('ContextWindow')
 
@@ -105,11 +120,50 @@ export interface ContextWindowDeps {
      * 增量小结（C2）：conversation 不是完整对话，而是「上次小结（首条 user 消息）
      * + 上次小结之后的新增待归档段」。实现方据此改用合并提示词；archiveRange
      * 此时是增量 conversation 坐标系里的新增段范围，B2 瘦身照常适用。
+     * source='rolling' 时 previousSummary 是滚动预摘要（尚未正式归档），
+     * 实现方改用不带归档 ID 的包装文案。
      */
-    incremental?: { previousSummary: string; archiveId: string }
+    incremental?: { previousSummary: string; archiveId: string; source?: 'archive' | 'rolling' }
     /** 增量时供实现方做记忆刷新等的完整对话原文；缺省即 conversation 本身 */
     memoryConversation?: AiMessage[]
+    /**
+     * 结构化摘要（压缩四期）：实现方改用固定四段（已定事项/关键事实/
+     * 未完成事项/关键原文）的提示词。缺省散文版（既有行为）。
+     */
+    format?: 'structured'
   }) => Promise<string | null>
+  /**
+   * 按指令问一段对话（压缩四期原语）：分块摘要、合并、校验都经它调用。
+   * conversation 是独立的一段材料（不要求是完整对话），instruction 是这次
+   * 要它做的事，返回纯文本；不可用/失败返回 null。
+   * 宿主未提供时四期管线自动退回单遍路径（summarizeMessages），行为同三期。
+   */
+  summarizeSegment?: (opts: {
+    conversation: AiMessage[]
+    instruction: string
+    purpose: string
+  }) => Promise<string | null>
+  /**
+   * 交接前拿原文刷一次长期记忆（与 summarizeMessages 实现方在主路径上做的
+   * 是同一件事）。分块路径不经 summarizeMessages，由引擎在生成成功后经它
+   * 补上，保证哪条管线交接、记忆刷新都不缺席。宿主未提供则跳过。
+   */
+  refreshMemoryBeforeHandoff?: (conversation: AiMessage[]) => void
+  /**
+   * 滚动预摘要锚点（压缩四期）：宿主持有一份后台预先整理的小结时，
+   * 若它覆盖的正是 [fromIndex, coverToIndex) 且与当前历史前缀一致，
+   * 返回它供增量小结采用（正式压缩只摘 coverToIndex 之后的新增尾段）。
+   * 没有可用预摘要返回 null（常态：首次压缩、预摘要已被消费、历史已变）。
+   */
+  getRollingSummaryAnchor?: (
+    messages: AiMessage[],
+    fromIndex: number,
+    toIndex: number
+  ) => { summary: string; coverToIndex: number } | null
+  /** 四期能力开关（分块/结构化/校验/滚动）；缺省全开（与 config 默认一致）。 */
+  getCompactionQualityFlags?: () => CompactionQualityFlags
+  /** 四期可调常量覆盖（仅测试注入用——生产代码不要传）。 */
+  compactionQualityTunables?: Partial<CompactionQualityTunables>
   /**
    * 主动压缩的最小可压缩范围（tokens），缺省用 MIN_PROACTIVE_RANGE_TOKENS。
    * 仅测试注入用——生产代码不要传。
@@ -175,9 +229,14 @@ export interface BackgroundCompactionPlan {
   /** B2 瘦身范围（快照坐标系） */
   archiveRange: { fromIndex: number; toIndex: number }
   /** 增量小结锚点（C2）；null 走全量 */
-  incremental: { previousSummary: string; archiveId: string; segmentStart: number } | null
+  incremental: { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling' } | null
   /** 快照正文总字符数（日志用） */
   snapshotChars: number
+  /**
+   * 滚动预摘要计划专用：本次预摘要覆盖到的下标（快照坐标系，= archiveRange.toIndex）。
+   * 正式计划为 undefined。Agent 据此存滚动状态，供正式压缩时作增量锚点。
+   */
+  rollingCoverToIndex?: number
 }
 
 /** 后台压缩换入的结果：applied 已换入；stale 前缀已变、结果作废；noop 当前结构不可压缩 */
@@ -318,6 +377,16 @@ export class ContextWindowManager {
    */
   resetForNewRun(): void {
     this._proactiveCompressStalled = false
+  }
+
+  /** 四期能力开关：宿主没注入时全开（与 config 默认一致）。 */
+  private qualityFlags(): CompactionQualityFlags {
+    return this.deps.getCompactionQualityFlags?.() ?? DEFAULT_COMPACTION_QUALITY_FLAGS
+  }
+
+  /** 四期可调常量：缺省值 + 注入覆盖。 */
+  private qualityTunables(): CompactionQualityTunables {
+    return { ...DEFAULT_COMPACTION_QUALITY_TUNABLES, ...(this.deps.compactionQualityTunables ?? {}) }
   }
 
   constructor(private deps: ContextWindowDeps) {}
@@ -976,6 +1045,63 @@ export class ContextWindowManager {
   }
 
   /**
+   * 滚动预摘要的计划（压缩四期）：还没到正式压缩阈值时，若距上次预摘要
+   * 覆盖点新增的可压缩内容已超过增长阈值，就先在后台把预摘要往前滚一截。
+   * 计划结构与正式后台压缩同构（同一套范围/保留轮数/增量锚点口径），
+   * 生成走 generateBackgroundSummary 同一条引擎；产物不直接换入，
+   * 由 Agent 存下，正式压缩时经 planIncrementalSummary 的滚动锚点采用。
+   *
+   * prev 是上次预摘要的状态（覆盖到的下标 + 当时的快照）：当前历史不再以
+   * 它为前缀（被压缩过/被改过）时它自动作废，覆盖点从本次范围起点重算。
+   * 新增量不足阈值返回 null——滚动是攒着用的，不为几十字跑一趟。
+   */
+  planRollingSummary(
+    run: AgentRun,
+    prev?: { coverToIndex: number; snapshotMessages: AiMessage[] } | null
+  ): BackgroundCompactionPlan | null {
+    if (!this.qualityFlags().rolling) return null
+    if (this._proactiveCompressStalled) return null
+    const range = this.findCompressibleRange(run, 2)
+    if (!range) return null
+    const keepRecent = this.decideKeepRecent(run, range)
+    const effectiveRange = keepRecent === 2 ? range : this.findCompressibleRange(run, keepRecent)
+    if (!effectiveRange) return null
+    const fromIndex = effectiveRange.lastUserIndex + 1
+    const toIndex = fromIndex + effectiveRange.toCompress.length
+
+    let coveredTo = fromIndex
+    if (prev && prev.snapshotMessages.length > 0 && backgroundSnapshotMatches(run.messages, prev.snapshotMessages)) {
+      coveredTo = Math.min(Math.max(prev.coverToIndex, fromIndex), toIndex)
+    }
+    const growthChars = messagesChars(run.messages.slice(coveredTo, toIndex))
+    const growthThreshold = this.qualityTunables().rollingGrowthChars
+    if (growthChars < growthThreshold) {
+      log.info(`Rolling pre-summary skipped: growth ${growthChars} chars < threshold ${growthThreshold}`)
+      return null
+    }
+
+    const snapshotMessages = JSON.parse(JSON.stringify(run.messages)) as AiMessage[]
+    const snapshotRange = {
+      lastUserIndex: effectiveRange.lastUserIndex,
+      toCompress: snapshotMessages.slice(fromIndex, toIndex)
+    }
+    const snapshotChars = snapshotMessages.reduce((n, m) => n + (m.content?.length ?? 0), 0)
+    log.info(
+      `Rolling pre-summary snapshot taken: covers up to index ${toIndex}, ` +
+      `growth ${growthChars} chars since index ${coveredTo}`
+    )
+    return {
+      snapshotMessages,
+      keepRecent,
+      range: snapshotRange,
+      archiveRange: { fromIndex, toIndex },
+      incremental: this.planIncrementalSummary(run, effectiveRange),
+      snapshotChars,
+      rollingCoverToIndex: toIndex
+    }
+  }
+
+  /**
    * 把后台小结换进当前历史。换入前逐条校验：当前历史的前缀（快照覆盖的长度内）
    * 必须与快照一致——快照之后只许追加，不许改动或截断。对不上就丢弃这次结果
    * （stale），旧历史照用，绝不硬套一份对不上的摘要。
@@ -1118,22 +1244,53 @@ export class ContextWindowManager {
   private planIncrementalSummary(
     run: AgentRun,
     range: { lastUserIndex: number; toCompress: AiMessage[] }
-  ): { previousSummary: string; archiveId: string; segmentStart: number } | null {
+  ): { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling' } | null {
     const fromIndex = range.lastUserIndex + 1
+    const toIndex = fromIndex + range.toCompress.length
     const first = run.messages[fromIndex]
-    if (!first || first.role !== 'assistant') return null
-    const archiveId = parseCompressedSummaryArchiveId(first.content)
-    if (!archiveId) return null
-    const archive = (run.compressedArchives ?? []).find(a => a.id === archiveId)
-    if (!archive || !archive.summary?.trim()) return null
-    const segmentStart = fromIndex + 1
-    if (segmentStart >= fromIndex + range.toCompress.length) return null
-    return { previousSummary: archive.summary, archiveId, segmentStart }
+    if (first && first.role === 'assistant') {
+      const archiveId = parseCompressedSummaryArchiveId(first.content)
+      if (archiveId) {
+        const archive = (run.compressedArchives ?? []).find(a => a.id === archiveId)
+        if (archive?.summary?.trim()) {
+          const segmentStart = fromIndex + 1
+          if (segmentStart < toIndex) {
+            return { previousSummary: archive.summary, archiveId, segmentStart, source: 'archive' }
+          }
+        }
+      }
+    }
+    // 滚动预摘要锚点（四期）：段首不是已归档小结时，若宿主持有一份覆盖本段
+    // 前缀的预摘要，就用它当「上次小结」——正式压缩只摘覆盖点之后的新增尾段。
+    // 采用条件由宿主把关（前缀一致、覆盖范围对齐），这里只要求覆盖点之后
+    // 确有新增段可摘；没有新增段说明预摘要已覆盖全段，不必再压。
+    if (this.qualityFlags().rolling && this.deps.getRollingSummaryAnchor) {
+      const anchor = this.deps.getRollingSummaryAnchor(run.messages, fromIndex, toIndex)
+      if (anchor && anchor.summary.trim() && anchor.coverToIndex > fromIndex && anchor.coverToIndex < toIndex) {
+        log.info(
+          `Rolling pre-summary adopted as incremental anchor: covers up to index ${anchor.coverToIndex}, ` +
+          `only the tail segment will be summarized`
+        )
+        return {
+          previousSummary: anchor.summary,
+          archiveId: 'rolling',
+          segmentStart: anchor.coverToIndex,
+          source: 'rolling'
+        }
+      }
+    }
+    return null
   }
 
   /**
    * 主动压缩的摘要：优先让 AI 写交接小结（写给未来的自己），
    * 失败/不可用才回退固定模板。
+   *
+   * 四期管线（SPEC「摘要质量极致化」）：待摘段够长时先走分块并行
+   * （切块→并行分块摘要→合并），否则走单遍（增量优先、全量兜底，
+   * 与三期同一条路）；草稿出来后按开关做结构化规范化与双遍校验回补。
+   * 任一四期环节失败都回退到更朴素的上一层，绝不让压缩整体落空；
+   * 宿主没提供 summarizeSegment 原语时四期管线整体不启用，行为同三期。
    *
    * 有增量锚点时先试增量（只送上次小结 + 新增段，见 planIncrementalSummary）；
    * 增量调用返回空或抛错，一律回退到下面原有的全量调用，绝不因为增量失败
@@ -1144,10 +1301,42 @@ export class ContextWindowManager {
     keepRecent: number,
     userHint?: string,
     archiveRange?: { fromIndex: number; toIndex: number },
-    incremental?: { previousSummary: string; archiveId: string; segmentStart: number } | null
+    incremental?: { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling' } | null
   ): Promise<string> {
+    const flags = this.qualityFlags()
     const summarize = this.deps.summarizeMessages
-    if (summarize) {
+
+    // 待摘源材料：分块的切块对象、校验的对照原文都取它。
+    // 增量时是新增段（上次小结另行作为合并材料与校验上下文，不重复切块）。
+    const sourceSegment = incremental && archiveRange
+      ? conversation.slice(incremental.segmentStart, archiveRange.toIndex)
+      : archiveRange
+        ? conversation.slice(archiveRange.fromIndex, archiveRange.toIndex)
+        : conversation
+    const sourceText = [
+      incremental?.previousSummary ?? '',
+      ...sourceSegment.map(m => (typeof m.content === 'string' ? m.content : ''))
+    ].filter(Boolean).join('\n')
+
+    let draft: string | null = null
+    let viaChunked = false
+
+    // —— 分块并行（四期）：段够长、开关开、原语可用才走 ——
+    if (flags.chunking && this.deps.summarizeSegment && sourceSegment.length > 1) {
+      const segmentChars = messagesChars(sourceSegment)
+      if (segmentChars > this.qualityTunables().chunkThresholdChars) {
+        try {
+          draft = await this.buildChunkedSummary(sourceSegment, incremental?.previousSummary ?? null, keepRecent, userHint)
+          viaChunked = draft !== null
+        } catch (err) {
+          log.warn(`Chunked summary pipeline failed, falling back to single-pass summary: ${err}`)
+          draft = null
+        }
+      }
+    }
+
+    // —— 单遍（三期原路）：增量优先、全量兜底 ——
+    if (!draft && summarize) {
       if (incremental && archiveRange) {
         try {
           // 增量 conversation：第 0 条是上次小结（包成 user 消息给出），
@@ -1156,10 +1345,12 @@ export class ContextWindowManager {
           const incConversation: AiMessage[] = [
             {
               role: 'user',
-              content: t('agent.compress_summary_previous_context', {
-                archiveId: incremental.archiveId,
-                summary: incremental.previousSummary
-              })
+              content: incremental.source === 'rolling'
+                ? t('agent.compress_summary_previous_rolling', { summary: incremental.previousSummary })
+                : t('agent.compress_summary_previous_context', {
+                    archiveId: incremental.archiveId,
+                    summary: incremental.previousSummary
+                  })
             },
             ...segment
           ]
@@ -1168,31 +1359,190 @@ export class ContextWindowManager {
             keepRecent,
             userHint,
             archiveRange: { fromIndex: 1, toIndex: 1 + segment.length },
-            incremental: { previousSummary: incremental.previousSummary, archiveId: incremental.archiveId },
-            memoryConversation: conversation
+            incremental: {
+              previousSummary: incremental.previousSummary,
+              archiveId: incremental.archiveId,
+              ...(incremental.source ? { source: incremental.source } : {})
+            },
+            memoryConversation: conversation,
+            ...(flags.structured ? { format: 'structured' as const } : {})
           })
           if (incSummary && incSummary.trim()) {
             log.info(
               `Incremental summary used (archive ${incremental.archiveId}): ` +
               `sent ${incConversation.length} of ${conversation.length} messages`
             )
-            return incSummary.trim()
+            draft = incSummary.trim()
+          } else {
+            log.warn('Incremental summary returned empty; falling back to full-conversation summary')
           }
-          log.warn('Incremental summary returned empty; falling back to full-conversation summary')
         } catch (err) {
           log.warn(`Incremental summary failed, falling back to full-conversation summary: ${err}`)
         }
       }
-      try {
-        // keepRecent 如实传给提示词：小结里说"还能看到最近几轮"必须与实际保留一致，
-        // 模型据此判断哪些内容不必重复写
-        const aiSummary = await summarize({ conversation, keepRecent, userHint, archiveRange })
-        if (aiSummary && aiSummary.trim()) return aiSummary.trim()
-      } catch (err) {
-        log.warn(`AI 小结生成失败，回退固定模板: ${err}`)
+      if (!draft) {
+        try {
+          // keepRecent 如实传给提示词：小结里说"还能看到最近几轮"必须与实际保留一致，
+          // 模型据此判断哪些内容不必重复写
+          const aiSummary = await summarize({
+            conversation,
+            keepRecent,
+            userHint,
+            archiveRange,
+            ...(flags.structured ? { format: 'structured' as const } : {})
+          })
+          if (aiSummary && aiSummary.trim()) draft = aiSummary.trim()
+        } catch (err) {
+          log.warn(`AI 小结生成失败，回退固定模板: ${err}`)
+        }
       }
     }
-    return this.buildProactiveTemplateSummary()
+
+    if (!draft) return this.buildProactiveTemplateSummary()
+
+    // 分块路径不经 summarizeMessages，交接前的记忆刷新由引擎在这里补上
+    // （单遍路径的实现方自己会做，不重复）。
+    if (viaChunked) {
+      try {
+        this.deps.refreshMemoryBeforeHandoff?.(conversation)
+      } catch (err) {
+        log.warn(`Memory refresh before handoff failed (chunked path): ${err}`)
+      }
+    }
+
+    // —— 结构化规范化：四段齐全由代码保证 ——
+    if (flags.structured) {
+      draft = normalizeStructuredSummary(draft)
+    }
+
+    // —— 双遍校验回补：模型补丁一遍 + 程序逐字核对兜底 ——
+    if (flags.verify && this.deps.summarizeSegment) {
+      try {
+        draft = await this.verifyAndRepairSummary(draft, sourceSegment, incremental?.previousSummary ?? null, sourceText)
+      } catch (err) {
+        log.warn(`Summary verification failed, using the unverified draft: ${err}`)
+      }
+    } else if (flags.verify) {
+      // 没有模型原语时模型校验做不了，程序逐字核对仍照常兜底
+      draft = programmaticVerifySummary(draft, sourceText).summary
+    }
+
+    return draft.trim()
+  }
+
+  /**
+   * 分块并行摘要：待摘段按回合边界切块，并行各写一份分块摘要，再合并成一份。
+   * 任一块失败降级为该块的原文摘录占位（合并时明示），不拖垮整轮；
+   * 合并本身失败返回 null，由调用方回退单遍。
+   */
+  private async buildChunkedSummary(
+    segment: AiMessage[],
+    previousSummary: string | null,
+    keepRecent: number,
+    userHint?: string
+  ): Promise<string | null> {
+    const summarizeSegment = this.deps.summarizeSegment
+    if (!summarizeSegment) return null
+    const tunables = this.qualityTunables()
+    const chunks = chunkMessages(segment, tunables.chunkMaxChars)
+    if (chunks.length < 2) return null
+    const budgetChars = this.getSummaryBudget().chars
+    const hintSuffix = userHint?.trim()
+      ? `\n\n${t('agent.compress_summary_user_hint', { hint: userHint.trim() })}`
+      : ''
+
+    const parts = await runWithConcurrency(chunks, tunables.chunkConcurrency, async (chunk, index) => {
+      // 每块先按 B2 同一手法瘦身副本（长工具输出换指针+摘录），原文不动
+      const slimmed = slimConversationForSummary(chunk, { fromIndex: 0, toIndex: chunk.length })
+      let text: string | null = null
+      try {
+        text = await summarizeSegment({
+          conversation: slimmed,
+          instruction: t('agent.compress_chunk_prompt', {
+            index: index + 1,
+            total: chunks.length,
+            budget: budgetChars
+          }) + hintSuffix,
+          purpose: `Compaction chunk summary ${index + 1}/${chunks.length}`
+        })
+      } catch (err) {
+        log.warn(`Chunk ${index + 1}/${chunks.length} summary failed, using excerpt placeholder: ${err}`)
+      }
+      if (text?.trim()) return { ok: true, text: text.trim() }
+      log.warn(`Chunk ${index + 1}/${chunks.length} summary returned empty, using excerpt placeholder`)
+      return { ok: false, text: buildChunkPlaceholder(chunk, index, chunks.length) }
+    })
+    const failedCount = parts.filter(p => !p.ok).length
+    log.info(
+      `Chunked summary: ${chunks.length} chunks (${messagesChars(segment)} chars), ` +
+      `${failedCount} fell back to excerpt placeholders`
+    )
+
+    const material: string[] = []
+    if (previousSummary) material.push(`${t('agent.compress_previous_summary_label')}\n${previousSummary}`)
+    parts.forEach((part, i) => material.push(`${t('agent.compress_chunk_label', { index: i + 1 })}\n${part.text}`))
+    const merged = await summarizeSegment({
+      conversation: [{ role: 'user', content: material.join('\n\n') }],
+      instruction: t('agent.compress_merge_prompt', {
+        total: chunks.length,
+        keepRecent,
+        budget: budgetChars
+      }) + hintSuffix,
+      purpose: 'Compaction chunk merge'
+    })
+    if (!merged?.trim()) {
+      log.warn('Chunk merge returned empty; falling back to single-pass summary')
+      return null
+    }
+    return merged.trim()
+  }
+
+  /**
+   * 双遍校验回补（只此一遍）：先请模型对照原文产出补丁（补漏项/纠数值）
+   * 并应用，再由程序做逐字核对兜底（补缺失关键信息、剔无源数值）。
+   * 模型校验失败/返回空就跳过它、只走程序核对——校验是加分项，
+   * 失败不许拖垮摘要本身。
+   */
+  private async verifyAndRepairSummary(
+    draft: string,
+    sourceSegment: AiMessage[],
+    previousSummary: string | null,
+    sourceText: string
+  ): Promise<string> {
+    const summarizeSegment = this.deps.summarizeSegment
+    if (!summarizeSegment) return programmaticVerifySummary(draft, sourceText).summary
+
+    let result = draft
+    try {
+      const slimmed = slimConversationForSummary(sourceSegment, { fromIndex: 0, toIndex: sourceSegment.length })
+      const verifyConversation: AiMessage[] = [
+        ...(previousSummary
+          ? [{ role: 'user' as const, content: `${t('agent.compress_previous_summary_label')}\n${previousSummary}` }]
+          : []),
+        ...slimmed,
+        { role: 'user', content: `${t('agent.compress_summary_label')}\n${draft}` }
+      ]
+      const patchText = await summarizeSegment({
+        conversation: verifyConversation,
+        instruction: t('agent.compress_verify_prompt'),
+        purpose: 'Compaction summary verification'
+      })
+      if (patchText?.trim()) {
+        const patch = parseSummaryPatch(patchText)
+        const applied = applySummaryPatch(result, patch)
+        if (applied.appliedCount > 0) {
+          log.info(`Summary verification patch applied: ${applied.appliedCount} items`)
+          result = applied.summary
+        } else {
+          log.info('Summary verification: no patch items applied')
+        }
+      } else {
+        log.warn('Summary verification returned empty; proceeding with programmatic check only')
+      }
+    } catch (err) {
+      log.warn(`Summary verification call failed, proceeding with programmatic check only: ${err}`)
+    }
+    return programmaticVerifySummary(result, sourceText).summary
   }
 
   /**

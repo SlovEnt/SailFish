@@ -17,7 +17,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import type { AgentRecord, AgentStepRecord, ApprovalMode, CommandChannelMode, ExpertTeamView, OrganizationView, SubAgentResult } from '@shared/types'
-import { isApprovalMode, isCommandChannelMode, isAssignedBy } from '@shared/types'
+import { isApprovalMode, isCommandChannelMode, isAssignedBy, normalizeSessionScope } from '@shared/types'
 import {
   forEachBoundedJsonlLineAsync,
   forEachBoundedJsonlLineSync,
@@ -58,6 +58,7 @@ export interface SessionMeta {
   titleLocked?: boolean
   approval?: AgentRecord['approval']
   commandChannel?: AgentRecord['commandChannel']
+  scope?: AgentRecord['scope']
   assignedBy?: AgentRecord['assignedBy']
   goal?: AgentRecord['goal']
   finalResult?: string
@@ -151,6 +152,10 @@ function recordToMeta(record: AgentRecord, stepCount: number, messageCount: numb
   if (record.titleLocked) meta.titleLocked = true
   if (record.approval) meta.approval = record.approval
   if (record.commandChannel) meta.commandChannel = record.commandChannel
+  // 作用域解除时记录上就没有这一项；整份重写元数据不沿用旧的（与 goal 同口径）
+  const recordScope = normalizeSessionScope(record.scope)
+  if (recordScope) meta.scope = recordScope
+  else delete meta.scope
   if (record.assignedBy) meta.assignedBy = record.assignedBy
   // 目标清掉时记录上就没有这一项；整份重写元数据不沿用旧的
   if (record.goal) meta.goal = { ...record.goal }
@@ -196,6 +201,7 @@ function metaToRecord(meta: SessionMeta, steps: AgentStepRecord[], messages: Age
     titleLocked: meta.titleLocked,
     ...(isApprovalMode(meta.approval) ? { approval: meta.approval } : {}),
     ...(isCommandChannelMode(meta.commandChannel) ? { commandChannel: meta.commandChannel } : {}),
+    ...(normalizeSessionScope(meta.scope) ? { scope: normalizeSessionScope(meta.scope) } : {}),
     ...(isAssignedBy(meta.assignedBy) ? { assignedBy: meta.assignedBy } : {}),
     ...(meta.goal ? { goal: meta.goal } : {}),
     steps,
@@ -585,6 +591,25 @@ export function updateSessionCommandChannel(
   if (!meta) return false
   if (meta.commandChannel === mode) return true
   meta.commandChannel = mode
+  writeMeta(dir, meta)
+  return true
+}
+
+/** 仅更新作用域（只改 meta.json）。传 undefined = 解除锁定。目录不存在则返回 false。 */
+export function updateSessionScope(
+  agentDir: string,
+  dateStr: string,
+  recordId: string,
+  scope: import('@shared/types').SessionScope | undefined
+): boolean {
+  const dir = sessionDir(agentDir, dateStr, recordId)
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false
+  const meta = readMeta(dir)
+  if (!meta) return false
+  const next = normalizeSessionScope(scope)
+  if (JSON.stringify(normalizeSessionScope(meta.scope)) === JSON.stringify(next)) return true
+  if (next) meta.scope = next
+  else delete meta.scope
   writeMeta(dir, meta)
   return true
 }

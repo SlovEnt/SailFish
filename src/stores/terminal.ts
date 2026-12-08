@@ -111,6 +111,8 @@ export interface AgentState {
   approval?: ApprovalMode
   /** 这场对话自己的执行方式；缺省 = auto（模型自选） */
   commandChannel?: CommandChannelMode
+  /** 这场对话被用户 `@` 锁定的操作范围；缺省 = 没锁定 */
+  scope?: import('@shared/types').SessionScope
   /** 这场任务是谁派的（目前只有联络）；缺省 = 用户自己开的。侧栏实时会话行据此标出身 */
   assignedBy?: AssignedBy
   /** 这场任务挂着的目标；界面胶囊和空闲续跑都看它 */
@@ -3011,6 +3013,15 @@ export const useTerminalStore = defineStore('terminal', () => {
     if (!tab) return
     tab.agentState = { ...(tab.agentState ?? { isRunning: false, steps: [] }), commandChannel: mode }
   }
+  /** 记下这场对话的作用域（界面显示用；后端那场由调用方另行通知）。undefined = 解除锁定 */
+  function setAgentScope(tabId: string, scope: import('@shared/types').SessionScope | undefined): void {
+    const tab = tabs.value.find(t => t.id === tabId)
+    if (!tab) return
+    const next = { ...(tab.agentState ?? { isRunning: false, steps: [] }) }
+    if (scope) next.scope = scope
+    else delete next.scope
+    tab.agentState = next
+  }
 
   /**
    * 设置 Agent 会话 ID 和开始时间（用于会话级保存）
@@ -3324,6 +3335,7 @@ export const useTerminalStore = defineStore('terminal', () => {
         contextBar: preserveSession ? tab.agentState?.contextBar : undefined,
         approval: preserveSession ? tab.agentState?.approval : undefined,
         commandChannel: preserveSession ? tab.agentState?.commandChannel : undefined,
+        scope: preserveSession ? tab.agentState?.scope : undefined,
         assignedBy: preserveSession ? tab.agentState?.assignedBy : undefined,
       }
     }
@@ -3510,6 +3522,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     userDismissedSkills?: string[]
     approval?: ApprovalMode
     commandChannel?: CommandChannelMode
+    scope?: import('@shared/types').SessionScope
     assignedBy?: AssignedBy
     goal?: GoalContract
   }): void {
@@ -3571,6 +3584,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       ...(record.title?.trim() ? { title: record.title.trim() } : {}),
       ...(record.approval ? { approval: record.approval } : {}),
       ...(record.commandChannel ? { commandChannel: record.commandChannel } : {}),
+      ...(record.scope ? { scope: record.scope } : {}),
       ...(record.assignedBy ? { assignedBy: record.assignedBy } : {}),
       ...(record.goal ? { goal: record.goal } : {}),
       steps: steps,
@@ -4440,6 +4454,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     claimConversation,
     setAgentApproval,
     setAgentCommandChannel,
+    setAgentScope,
     findTabIdByPtyId,
     getAgentState,
     setAgentRunning,

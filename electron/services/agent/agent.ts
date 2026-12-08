@@ -65,6 +65,7 @@ import {
   type ApprovalMode,
   type CommandChannelMode,
   type AssignedBy,
+  type SessionScope,
   type AutoReviewTrail,
   type VisibleConversationSkill,
   type GoalContract as GoalSnapshot,
@@ -254,6 +255,9 @@ export abstract class Agent {
 
   /** 执行方式：会话还没建好时先记在这里，建好后交给会话 */
   private _armedCommandChannel?: CommandChannelMode
+  /** 作用域：会话还没建好时先记在这里，建好后交给会话（undefined 也可能是「已解除」，故另带标志） */
+  private _armedScope?: SessionScope
+  private _hasArmedScope = false
 
   /** 这场是谁派的：会话还没建好时先记在这里，新会话建好时交给它（用掉就清） */
   private _armedAssignedBy?: AssignedBy
@@ -1807,6 +1811,30 @@ export abstract class Agent {
   }
 
   /**
+   * 这场对话锁定的操作范围：会话已定的为准；会话还没建好时是先记下的那个。
+   * 没锁过时 undefined。
+   */
+  getScope(): SessionScope | undefined {
+    return this._conversation?.scope ?? (this._hasArmedScope ? this._armedScope : undefined)
+  }
+
+  /**
+   * 改这场对话的作用域，正在跑的这一轮立即按新范围核对。
+   * 会话还没建好时先记着，建好时交给它；已建好的落盘。传 undefined = 解除锁定。
+   */
+  setScope(scope: SessionScope | undefined): void {
+    const conv = this._conversation
+    if (!conv) {
+      this._armedScope = scope
+      this._hasArmedScope = true
+      return
+    }
+    if (conv.setScope(scope)) {
+      this.services.historyService?.updateConversationScope(conv.id, conv.scope)
+    }
+  }
+
+  /**
    * 改这场对话的审批方式，正在跑的这一轮立即按新方式问。
    * 会话还没建好时先记着，建好时交给它；已建好的落盘。
    */
@@ -1878,6 +1906,12 @@ export abstract class Agent {
       const armedChannel = this._armedCommandChannel
       this._armedCommandChannel = undefined
       if (armedChannel) conv.setCommandChannel(armedChannel)
+      // 会话建好前先记下的作用域：交给会话（已有自己的时不覆盖），用掉就清
+      if (this._hasArmedScope) {
+        conv.adoptScope(this._armedScope)
+        this._hasArmedScope = false
+        this._armedScope = undefined
+      }
     }
     const approval = conv?.approval
     const mode = override ?? (approval ? executionModeOfApproval(approval) : this.executionMode)
@@ -3562,6 +3596,7 @@ export abstract class Agent {
         bondContext: this.resolveBondContext(),
         isOnboarding,
         goal: this._conversation?.goal?.snapshot(),
+        sessionScope: this._conversation?.scope,
       }
 
       const systemPrompt = this.buildSystemPrompt(run.context, promptOptions)
@@ -6671,6 +6706,8 @@ export abstract class Agent {
         if (!run.hostOperations) run.hostOperations = new Map()
         if (meta?.toolCallId) run.hostOperations.set(meta.toolCallId, hostId)
       },
+      // 作用域核对只约束主会话：伙计有自己的远程授权（RemoteGrant），不走这道
+      getSessionScope: this._isSubAgent ? undefined : () => this.getScope(),
       taskSupervisor: this.services.taskSupervisor,
     }
   }

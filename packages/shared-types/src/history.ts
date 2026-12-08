@@ -90,6 +90,8 @@ export interface AgentRecord {
   approval?: import('./agent').ApprovalMode
   /** 这场对话自己的执行方式（命令走可见终端还是后台）。缺省（老记录）= auto 模型自选 */
   commandChannel?: import('./agent').CommandChannelMode
+  /** 这场对话被用户 `@` 锁定的操作范围。缺省（没锁过 / 老记录）= 不限制 */
+  scope?: import('./agent').SessionScope
   /**
    * 这场任务是谁派的（目前只有联络）。建的时候定下、不再变。
    * 缺省 = 用户自己开的，或这条记录出现在记下出身之前——两者分不出，也不去猜。

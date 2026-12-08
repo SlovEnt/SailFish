@@ -210,6 +210,10 @@ export class HistoryService {
   updateConversationCommandChannel(id: string, mode: import('@shared/types').CommandChannelMode): boolean {
     return this.agentRecordStore.updateCommandChannel(id, mode)
   }
+  /** 仅更新一场对话的作用域（委派 AgentRecordStore.updateScope）。 */
+  updateConversationScope(id: string, scope: import('@shared/types').SessionScope | undefined): boolean {
+    return this.agentRecordStore.updateScope(id, scope)
+  }
 
   /** 保存（或更新）产出物面板清单到指定记录（委派 store）。 */
   saveArtifacts(recordId: string, artifacts: import('@shared/types').CanvasArtifact[]): void {

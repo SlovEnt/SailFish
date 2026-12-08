@@ -29,9 +29,10 @@ import type {
   ApprovalMode,
   CommandChannelMode,
   AssignedBy,
+  SessionScope,
   PromptUsageMark
 } from '@shared/types'
-import { inferConversationKind, filterPersistableSteps, isApprovalMode, isCommandChannelMode, isAssignedBy } from '@shared/types'
+import { inferConversationKind, filterPersistableSteps, isApprovalMode, isCommandChannelMode, isAssignedBy, normalizeSessionScope } from '@shared/types'
 import { settleOrphanedSubAgents } from '@shared/utils/sub-agent-settle'
 import type { AiMessage } from '../ai.service'
 import { TaskMemoryStore, type LookupToolMeta } from '../agent/task-memory'
@@ -175,6 +176,8 @@ export class Conversation {
   private _approval?: ApprovalMode
   /** 这场对话自己的执行方式；老记录没有 = auto（模型自选） */
   private _commandChannel?: CommandChannelMode
+  /** 这场对话被用户 `@` 锁定的操作范围；没锁过没有，工具动手前按它核对 */
+  private _scope?: SessionScope
   /** 这场任务是谁派的。建时定下、不再变；没有 = 用户自己开的（或记下出身之前的老记录） */
   private _assignedBy?: AssignedBy
 
@@ -310,6 +313,7 @@ export class Conversation {
     if (record.titleLocked) this._titleLocked = true
     this.adoptApproval(record.approval)
     this.adoptCommandChannel(record.commandChannel)
+    this.adoptScope(record.scope)
     this.adoptAssignedBy(record.assignedBy)
     this._goal = GoalContract.fromStored(record.goal) ?? undefined
     this.restoreSavedPromptUsage(record.lastPromptUsage)
@@ -328,6 +332,10 @@ export class Conversation {
   /** 从记录接回执行方式：已经定了的不覆盖 */
   adoptCommandChannel(mode?: CommandChannelMode): void {
     if (!this._commandChannel && isCommandChannelMode(mode)) this._commandChannel = mode
+  }
+  /** 从记录接回作用域：已经定了的不覆盖；记录里的形状先收成规范形 */
+  adoptScope(scope?: SessionScope): void {
+    if (!this._scope) this._scope = normalizeSessionScope(scope)
   }
 
   /** 定下这场是谁派的（新建时，或从记录接回）：已经定了的不覆盖，所以出身一经定下就不再变 */
@@ -380,6 +388,7 @@ export class Conversation {
       ...(this._titleLocked ? { titleLocked: true } : {}),
       ...(this._approval ? { approval: this._approval } : {}),
       ...(this._commandChannel ? { commandChannel: this._commandChannel } : {}),
+      ...(this._scope ? { scope: this._scope } : {}),
       ...(this._assignedBy ? { assignedBy: this._assignedBy } : {}),
       steps: serializableSteps,
       messages: this._messages.map(m => JSON.parse(JSON.stringify(m))),
@@ -439,6 +448,7 @@ export class Conversation {
       ...(this._titleLocked ? { titleLocked: true } : {}),
       ...(this._approval ? { approval: this._approval } : {}),
       ...(this._commandChannel ? { commandChannel: this._commandChannel } : {}),
+      ...(this._scope ? { scope: this._scope } : {}),
       ...(this._assignedBy ? { assignedBy: this._assignedBy } : {}),
       steps: mergedSteps.map(s => Conversation.stepToStepRecord(s)),
       messages: mergedMessages.map(m => JSON.parse(JSON.stringify(m))),
@@ -1285,6 +1295,22 @@ export class Conversation {
   setCommandChannel(mode: CommandChannelMode): boolean {
     if (this._commandChannel === mode) return false
     this._commandChannel = mode
+    this._dirty = true
+    return true
+  }
+  /** 这场对话锁定的操作范围；没锁过为 undefined */
+  get scope(): SessionScope | undefined {
+    return this._scope
+  }
+
+  /**
+   * 改这场的作用域（传 undefined 或收完不锁任何东西的空范围 = 解除锁定）。
+   * 入参先收成规范形；未变化时返回 false（调用方据此跳过写盘）。
+   */
+  setScope(scope: SessionScope | undefined): boolean {
+    const next = normalizeSessionScope(scope)
+    if (JSON.stringify(next) === JSON.stringify(this._scope)) return false
+    this._scope = next
     this._dirty = true
     return true
   }

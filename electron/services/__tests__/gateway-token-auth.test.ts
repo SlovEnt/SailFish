@@ -37,6 +37,7 @@ const chatStub = {
   pendingConfirm: null,
   executionMode: 'relaxed',
   getAgentStatus: () => ({ state: 'idle' }),
+  getTurnStatus: () => null,
   getState: () => ({ isRunning: false, history: [] as unknown[] }),
   subscribe: () => () => {},
   getConfigValue: () => 'zh-CN'

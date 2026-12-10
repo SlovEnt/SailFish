@@ -261,6 +261,8 @@ interface StoreSchema {
   autoVisionModel: boolean  // 自动使用视觉模型：遇到图片时自动切换到关联的视觉模型
   autoFailoverModel: boolean  // 自动切换可用模型：当前模型重试仍失败时从列表第一个开始换（只改这场对话）
   compactionProfileId: string  // 压缩/交接小结专用模型 profile id：空 = 跟随会话模型；指向不存在的配置时同样跟随
+  subAgentProfileId: string  // 成员（子智能体）默认模型 profile id：空 = 跟随派出者的模型；指向不存在的配置时同样跟随；派出时给成员单独写 profile_id 的以那份为准
+  subAgentMaxConcurrent: number  // 同一份花名册里同时在跑的成员上限（只管开工，不管请求缓冲）：默认 4；0 = 不封顶；专家团不走这个上限
   toolOutputAging: boolean  // 工具输出提前老化：发请求前把较旧的大块工具输出换成指针+摘录（只动副本，历史不改）；默认开
   backgroundCompaction: boolean  // 后台压缩：回合结束在会话外异步写小结、下一回合边界换入，回合内不再停下来等压缩；默认开
   webTurnWatchdogTimeoutMs: number  // Web 回合无进展看门狗静默阈值（毫秒）：远程回合超过此时长无任何步骤事件判挂死收尾；默认 900000（15 分钟，须大于单工具 600 秒上限）
@@ -408,6 +410,8 @@ const defaultConfig: StoreSchema = {
   autoVisionModel: true,
   autoFailoverModel: true,
   compactionProfileId: '',
+  subAgentProfileId: '',
+  subAgentMaxConcurrent: 4,
   toolOutputAging: true,
   backgroundCompaction: true,
   webTurnWatchdogTimeoutMs: 900_000,

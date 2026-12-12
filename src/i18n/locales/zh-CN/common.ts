@@ -376,6 +376,7 @@ export default {
   about: {
     title: '旗鱼',
     description: 'AI 驱动的智能助手',
+    customBuildVersion: '业务支持组定制版 · 基于上游 v{upstream} · 第 {build} 包',
     contact: '联系我们',
     qqGroup: 'QQ 交流群',
     qqGroupCopied: '群号已复制',

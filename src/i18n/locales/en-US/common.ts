@@ -376,6 +376,7 @@ export default {
   about: {
     title: 'SailFish',
     description: 'AI-powered smart assistant',
+    customBuildVersion: 'Business Support Custom Build · based on upstream v{upstream} · build {build}',
     contact: 'Contact Us',
     qqGroup: 'QQ Group',
     qqGroupCopied: 'Group number copied',

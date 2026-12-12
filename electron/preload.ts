@@ -3779,6 +3779,8 @@ const electronAPI = {
       }>,
     setGlobalShortcutSuspended: (suspended: boolean) =>
       ipcRenderer.send('screenshot:setGlobalShortcutSuspended', suspended),
+    openPermissionSettings: () =>
+      ipcRenderer.invoke('screenshot:openPermissionSettings') as Promise<boolean>,
     onGlobalCaptured: (
       callback: (payload: { dataUrl: string; width: number; height: number }) => void,
     ) => {

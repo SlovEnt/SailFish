@@ -4,6 +4,7 @@ import App from './App.vue'
 import i18n from './i18n'
 import { getBrandName } from '@shared/brand'
 import { oemConfig } from './config/oem.config'
+import { parseCustomBuildVersion } from './utils/app-version'
 import './styles/main.css'
 import './styles/markdown-content.css'
 
@@ -27,5 +28,8 @@ window.electronAPI?.app?.notifyMounted?.()
 
 window.electronAPI?.app.getVersion().then((version: string) => {
   const displayVersion = oemConfig.brand.version || version
-  document.title = `${getBrandName('zh-CN')} v${displayVersion}`
+  const custom = parseCustomBuildVersion(displayVersion)
+  document.title = custom
+    ? `${getBrandName('zh-CN')} 业务支持组定制版 · 第 ${custom.buildNumber} 包`
+    : `${getBrandName('zh-CN')} v${displayVersion}`
 })

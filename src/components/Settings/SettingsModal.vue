@@ -8,6 +8,7 @@ import type { LocaleType } from '../../i18n'
 import { getLocale } from '../../i18n'
 import { getDownloadPageUrl, getWebsiteUrl, getChangelogPageUrl } from '../../config/urls'
 import { getReleaseSummary } from '../../utils/releaseMeta'
+import { parseCustomBuildVersion } from '../../utils/app-version'
 import { showConfirm } from '../../composables/useConfirm'
 import AiSettings from './AiSettings.vue'
 import AiRulesSettings from './AiRulesSettings.vue'
@@ -55,6 +56,14 @@ type SettingsTab = 'ai' | 'aiRules' | 'mcp' | 'plugins' | 'skills' | 'knowledge'
 const isSteamBuild = __STEAM_BUILD__
 const activeTab = ref<SettingsTab>('general')
 const appVersion = ref<string>('')
+/** 关于区版本文案：定制版（-ywzc.<包号>）展开为完整标签，普通版本保持「版本 X」原样 */
+const versionDisplay = computed(() => {
+  const raw = oemConfig.brand.version || appVersion.value
+  if (!raw) return ''
+  const custom = parseCustomBuildVersion(raw)
+  if (custom) return t('about.customBuildVersion', { upstream: custom.upstreamVersion, build: custom.buildNumber })
+  return `${t('common.version')} ${raw}`
+})
 const showConfirmDialog = ref(false)
 
 // 更新相关状态
@@ -665,7 +674,7 @@ const onQrImageError = (event: Event) => {
               <img :src="sailfishLogo" alt="Sailfish" class="about-sailfish-logo" />
             </div>
             <h3>{{ brandName }}</h3>
-            <p class="version">{{ t('common.version') }} {{ oemConfig.brand.version || appVersion }}</p>
+            <p class="version">{{ versionDisplay }}</p>
             
             <!-- 更新检测区域 -->
             <div v-if="inAppUpdateEnabled" class="update-section">

@@ -1,27 +1,33 @@
 /**
  * 巡检包服务层（IO）：在纯逻辑（inspection-pack.ts）之上接文件系统。
  *
- * 职责只有三件（地基片范围）：
+ * 职责（地基片 + 接线/导入导出片）：
  * 1. 读运行副本根目录的 index.yaml 并做自动发现（四类键匹配、多命中交人选、无命中明示）；
  * 2. 读单个包的 package.yaml 并校验，校验失败抛结构化错误（带全部 issues），不返回半成品；
  * 3. 执行前版本同步校验：运行副本版本 vs 源索引版本，返回
  *    up-to-date / behind / ahead / source-unreachable / local-missing 五态，
  *    其中 source-unreachable 携带 unconfirmedLatest=true（设计 12.3「未能确认最新」），
- *    供报告层原样落字。源路径先抽象为可配置目录（将来可换 SVN 工作副本或同步通道）。
+ *    供报告层原样落字。源路径先抽象为可配置目录（将来可换 SVN 工作副本或同步通道）；
+ * 4. 包的导入/注销/启停/导出与注册表维护：导入先校验后拷贝，注册记录落注册目录根
+ *    registry.json，每次注册变更后由各包清单重生成 index.yaml（停用包不入索引）。
  *
  * 不做的事：执行巡检、生成报告、授权拦截、UI——均为后续片，本服务只供数据。
  */
-import { readFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import AdmZip from 'adm-zip'
 import {
+  buildPackageIndex,
   comparePackageVersions,
   discoverInIndex,
   parsePackageIndex,
   parsePackageManifest,
+  serializePackageIndex,
   type DiscoveryQuery,
   type DiscoveryResult,
   type PackageIndex,
   type PackageManifest,
+  type PackageRegistration,
   type ValidationIssue
 } from './inspection-pack'
 
@@ -73,6 +79,20 @@ function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'ENOENT'
 }
 
+/** 注册表文件名：放注册目录根，与 index.yaml 和各包副本同居（见 listRegistrations 说明）。 */
+export const REGISTRY_FILE_NAME = 'registry.json'
+
+export interface ImportPackageOptions {
+  /** 来源类型：文件夹导入为 folder；将来 SVN 工作副本导入传 svn。缺省按 folder。 */
+  sourceKind?: PackageRegistration['source']['kind']
+}
+
+export interface ExportPackageResult {
+  /** 实际导出落点：目录导出为目录路径，zip 导出为 .zip 文件路径。 */
+  targetPath: string
+  format: 'directory' | 'zip'
+}
+
 export class InspectionPackService {
   private readonly packagesRoot: string
   private readonly sourceRoot?: string
@@ -80,6 +100,178 @@ export class InspectionPackService {
   constructor(options: InspectionPackServiceOptions) {
     this.packagesRoot = options.packagesRoot
     this.sourceRoot = options.sourceRoot
+  }
+
+  /** 注册目录根（接线层展示/排障用）。 */
+  get root(): string {
+    return this.packagesRoot
+  }
+
+  // ==================== 注册表（导入/导出片） ====================
+  //
+  // 持久化方案：注册记录落注册目录根的 registry.json，不进 ConfigService。
+  // 理由：注册记录是「随注册目录走的数据」（含来源出处与同步结论，见纯逻辑层
+  // PackageRegistration 注释），与副本和 index.yaml 同居才能整体搬移/备份/重建；
+  // ConfigService 只存用户偏好型配置（根路径本身经它配置），不承载业务数据。
+
+  private get registryPath(): string {
+    return path.join(this.packagesRoot, REGISTRY_FILE_NAME)
+  }
+
+  /** 读全部注册记录；注册表文件不存在视为空（尚未导入任何包），内容损坏抛结构化错误。 */
+  async listRegistrations(): Promise<PackageRegistration[]> {
+    let text: string
+    try {
+      text = await readFile(this.registryPath, 'utf8')
+    } catch (err) {
+      if (isEnoent(err)) return []
+      throw new InspectionPackError('registry-read-failed', `注册表读取失败：${(err as Error).message}`)
+    }
+    let doc: unknown
+    try {
+      doc = JSON.parse(text)
+    } catch {
+      throw new InspectionPackError('registry-invalid', `注册表不是合法 JSON：${this.registryPath}`)
+    }
+    if (!Array.isArray(doc))
+      throw new InspectionPackError('registry-invalid', '注册表必须是注册记录数组')
+    return doc as PackageRegistration[]
+  }
+
+  private async saveRegistrations(registrations: PackageRegistration[]): Promise<void> {
+    await mkdir(this.packagesRoot, { recursive: true })
+    await writeFile(this.registryPath, `${JSON.stringify(registrations, null, 2)}\n`, 'utf8')
+  }
+
+  /**
+   * 由注册表 + 各启用包的清单重生成 index.yaml（索引生成器的落盘口）。
+   * 停用包不入索引——discover 与系统列表都以索引为准，停用即不可见但注册保留。
+   * 启用包清单读不出来时抛错显形，不静默从索引里丢包。
+   */
+  async regenerateIndex(): Promise<PackageIndex> {
+    const registrations = await this.listRegistrations()
+    const manifests: PackageManifest[] = []
+    for (const reg of registrations) {
+      if (!reg.enabled) continue
+      manifests.push(await this.loadPackageByPath(reg.path))
+    }
+    const index = buildPackageIndex(manifests)
+    await mkdir(this.packagesRoot, { recursive: true })
+    await writeFile(path.join(this.packagesRoot, 'index.yaml'), serializePackageIndex(index), 'utf8')
+    return index
+  }
+
+  /**
+   * 导入一个包：先按规约校验源目录的 package.yaml（不过不许进注册表，issues 全量挂错），
+   * 再整包拷贝进注册目录（目录名 = 系统名，设计 3.1），写注册记录并重生成索引。
+   * 同名包已注册 → package-already-registered，不覆盖（升版走后续同步片，不在此偷换）。
+   */
+  async importPackage(sourceDir: string, options: ImportPackageOptions = {}): Promise<PackageRegistration> {
+    const manifestPath = path.join(sourceDir, 'package.yaml')
+    let text: string
+    try {
+      text = await readFile(manifestPath, 'utf8')
+    } catch (err) {
+      if (isEnoent(err))
+        throw new InspectionPackError('manifest-not-found', `源目录里没有 package.yaml：${manifestPath}`)
+      throw new InspectionPackError('manifest-read-failed', `包清单读取失败：${(err as Error).message}`)
+    }
+    const parsed = parsePackageManifest(text)
+    if (!parsed.ok)
+      throw new InspectionPackError(
+        'manifest-invalid',
+        `包清单校验未通过（${parsed.issues.length} 项问题），未导入`,
+        parsed.issues
+      )
+    const manifest = parsed.manifest
+
+    const registrations = await this.listRegistrations()
+    if (registrations.some((r) => r.name === manifest.name))
+      throw new InspectionPackError('package-already-registered', `这个巡检包已注册：${manifest.name}`)
+
+    const packagePath = `${manifest.name}/`
+    const destDir = path.join(this.packagesRoot, manifest.name)
+    try {
+      await stat(destDir)
+      throw new InspectionPackError('package-copy-conflict', `注册目录里已存在同名目录：${destDir}`)
+    } catch (err) {
+      if (err instanceof InspectionPackError) throw err
+      if (!isEnoent(err))
+        throw new InspectionPackError('package-copy-failed', `检查注册目录失败：${(err as Error).message}`)
+    }
+    await mkdir(this.packagesRoot, { recursive: true })
+    try {
+      await cp(sourceDir, destDir, { recursive: true })
+    } catch (err) {
+      throw new InspectionPackError('package-copy-failed', `整包拷贝失败：${(err as Error).message}`)
+    }
+
+    const registration: PackageRegistration = {
+      name: manifest.name,
+      path: packagePath,
+      source: { kind: options.sourceKind ?? 'folder', location: path.resolve(sourceDir) },
+      importedAt: Date.now(),
+      enabled: true,
+      registeredVersion: manifest.version
+    }
+    registrations.push(registration)
+    await this.saveRegistrations(registrations)
+    await this.regenerateIndex()
+    return registration
+  }
+
+  /** 注销：删注册记录与注册副本并重生成索引；来源目录不动。未注册 → package-not-registered。 */
+  async unregister(name: string): Promise<void> {
+    const registrations = await this.listRegistrations()
+    const target = registrations.find((r) => r.name === name)
+    if (!target) throw new InspectionPackError('package-not-registered', `这个巡检包未注册：${name}`)
+    await rm(path.join(this.packagesRoot, target.path), { recursive: true, force: true })
+    await this.saveRegistrations(registrations.filter((r) => r.name !== name))
+    await this.regenerateIndex()
+  }
+
+  /** 启停：停用包不入索引（不出现在 discover 命中与系统列表），注册与副本保留。 */
+  async setRegistrationEnabled(name: string, enabled: boolean): Promise<PackageRegistration> {
+    const registrations = await this.listRegistrations()
+    const target = registrations.find((r) => r.name === name)
+    if (!target) throw new InspectionPackError('package-not-registered', `这个巡检包未注册：${name}`)
+    target.enabled = enabled
+    await this.saveRegistrations(registrations)
+    await this.regenerateIndex()
+    return target
+  }
+
+  /**
+   * 整包导出：把注册副本整目录导出到目标目录下（目录导出 <destDir>/<系统名>/，
+   * 或 zip 导出 <destDir>/<系统名>.zip，复用仓库既有 adm-zip）。
+   * 导出物与源格式一致（原样整目录），可被 importPackage 再导入。
+   */
+  async exportPackage(
+    name: string,
+    destDir: string,
+    options: { format?: 'directory' | 'zip' } = {}
+  ): Promise<ExportPackageResult> {
+    const registrations = await this.listRegistrations()
+    const target = registrations.find((r) => r.name === name)
+    if (!target) throw new InspectionPackError('package-not-registered', `这个巡检包未注册：${name}`)
+    const copyDir = path.join(this.packagesRoot, target.path)
+    try {
+      await stat(copyDir)
+    } catch {
+      throw new InspectionPackError('package-copy-missing', `注册副本不存在：${copyDir}`)
+    }
+    await mkdir(destDir, { recursive: true })
+    const format = options.format ?? 'directory'
+    if (format === 'zip') {
+      const zipPath = path.join(destDir, `${name}.zip`)
+      const zip = new AdmZip()
+      zip.addLocalFolder(copyDir, name)
+      zip.writeZip(zipPath)
+      return { targetPath: zipPath, format }
+    }
+    const targetPath = path.join(destDir, name)
+    await cp(copyDir, targetPath, { recursive: true })
+    return { targetPath, format }
   }
 
   /** 读运行副本根的 index.yaml 并解析；文件缺失/内容不合规抛 InspectionPackError（不静默返回空索引）。 */

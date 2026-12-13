@@ -142,6 +142,8 @@ export interface PackageRegistration {
     location: string
   }
   importedAt: number
+  /** 启用状态：停用的包注册保留，但不入索引、不参与发现与系统列表。 */
+  enabled: boolean
   /** 导入时登记的包版本；之后每次确认变更/同步后更新。 */
   registeredVersion: string
   /** 最近一次执行前同步校验的结论（供系统列表呈现版本状态）。 */
@@ -406,6 +408,60 @@ export function parsePackageManifest(text: string): ManifestParseResult {
   const { manifest, issues } = validateManifestObject(doc, 'package', { requirePath: false })
   if (!manifest) return { ok: false, issues }
   return { ok: true, manifest }
+}
+
+/**
+ * 索引生成器：由各包清单（须带 path）汇总出全局索引条目。
+ * 这是 index.yaml 的唯一生成口——索引人不手改（设计 4.1），导入/启停/注销后
+ * 由服务层调用本函数 + serializePackageIndex 重写索引文件。
+ */
+export function buildPackageIndex(manifests: PackageManifest[]): PackageIndex {
+  const entries: PackageIndexEntry[] = []
+  for (const m of manifests) {
+    if (!m.path) continue
+    entries.push({
+      name: m.name,
+      aliases: [...m.aliases],
+      group: m.group,
+      version: m.version,
+      hosts: m.hosts.map((h) => ({ ...h })),
+      ipRanges: [...m.ipRanges],
+      path: m.path
+    })
+  }
+  return { entries }
+}
+
+/**
+ * 把索引序列化回 index.yaml 文本：与 parsePackageIndex 严格对齐（往返一致由单测钉死），
+ * 字段顺序与设计 4.1 示例一致（name/aliases/group/version/hosts/ip_ranges/path），
+ * 文件头注明自动生成、人不手改。
+ */
+export function serializePackageIndex(index: PackageIndex): string {
+  const doc = {
+    packages: index.entries.map((e) => {
+      const entry: Record<string, unknown> = {
+        name: e.name,
+        aliases: e.aliases,
+        group: e.group,
+        version: e.version,
+        hosts: e.hosts.map((h) => {
+          const host: Record<string, unknown> = { ip: h.ip }
+          if (h.hostname) host.hostname = h.hostname
+          host.role = h.role
+          if (h.os) host.os = h.os
+          return host
+        }),
+        ip_ranges: e.ipRanges
+      }
+      entry.path = e.path
+      return entry
+    })
+  }
+  const header =
+    '# 巡检包全局索引（自动发现用）——由各包 package.yaml 汇总生成，人不手改本文件。\n' +
+    '# 匹配键四类：系统名 / 别名 / IP（逐台+可选网段） / 主机名。\n'
+  return header + yamlDump(doc)
 }
 
 export interface IndexParseResult {

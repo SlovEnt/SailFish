@@ -546,6 +546,11 @@ export abstract class Agent {
       getTools: () => this.getAvailableTools(),
       shouldNudgeModelToCompact: () =>
         !this.isSubAgent() && this.services.configService?.getProactiveCompact?.() !== 'off',
+      // 自动压缩停手时给用户一条可见提示（走既有通知步骤，同一任务只发一次，
+      // 防刷屏在 manager 里）。此前停手只写日志，用户无从知晓。
+      onCompressStalled: () => {
+        this.appendGoalNotice(t('agent.context_compress_stalled_notice'))
+      },
       summarizeMessages: (opts) => this.summarizeForCompression(opts),
       // 压缩四期原语：按指令问一段独立材料（分块/合并/校验共用），
       // 与 summarizeMessages 同一条预算与专用模型通道
@@ -2373,6 +2378,7 @@ export abstract class Agent {
     this._conversation?.setRestoredTranscript(restoredMessages, record.steps)
     this._conversation?.restoreWorkingContext(record.workingContext as AiMessage[] | undefined)
     this._conversation?.adoptCompressedArchives(record.compressedArchives as AgentRun['compressedArchives'])
+    this._conversation?.adoptPinnedFacts(record.pinnedFacts)
     this._conversation?.adoptApproval(record.approval)
     this._conversation?.adoptCommandChannel(record.commandChannel)
     this._conversation?.adoptAssignedBy(record.assignedBy)
@@ -2589,8 +2595,10 @@ export abstract class Agent {
   /** 这场对话里已有的原文归档种进当前 run，编号接着往下走，取回也能对上。 */
   private seedCompressedArchives(run: AgentRun): void {
     const archives = this._conversation?.getCompressedArchives()
-    if (!archives?.length) return
-    run.compressedArchives = archives
+    if (archives?.length) run.compressedArchives = archives
+    // 钉死事实同路：会话里那份种进 run，run 内钉/取消后即刻全量同步回会话
+    const pinned = this._conversation?.getPinnedFacts()
+    if (pinned?.length) run.pinnedFacts = pinned
   }
 
   /**
@@ -6694,6 +6702,25 @@ export abstract class Agent {
         if (archive) return archive.messages
         return this._conversation?.getCompressedArchive(archiveId) ?? null
       },
+      // 钉死区（压缩五期）：裁决在 manager，改完即刻全量同步回会话落盘，
+      // 不等回合结束——钉死是用户资产，中途崩溃也不能丢
+      pinContextFact: (text: string, source: 'user' | 'model') => {
+        if (!run.pinnedFacts) run.pinnedFacts = this._conversation?.getPinnedFacts() ?? []
+        const result = this._contextWindow.pinFact(run, text, source)
+        if (result.ok) this._conversation?.setPinnedFacts(result.facts)
+        return result
+      },
+      unpinContextFact: (match: string) => {
+        if (!run.pinnedFacts) run.pinnedFacts = this._conversation?.getPinnedFacts() ?? []
+        const removed = this._contextWindow.unpinFact(run, match)
+        if (removed) this._conversation?.setPinnedFacts(run.pinnedFacts ?? [])
+        return removed
+      },
+      listPinnedFacts: () => {
+        const facts = this._contextWindow.pinnedFacts(run)
+        return facts.length ? facts : (this._conversation?.getPinnedFacts() ?? [])
+      },
+      pinnedFactsTokens: () => this._contextWindow.pinnedFactsSize(run),
       historyService: this.services.historyService,
       getAiService: () => this.services.aiService,
       getActiveProfileId: () => this.profileId || this.services.configService?.getActiveAiProfile() || undefined,

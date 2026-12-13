@@ -30,9 +30,11 @@ import type {
   CommandChannelMode,
   AssignedBy,
   SessionScope,
-  PromptUsageMark
+  PromptUsageMark,
+  PinnedFact
 } from '@shared/types'
 import { inferConversationKind, filterPersistableSteps, isApprovalMode, isCommandChannelMode, isAssignedBy, normalizeSessionScope } from '@shared/types'
+import { sanitizePinnedFacts } from '../agent/pinned-facts'
 import { settleOrphanedSubAgents } from '@shared/utils/sub-agent-settle'
 import type { AiMessage } from '../ai.service'
 import { TaskMemoryStore, type LookupToolMeta } from '../agent/task-memory'
@@ -167,6 +169,8 @@ export class Conversation {
     summary: string
     timestamp: number
   }> = []
+  /** 这场钉死的事实（压缩五期）：跟交接一起留下，每次压缩由代码逐字带回上下文 */
+  private _pinnedFacts: PinnedFact[] = []
 
   /** 侧栏展示标题（LLM / 手动）；缺省则 UI 用 userTask */
   private _title?: string
@@ -308,6 +312,7 @@ export class Conversation {
     this.setRestoredTranscript(restoredMessages, record.steps)
     this.restoreWorkingContext(record.workingContext as AiMessage[] | undefined)
     this.adoptCompressedArchives(record.compressedArchives as typeof this._compressedArchives | undefined)
+    this._pinnedFacts = sanitizePinnedFacts(record.pinnedFacts)
     const title = record.title?.trim()
     if (title) this._title = title
     if (record.titleLocked) this._titleLocked = true
@@ -400,6 +405,7 @@ export class Conversation {
       ...(opts?.userDismissedSkills?.length ? { userDismissedSkills: [...opts.userDismissedSkills] } : {}),
       ...this.workingContextField(),
       ...this.compressedArchivesField(),
+      ...this.pinnedFactsField(),
       ...(this._goal ? { goal: this._goal.snapshot() } : {}),
       ...this.savedPromptUsageField()
     }
@@ -459,6 +465,7 @@ export class Conversation {
       ...(run.userDismissedSkills?.length ? { userDismissedSkills: [...run.userDismissedSkills] } : {}),
       ...this.workingContextField(),
       ...this.compressedArchivesField(),
+      ...this.pinnedFactsField(),
       ...(this._goal ? { goal: this._goal.snapshot() } : {}),
       ...this.savedPromptUsageField()
     }
@@ -971,6 +978,9 @@ export class Conversation {
       ...(Array.isArray(source.compressedArchives) ? {
         compressedArchives: source.compressedArchives.map(a => JSON.parse(JSON.stringify(a)))
       } : {}),
+      ...(Array.isArray(source.pinnedFacts) ? {
+        pinnedFacts: source.pinnedFacts.map(f => ({ ...f }))
+      } : {}),
       ...(forkedGoalSnapshot(source.goal) ? { goal: forkedGoalSnapshot(source.goal) } : {})
     }
   }
@@ -1251,6 +1261,32 @@ export class Conversation {
     return { compressedArchives: this.getCompressedArchives() }
   }
 
+  /** 当前钉死事实（深拷贝，调用方改不动会话里的那份）。 */
+  getPinnedFacts(): PinnedFact[] {
+    return this._pinnedFacts.map(f => ({ ...f }))
+  }
+
+  /**
+   * 全量替换钉死区。钉入/取消都发生在 run 内、run 是唯一写者，回合里改完
+   * 即刻全量同步回会话——不走归档那种按 id 追加（追加表达不了「取消钉死」）。
+   */
+  setPinnedFacts(facts: readonly PinnedFact[]): void {
+    this._pinnedFacts = sanitizePinnedFacts(facts)
+    this._dirty = true
+  }
+
+  /** 从记录接回钉死区：已经有钉死事实的不覆盖（与 adoptApproval 同一口径）。 */
+  adoptPinnedFacts(facts?: readonly PinnedFact[]): void {
+    if (this._pinnedFacts.length > 0) return
+    const clean = sanitizePinnedFacts(facts)
+    if (clean.length > 0) this._pinnedFacts = clean
+  }
+
+  private pinnedFactsField(): { pinnedFacts?: AgentRecord['pinnedFacts'] } {
+    if (this._pinnedFacts.length === 0) return {}
+    return { pinnedFacts: this.getPinnedFacts() }
+  }
+
   // ==================== 会话操作 ====================
 
   /** 会话漫游：仅换接管的 tab/实例（agentKey），形态不变（限同 terminalType，由调用方保证） */
@@ -1370,6 +1406,7 @@ export class Conversation {
     this._workingContext = undefined
     this._hasHandoff = false
     this._compressedArchives = []
+    this._pinnedFacts = []
     this._tokenUsage = undefined
     this._lastPromptTokens = undefined
     this._lastCacheHitRate = undefined

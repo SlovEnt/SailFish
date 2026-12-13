@@ -62,6 +62,22 @@ export interface PromptUsageMark {
   messageCount: number
 }
 
+/**
+ * 一条钉死事实（压缩五期·钉死区）：关键事实被钉死后由代码逐字携带穿过每次
+ * 上下文压缩，不进摘要合并、不经模型改写。淘汰按 source 分级（user 优先于
+ * model）、同级按 pinnedAt 先后，任何淘汰都必须留痕，不许无声挤掉。
+ */
+export interface PinnedFact {
+  /** 钉死条目 ID（同一场内唯一，形如 "pin-3"） */
+  id: string
+  /** 事实正文，逐字保留、逐字渲染 */
+  text: string
+  /** 来源：user = 用户明确要求钉死（转达时标注）；model = 模型自行钉的 */
+  source: 'user' | 'model'
+  /** 钉入时间（毫秒时间戳）；重复钉同一条时刷新 */
+  pinnedAt: number
+}
+
 export interface AgentRecord {
   id: string
   timestamp: number
@@ -146,6 +162,11 @@ export interface AgentRecord {
     summary: string
     timestamp: number
   }>
+  /**
+   * 这场对话的钉死事实（压缩五期）：由代码逐字携带穿过每次上下文压缩，不经模型改写。
+   * 字段缺失（老记录 / 没钉过）视为没有钉死事实。
+   */
+  pinnedFacts?: PinnedFact[]
   /** 任务会话上的目标契约。缺省（老记录 / 非任务）视为没有目标。 */
   goal?: GoalContract
   /**

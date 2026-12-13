@@ -114,7 +114,7 @@ describe('结构化四段', () => {
     const sections = parseStructuredSummary('## Decided\n- Use port 3306\n\n## Verbatim facts\n- 10.2.10.180')
     expect(sections.decided).toContain('Use port 3306')
     expect(sections.verbatim).toContain('10.2.10.180')
-    const rendered = renderStructuredSummary({ decided: 'a', facts: '', open: '', verbatim: '' })
+    const rendered = renderStructuredSummary({ decided: 'a', facts: '', open: '', verbatim: '', gist: '' })
     expect(rendered).toContain('a')
   })
 })

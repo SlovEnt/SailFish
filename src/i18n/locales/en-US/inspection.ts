@@ -2,7 +2,7 @@
 export default {
   inspection: {
     title: 'Inspection Templates',
-    subtitle: 'Run one set of checks across a host group, then only review what changed since last time',
+    subtitle: 'Template projection editor — one view of an inspection pack; the main one-click entry lives on the Smart Patrol home page',
     templates: 'Templates',
     newTemplate: 'New template',
     nlTitle: 'Describe it in one sentence',

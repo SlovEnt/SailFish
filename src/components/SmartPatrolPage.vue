@@ -10,6 +10,7 @@ import { useSmartPatrol, type ConfirmStrategy } from '../composables/useSmartPat
 import { useConfigStore } from '../stores/config'
 import AgentPlanView from './AgentPlanView.vue'
 import AiProfileSelect from './AiProfileSelect.vue'
+import InspectionPackHome from './InspectionPackHome.vue'
 
 const { t } = useI18n()
 const configStore = useConfigStore()
@@ -132,6 +133,9 @@ onUnmounted(() => {
 
     <!-- 主体内容 -->
     <div class="patrol-body">
+      <!-- 一键巡检主页区块：系统列表/导入/套餐发起/流程式进度（巡检包体系主入口） -->
+      <InspectionPackHome />
+
       <!-- 无 SSH 会话提示（但仍可使用本地终端） -->
       <div v-if="!hasHosts" class="no-sessions-hint-banner">
         <span class="hint-text">💡 {{ t('patrol.noSessionsHint') }}</span>

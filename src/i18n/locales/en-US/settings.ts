@@ -1111,6 +1111,9 @@ export default {
       'cyberpunk': '🌃 Cyberpunk',
       'lavender': '💜 Lavender',
       'aurora': '🌌 Aurora',
+      'tokyo-night': 'Tokyo Night',
+      'catppuccin-mocha': 'Catppuccin Mocha',
+      'github-dark-dimmed': 'GitHub Dark Dimmed',
       'sponsor-gold': 'Royal Gold',
       'sponsor-sakura': 'Sakura Pink',
       'sponsor-rose-pine': 'Rosé Pine'

@@ -324,6 +324,78 @@ const auroraTheme: UiThemeVars = {
   borderColor: '#2a3f54'
 }
 
+// Tokyo Night 主题（官方 Night 变体真值，来源 folke/tokyonight.nvim 色板）
+// 角色映射：bg=bg / bg_dark=侧栏层 / bg_dark1=最深槽 / bg_highlight=浮层 / bg_visual=hover 与选区；
+// text 取 fg / fg_dark；muted 取 dark5（comment #565f89 是语法注释专用色，对比过低不作 UI 弱化文字）
+const tokyoNightTheme: UiThemeVars = {
+  colorScheme: 'dark',
+  bgPrimary: '#1a1b26',
+  bgSecondary: '#16161e',
+  bgTertiary: '#0c0e14',
+  bgSurface: '#292e42',
+  bgHover: '#283457',
+
+  textPrimary: '#c0caf5',
+  textSecondary: '#a9b1d6',
+  textMuted: '#737aa2',
+
+  accentPrimary: '#7aa2f7',
+  accentSecondary: '#7dcfff',
+  accentSuccess: '#9ece6a',
+  accentWarning: '#e0af68',
+  accentError: '#f7768e',
+
+  borderColor: '#3b4261'
+}
+
+// Catppuccin Mocha 主题（官方 Mocha flavor 真值，来源 catppuccin/palette）
+// 角色按官方 style guide 对译：base/mantle/crust 为背景三层、surface0/1 为浮层与 hover、
+// text/subtext1/subtext0 为文字三档、blue 为主强调、mauve 为副强调、sapphire 为 info
+const catppuccinMochaTheme: UiThemeVars = {
+  colorScheme: 'dark',
+  bgPrimary: '#1e1e2e',
+  bgSecondary: '#181825',
+  bgTertiary: '#11111b',
+  bgSurface: '#313244',
+  bgHover: '#45475a',
+
+  textPrimary: '#cdd6f4',
+  textSecondary: '#bac2de',
+  textMuted: '#a6adc8',
+
+  accentPrimary: '#89b4fa',
+  accentSecondary: '#cba6f7',
+  accentSuccess: '#a6e3a1',
+  accentWarning: '#f9e2af',
+  accentError: '#f38ba8',
+
+  borderColor: '#45475a'
+}
+
+// GitHub Dark Dimmed 主题（GitHub 官方 Primer 令牌真值，来源 @primer/primitives dark_dimmed）
+// 角色按 Primer 功能令牌对译：canvas.default/subtle/inset 为背景层、fg.default/muted/subtle 为文字三档、
+// accent.fg 为主强调、success/attention/danger.fg 为语义色、border.default 为边框
+const githubDarkDimmedTheme: UiThemeVars = {
+  colorScheme: 'dark',
+  bgPrimary: '#22272e',
+  bgSecondary: '#2d333b',
+  bgTertiary: '#1c2128',
+  bgSurface: '#373e47',
+  bgHover: '#444c56',
+
+  textPrimary: '#adbac7',
+  textSecondary: '#768390',
+  textMuted: '#636e7b',
+
+  accentPrimary: '#539bf5',
+  accentSecondary: '#6cb6ff',
+  accentSuccess: '#57ab5a',
+  accentWarning: '#c69026',
+  accentError: '#e5534b',
+
+  borderColor: '#444c56'
+}
+
 // 主题集合
 export const uiThemes: Record<UiThemeName, UiThemeVars> = {
   dark: darkTheme,
@@ -335,6 +407,9 @@ export const uiThemes: Record<UiThemeName, UiThemeVars> = {
   'cyberpunk': cyberpunkTheme,
   'lavender': lavenderTheme,
   'aurora': auroraTheme,
+  'tokyo-night': tokyoNightTheme,
+  'catppuccin-mocha': catppuccinMochaTheme,
+  'github-dark-dimmed': githubDarkDimmedTheme,
   'sponsor-gold': sponsorGoldTheme,
   'sponsor-sakura': sponsorSakuraTheme,
   'sponsor-rose-pine': sponsorRosePineTheme

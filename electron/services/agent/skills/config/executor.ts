@@ -57,7 +57,7 @@ interface ConfigMeta {
 const CONFIG_REGISTRY: ConfigMeta[] = [
   // UI
   { key: 'language', label: '界面语言', category: 'ui', type: 'string', options: ['zh-CN', 'en-US'] },
-  { key: 'uiTheme', label: 'UI 主题', category: 'ui', type: 'string', options: ['dark', 'light', 'blue', 'gruvbox', 'forest', 'ayu-mirage', 'cyberpunk', 'lavender', 'aurora'] },
+  { key: 'uiTheme', label: 'UI 主题', category: 'ui', type: 'string', options: ['dark', 'light', 'blue', 'gruvbox', 'forest', 'ayu-mirage', 'cyberpunk', 'lavender', 'aurora', 'tokyo-night', 'catppuccin-mocha', 'github-dark-dimmed'] },
   { key: 'theme', label: '终端配色', category: 'ui', type: 'string' },
 
   // Terminal

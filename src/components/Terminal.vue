@@ -16,6 +16,7 @@ import { TerminalSnapshotManager, type TerminalSnapshot, type TerminalDiff } fro
 import { createLogger } from '../utils/logger'
 import { formatSshConnectFailure } from '../utils/ssh-connect-error'
 import { matchAccelerator, formatAccelerator } from '../utils/shortcut'
+import { assessWebglCanvasHealth, shouldRebuildWebglRenderer } from './terminal-webgl-health'
 import { toast } from '../composables/useToast'
 import '@xterm/xterm/css/xterm.css'
 
@@ -322,6 +323,26 @@ function isWebglContextLost(): boolean {
   return false
 }
 
+/**
+ * 判定 WebGL 画布是否静默退化（只读 DOM 属性，不触碰终端缓冲与滚动位置）。
+ * WebGL 渲染器的画布挂在 .xterm-screen 下；取不到（DOM 渲染中/未挂载）不判退化。
+ */
+function isWebglCanvasDegraded(): boolean {
+  if (!webglAddon) return false
+  const root = terminal?.element
+  if (!root) return false
+  const canvas = root.querySelector('.xterm-screen canvas') as HTMLCanvasElement | null
+  if (!canvas) return false
+  const health = assessWebglCanvasHealth({
+    backingWidth: canvas.width,
+    backingHeight: canvas.height,
+    cssWidth: canvas.clientWidth,
+    cssHeight: canvas.clientHeight,
+    devicePixelRatio: window.devicePixelRatio || 1
+  })
+  return health === 'degraded'
+}
+
 function disposeWebglRenderer(reason: string) {
   if (!webglAddon) return
   log.info(`WebGL renderer disposed (${reason})`)
@@ -355,9 +376,22 @@ function restoreTerminalPaint(forceRebuild: boolean) {
   if (!terminal || isDisposed) return
   if (document.visibilityState !== 'visible') return
 
-  const rebuild = forceRebuild || isWebglContextLost()
+  // 重建条件三路：外部强制（久离/手动重画）、上下文正式丢失、画布静默退化
+  // （没丢但尺寸已坏、refresh 无效）。退化判定只读画布尺寸，正常画布零副作用。
+  const contextLost = isWebglContextLost()
+  const canvasDegraded = !contextLost && isWebglCanvasDegraded()
+  const rebuild = forceRebuild || shouldRebuildWebglRenderer({
+    contextLost,
+    health: canvasDegraded ? 'degraded' : 'ok'
+  })
   if (rebuild && webglAddon) {
-    disposeWebglRenderer(isWebglContextLost() ? 'context-lost-on-restore' : 'long-away')
+    disposeWebglRenderer(
+      contextLost
+        ? 'context-lost-on-restore'
+        : canvasDegraded && !forceRebuild
+          ? 'canvas-degraded-on-restore'
+          : 'long-away'
+    )
   }
   refreshTerminalPaint()
   if (rebuild) {
@@ -896,8 +930,9 @@ watch(
         fitAddon.fit()
         terminalStore.resizePty(props.ptyId, props.type, terminal.cols, terminal.rows)
       }
-      // 切回本窗格时画面可能已被系统清掉（含 v-show 隐藏），补一刀重画
-      if (isWebglContextLost()) {
+      // 切回本窗格时画面可能已被系统清掉（含 v-show 隐藏），补一刀重画；
+      // 画布静默退化（没丢但尺寸已坏）与正式丢失同路，整套重建才救得回来
+      if (isWebglContextLost() || isWebglCanvasDegraded()) {
         restoreTerminalPaint(true)
       } else {
         refreshTerminalPaint()
@@ -1109,6 +1144,13 @@ const handleDrop = (e: DragEvent) => {
 const menuClear = () => {
   terminal?.clear()
   hideContextMenu()
+}
+
+// 重画画面：WebGL 画布假死（没丢上下文、但画不出）时 refresh 无效，
+// 走现成的强制重建路径整套换掉渲染器；终端缓冲不动，内容与滚动位置都在。
+const menuRedraw = () => {
+  hideContextMenu()
+  restoreTerminalPaint(true)
 }
 
 const menuSplitHorizontal = async () => {
@@ -1779,6 +1821,10 @@ defineExpose({
       <div class="menu-item" @click="menuClear()">
         <span class="menu-icon">🗑️</span>
         <span>{{ t('terminal.contextMenu.clear') }}</span>
+      </div>
+      <div class="menu-item" @click="menuRedraw()">
+        <span class="menu-icon">🔄</span>
+        <span>{{ t('terminal.contextMenu.redraw') }}</span>
       </div>
       <div class="menu-item" @click="menuOpenFileManager()">
         <span class="menu-icon">📁</span>

@@ -161,6 +161,7 @@ export default {
       paste: 'Paste',
       selectAll: 'Select All',
       clear: 'Clear',
+      redraw: 'Redraw Screen',
       sendToAi: 'Send to AI Analysis',
       search: 'Search',
       openFileManager: 'Open File Manager'

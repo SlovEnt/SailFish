@@ -667,6 +667,83 @@ const integratedTerminalThemes: Record<UiThemeName, ITheme> = {
     brightWhite: '#f0f9ff'
   },
 
+  // Tokyo Night — 终端色全套取官方 terminal 色板（folke/tokyonight.nvim extras 解析值）
+  'tokyo-night': {
+    background: '#1a1b26',  // 与 UI 的 bgPrimary 完全一致
+    foreground: '#c0caf5',
+    cursor: '#7aa2f7',
+    cursorAccent: '#1a1b26',
+    selectionBackground: '#283457',
+    black: '#15161e',
+    red: '#f7768e',
+    green: '#9ece6a',
+    yellow: '#e0af68',
+    blue: '#7aa2f7',
+    magenta: '#bb9af7',
+    cyan: '#7dcfff',
+    white: '#a9b1d6',
+    brightBlack: '#414868',
+    brightRed: '#ff899d',
+    brightGreen: '#9fe044',
+    brightYellow: '#faba4a',
+    brightBlue: '#8db0ff',
+    brightMagenta: '#c7a9ff',
+    brightCyan: '#a4daff',
+    brightWhite: '#c0caf5'
+  },
+
+  // Catppuccin Mocha — 终端色取官方 ansiColors 表（catppuccin/palette）；
+  // cursor 取 rosewater、selection 取 surface1，与内置独立 catppuccin 终端主题同口径
+  'catppuccin-mocha': {
+    background: '#1e1e2e',  // 与 UI 的 bgPrimary 完全一致
+    foreground: '#cdd6f4',
+    cursor: '#f5e0dc',
+    cursorAccent: '#1e1e2e',
+    selectionBackground: '#45475a',
+    black: '#45475a',
+    red: '#f38ba8',
+    green: '#a6e3a1',
+    yellow: '#f9e2af',
+    blue: '#89b4fa',
+    magenta: '#f5c2e7',
+    cyan: '#94e2d5',
+    white: '#a6adc8',
+    brightBlack: '#585b70',
+    brightRed: '#f37799',
+    brightGreen: '#89d88b',
+    brightYellow: '#ebd391',
+    brightBlue: '#74a8fc',
+    brightMagenta: '#f2aede',
+    brightCyan: '#6bd7ca',
+    brightWhite: '#bac2de'
+  },
+
+  // GitHub Dark Dimmed — 终端色取 Primer 官方 ansi 令牌（@primer/primitives dark_dimmed）；
+  // 官方 selection 为 rgba 叠加色，xterm 需纯色，取 border.default #444c56 近似
+  'github-dark-dimmed': {
+    background: '#22272e',  // 与 UI 的 bgPrimary 完全一致
+    foreground: '#adbac7',
+    cursor: '#adbac7',
+    cursorAccent: '#22272e',
+    selectionBackground: '#444c56',
+    black: '#545d68',
+    red: '#f47067',
+    green: '#57ab5a',
+    yellow: '#c69026',
+    blue: '#539bf5',
+    magenta: '#b083f0',
+    cyan: '#39c5cf',
+    white: '#909dab',
+    brightBlack: '#636e7b',
+    brightRed: '#ff938a',
+    brightGreen: '#6bc46d',
+    brightYellow: '#daaa3f',
+    brightBlue: '#6cb6ff',
+    brightMagenta: '#dcbdfb',
+    brightCyan: '#56d4dd',
+    brightWhite: '#cdd9e5'
+  },
+
   // Sponsor Gold (赞助者暗金主题)
   'sponsor-gold': {
     background: '#1a1612',  // 与 UI 的 bgPrimary 完全一致

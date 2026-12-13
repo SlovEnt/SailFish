@@ -32,7 +32,7 @@ const followSystem = computed({
 })
 const uiThemeList = computed<UiThemeName[]>(() => {
   // 基础主题列表
-  const baseThemes: UiThemeName[] = ['dark', 'light', 'blue', 'gruvbox', 'forest', 'ayu-mirage', 'cyberpunk', 'lavender', 'aurora']
+  const baseThemes: UiThemeName[] = ['dark', 'light', 'blue', 'gruvbox', 'forest', 'ayu-mirage', 'cyberpunk', 'lavender', 'aurora', 'tokyo-night', 'catppuccin-mocha', 'github-dark-dimmed']
   // OEM 版本或赞助者：显示所有主题（包括专属主题）
   if (!showSponsor.value || isSponsor.value) {
     return [...baseThemes, ...sponsorUiThemes]

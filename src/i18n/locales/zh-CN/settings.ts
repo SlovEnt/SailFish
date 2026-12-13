@@ -1111,6 +1111,9 @@ export default {
       'cyberpunk': '🌃 赛博朋克',
       'lavender': '💜 薰衣草',
       'aurora': '🌌 极光',
+      'tokyo-night': '东京之夜',
+      'catppuccin-mocha': '卡布奇诺·摩卡',
+      'github-dark-dimmed': 'GitHub 暗灰',
       'sponsor-gold': '尊贵金',
       'sponsor-sakura': '樱花粉',
       'sponsor-rose-pine': '玫瑰松'

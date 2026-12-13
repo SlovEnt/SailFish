@@ -778,6 +778,148 @@
   --color-info-rgb: 125, 211, 252;
 }
 
+/* Tokyo Night 主题 — 官方 Night 变体真值（folke/tokyonight.nvim 色板）
+   角色映射：bg #1a1b26 主舞台 / bg_dark #16161e 侧栏层 / bg_dark1 #0c0e14 最深槽 /
+   bg_highlight #292e42 浮层 / bg_visual #283457 hover 与选区；
+   文字 fg / fg_dark 两档官方原值，弱化档取色板 dark5 #737aa2
+   （comment #565f89 为语法注释专用色，对比 2.8:1，不作 UI 弱化文字）；
+   边框取 fg_gutter #3b4261（色板的结构线色） */
+[data-ui-theme="tokyo-night"] {
+  /* 用户气泡：bg_visual 选区蓝，承接蓝紫夜色 */
+  --chat-user-bubble-bg: #283457;
+
+  --bg-primary: #1a1b26;
+  --bg-secondary: #16161e;
+  --bg-tertiary: #0c0e14;
+  --bg-surface: #292e42;
+  --bg-hover: #283457;
+
+  --text-primary: #c0caf5;
+  --text-secondary: #a9b1d6;
+  --text-muted: #737aa2;
+
+  --accent-primary: #7aa2f7;
+  --accent-secondary: #7dcfff;
+  --accent-success: #9ece6a;
+  --accent-warning: #e0af68;
+  --accent-error: #f7768e;
+
+  --border-color: #3b4261;
+
+  --accent-rgb: 122, 162, 247;
+  --accent-secondary-rgb: 125, 207, 255;
+  --bg-secondary-rgb: 22, 22, 30;
+
+  /* 装饰层 = accent 蓝 / 青（Tokyo Night 标志性蓝紫双强调） */
+  --accent-decorative-primary: #7aa2f7;
+  --accent-decorative-secondary: #7dcfff;
+  --accent-decorative-rgb: 122, 162, 247;
+  --accent-decorative-secondary-rgb: 125, 207, 255;
+
+  --color-success: #9ece6a;
+  --color-success-rgb: 158, 206, 106;
+  --color-warning: #e0af68;
+  --color-warning-rgb: 224, 175, 104;
+  --color-error: #f7768e;
+  --color-error-rgb: 247, 118, 142;
+  --color-info: #0db9d7;
+  --color-info-rgb: 13, 185, 215;
+}
+
+/* Catppuccin Mocha 主题 — 官方 Mocha flavor 真值（catppuccin/palette）
+   角色按官方 style guide 对译：base/mantle/crust 背景三层、surface0 浮层、surface1 hover 与边框、
+   text/subtext1/subtext0 文字三档、blue 主强调、mauve 副强调、sapphire 作 info */
+[data-ui-theme="catppuccin-mocha"] {
+  /* accent blue #89b4fa 是浅粉彩蓝，白字对比不足，用深字（base 色） */
+  --accent-contrast: #1e1e2e;
+
+  /* 用户气泡：surface2 亮灰紫，浮层中最亮的一档中性色 */
+  --chat-user-bubble-bg: #585b70;
+
+  --bg-primary: #1e1e2e;
+  --bg-secondary: #181825;
+  --bg-tertiary: #11111b;
+  --bg-surface: #313244;
+  --bg-hover: #45475a;
+
+  --text-primary: #cdd6f4;
+  --text-secondary: #bac2de;
+  --text-muted: #a6adc8;
+
+  --accent-primary: #89b4fa;
+  --accent-secondary: #cba6f7;
+  --accent-success: #a6e3a1;
+  --accent-warning: #f9e2af;
+  --accent-error: #f38ba8;
+
+  --border-color: #45475a;
+
+  --accent-rgb: 137, 180, 250;
+  --accent-secondary-rgb: 203, 166, 247;
+  --bg-secondary-rgb: 24, 24, 37;
+
+  /* 装饰层 = accent 蓝 / mauve 紫（Catppuccin 粉彩双调） */
+  --accent-decorative-primary: #89b4fa;
+  --accent-decorative-secondary: #cba6f7;
+  --accent-decorative-rgb: 137, 180, 250;
+  --accent-decorative-secondary-rgb: 203, 166, 247;
+
+  --color-success: #a6e3a1;
+  --color-success-rgb: 166, 227, 161;
+  --color-warning: #f9e2af;
+  --color-warning-rgb: 249, 226, 175;
+  --color-error: #f38ba8;
+  --color-error-rgb: 243, 139, 168;
+  --color-info: #74c7ec;
+  --color-info-rgb: 116, 199, 236;
+}
+
+/* GitHub Dark Dimmed 主题 — GitHub 官方 Primer 令牌真值（@primer/primitives dark_dimmed）
+   角色按功能令牌对译：canvas.default 主舞台 / canvas.subtle 侧栏层 / canvas.inset 最深槽 /
+   btn.bg #373e47 浮层 / btn.hoverBg #444c56 hover（与 border.default 同值）；
+   文字 fg.default / fg.muted / fg.subtle 三档官方原值 */
+[data-ui-theme="github-dark-dimmed"] {
+  /* 用户气泡：btn.bg 抬起灰，与浮层同色 */
+  --chat-user-bubble-bg: #373e47;
+
+  --bg-primary: #22272e;
+  --bg-secondary: #2d333b;
+  --bg-tertiary: #1c2128;
+  --bg-surface: #373e47;
+  --bg-hover: #444c56;
+
+  --text-primary: #adbac7;
+  --text-secondary: #768390;
+  --text-muted: #636e7b;
+
+  --accent-primary: #539bf5;
+  --accent-secondary: #6cb6ff;
+  --accent-success: #57ab5a;
+  --accent-warning: #c69026;
+  --accent-error: #e5534b;
+
+  --border-color: #444c56;
+
+  --accent-rgb: 83, 155, 245;
+  --accent-secondary-rgb: 108, 182, 255;
+  --bg-secondary-rgb: 45, 51, 59;
+
+  /* 装饰层 = accent 蓝 / 亮蓝（GitHub 蓝双档） */
+  --accent-decorative-primary: #539bf5;
+  --accent-decorative-secondary: #6cb6ff;
+  --accent-decorative-rgb: 83, 155, 245;
+  --accent-decorative-secondary-rgb: 108, 182, 255;
+
+  --color-success: #57ab5a;
+  --color-success-rgb: 87, 171, 90;
+  --color-warning: #c69026;
+  --color-warning-rgb: 198, 144, 38;
+  --color-error: #e5534b;
+  --color-error-rgb: 229, 83, 75;
+  --color-info: #539bf5;
+  --color-info-rgb: 83, 155, 245;
+}
+
 /* 欢迎页通用 ambient 背景：使用当前主题的装饰层色作轻微晕染
  * - 特指度 (0,1,0)，低于任何 [data-ui-theme="xxx"] .welcome-page 规则
  * - 每个主题在自己块内定义 --accent-decorative-* → 蓝/森林/樱花等主题自然对应自己的色相

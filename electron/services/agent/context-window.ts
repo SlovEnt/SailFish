@@ -7,7 +7,7 @@
  *
  * 设计依据:docs/conversation-refactor-design.md「拆 Agent 巨类」试点。
  */
-import type { AiProfile } from '@shared/types'
+import type { AiProfile, PinnedFact } from '@shared/types'
 import type { AiMessage } from '../ai.service'
 import type { AgentRun } from './types'
 import { estimateTextTokens } from './token-estimate'
@@ -15,6 +15,14 @@ import { t } from './i18n'
 import { createLogger } from '../../utils/logger'
 import { resolveRequestBudget, resolveSummaryBudget, type SummaryBudget } from '../ai-request-budget'
 import { slimConversationForSummary } from './summary-copy'
+import {
+  pinFact as pinFactToList,
+  unpinFact as unpinFactFromList,
+  pinnedFactsTokens,
+  renderPinnedFactsBlock,
+  type PinFactResult
+} from './pinned-facts'
+import { renderArchiveCatalog, type ArchiveCatalogEntry } from './archive-catalog'
 import {
   chunkMessages,
   messagesChars,
@@ -174,6 +182,13 @@ export interface ContextWindowDeps {
    * 不传则催（与旧行为一致）。系统救命压不受影响。
    */
   shouldNudgeModelToCompact?: () => boolean
+  /**
+   * 自动压缩停手（一次压缩释放 < MIN_EFFECTIVE_FREED_TOKENS，本任务内三条自动
+   * 路径全停）时通知宿主，由宿主给用户一条可见提示。此前停手只写日志，
+   * 用户要等后续请求以超限错误中断才知道。同一任务内只回调一次
+   * （resetForNewRun 后重新计），回调本身失败不许影响压缩主流程。
+   */
+  onCompressStalled?: (info: { freedTokens: number }) => void
 }
 
 /**
@@ -361,6 +376,8 @@ export class ContextWindowManager {
   private _enabled = false
   /** 主动压缩已经压不动（上次几乎没释放空间），本任务内不再尝试 */
   private _proactiveCompressStalled = false
+  /** 停手提示是否已发过（同一任务内只发一次，防刷屏；新任务清零） */
+  private _stallNoticeSent = false
   /** 上一轮实测的 system prompt 规模，用于预算分配（见 getFixedPrefixTokens） */
   private _lastSystemPromptTokens?: number
   /** _lastSystemPromptTokens 是在哪个 profile + 模式下测的（换了就作废） */
@@ -377,6 +394,28 @@ export class ContextWindowManager {
    */
   resetForNewRun(): void {
     this._proactiveCompressStalled = false
+    this._stallNoticeSent = false
+  }
+
+  /**
+   * 判定压不动、停手的统一收口（主动/后台两条路径共用）：置标志、记日志、
+   * 首次停手时经 deps 通知宿主给用户可见提示。提示只发一次——停手是任务内
+   * 的持续状态，每次尝试都弹只会刷屏；新任务 resetForNewRun 后重新计。
+   */
+  private markProactiveCompressStalled(freedTokens: number, via: 'proactive' | 'background'): void {
+    this._proactiveCompressStalled = true
+    log.warn(
+      via === 'proactive'
+        ? `Proactive compress stalled: only freed ${freedTokens} tokens, disabling further attempts this task`
+        : `Background compaction stalled: only freed ${freedTokens} tokens, disabling further attempts this task`
+    )
+    if (this._stallNoticeSent) return
+    this._stallNoticeSent = true
+    try {
+      this.deps.onCompressStalled?.({ freedTokens })
+    } catch (err) {
+      log.warn(`Compress-stalled notice failed (ignored): ${err}`)
+    }
   }
 
   /** 四期能力开关：宿主没注入时全开（与 config 默认一致）。 */
@@ -790,6 +829,72 @@ export class ContextWindowManager {
   }
 
   /**
+   * 小结消息正文：归档标记头 + 模型小结 + 代码拼的两块（钉死区、归档目录）。
+   * 后两块每次压缩都按当前状态重渲染，空则不拼。
+   */
+  private buildSummaryMessageContent(archiveId: string, summary: string, run: AgentRun): string {
+    const parts = [
+      `[早期对话已压缩，归档 ID: "${archiveId}"。如需查看原始内容，请调用 recall(archive_id: "${archiveId}")。]\n\n${summary}`
+    ]
+    const pinnedBlock = renderPinnedFactsBlock(run.pinnedFacts ?? [])
+    if (pinnedBlock) parts.push(pinnedBlock)
+    const catalog = renderArchiveCatalog(this.archiveCatalogEntries(run))
+    if (catalog) parts.push(catalog)
+    return parts.join('\n\n')
+  }
+
+  /** 归档目录的渲染输入：规模用窗口同一把尺（消息 token 估算）现算，不落盘冗余存。 */
+  private archiveCatalogEntries(run: AgentRun): ArchiveCatalogEntry[] {
+    return (run.compressedArchives ?? []).map(a => ({
+      id: a.id,
+      timestamp: a.timestamp,
+      summary: a.summary,
+      messageCount: a.messages.length,
+      approxTokens: this.estimateMessagesTokens(a.messages)
+    }))
+  }
+
+  // ==================== 钉死区（压缩五期） ====================
+
+  /** 当前钉死清单（run 上的那份；会话恢复/落盘由 Agent 与 Conversation 负责）。 */
+  pinnedFacts(run: AgentRun): PinnedFact[] {
+    return [...(run.pinnedFacts ?? [])]
+  }
+
+  /** 钉死区当前体积（tokens 估算），供工具回报与容量提示。 */
+  pinnedFactsSize(run: AgentRun): number {
+    return pinnedFactsTokens(run.pinnedFacts ?? [])
+  }
+
+  /**
+   * 钉入一条事实：裁决（容量/淘汰/拒绝）全在 pinned-facts 纯逻辑里，
+   * 这里只负责把结果写回 run 并把淘汰留痕记进日志——淘汰了什么必须可查，
+   * 不许在日志之外无声消失（工具层还会把淘汰列表带回给模型）。
+   */
+  pinFact(run: AgentRun, text: string, source: PinnedFact['source']): PinFactResult {
+    const result = pinFactToList(run.pinnedFacts ?? [], text, source)
+    if (result.ok) {
+      run.pinnedFacts = result.facts
+      for (const evicted of result.evicted) {
+        log.warn(
+          `Pinned fact evicted (zone full): [${evicted.id}] (${evicted.source}) ${evicted.text}`
+        )
+      }
+    }
+    return result
+  }
+
+  /** 取消钉死（按条目 ID 或正文精确匹配）。返回被移除的条目，没有返回 null。 */
+  unpinFact(run: AgentRun, match: string): PinnedFact | null {
+    const { facts, removed } = unpinFactFromList(run.pinnedFacts ?? [], match)
+    if (removed) {
+      run.pinnedFacts = facts
+      log.info(`Pinned fact removed: [${removed.id}] ${removed.text}`)
+    }
+    return removed
+  }
+
+  /**
    * 把已写好的小结套进给定范围。人按压缩和它自己压都不走这里，
    * 它们走 userCompress（同一套交接）。
    */
@@ -836,10 +941,14 @@ export class ContextWindowManager {
       timestamp: Date.now()
     })
 
-    // 替换:用一条摘要消息替换被压缩的消息
+    // 替换:用一条摘要消息替换被压缩的消息。
+    // 小结消息尾部由代码机械拼上两块（钉死区 + 归档目录，压缩五期）：它们不进
+    // 归档存的那份摘要正文（archive.summary 保持模型产物原样，增量锚点与四段
+    // 格式契约都不受影响），每次重建消息时按 run 的当前状态重新渲染——钉死的
+    // 事实因此逐字穿过每次压缩，目录则永远与 compressedArchives 的实际内容对齐。
     const summaryMessage: AiMessage = {
       role: 'assistant',
-      content: `[早期对话已压缩，归档 ID: "${archiveId}"。如需查看原始内容，请调用 recall(archive_id: "${archiveId}")。]\n\n${summary}`
+      content: this.buildSummaryMessageContent(archiveId, summary, run)
     }
 
     log.info(
@@ -968,8 +1077,7 @@ export class ContextWindowManager {
     if (this._proactiveCompressStalled) return null
     const result = await this.compressByHandoff(run)
     if (result && result.freedTokens < ContextWindowManager.MIN_EFFECTIVE_FREED_TOKENS) {
-      this._proactiveCompressStalled = true
-      log.warn(`Proactive compress stalled: only freed ${result.freedTokens} tokens, disabling further attempts this task`)
+      this.markProactiveCompressStalled(result.freedTokens, 'proactive')
     }
     return result
   }
@@ -1125,8 +1233,7 @@ export class ContextWindowManager {
     if (!result) return { status: 'noop' }
     this._enabled = true
     if (result.freedTokens < ContextWindowManager.MIN_EFFECTIVE_FREED_TOKENS) {
-      this._proactiveCompressStalled = true
-      log.warn(`Background compaction stalled: only freed ${result.freedTokens} tokens, disabling further attempts this task`)
+      this.markProactiveCompressStalled(result.freedTokens, 'background')
     }
     log.info(
       `Background compaction swapped: freed ${result.freedTokens} tokens, kept recent ${result.keepRecent} rounds ` +

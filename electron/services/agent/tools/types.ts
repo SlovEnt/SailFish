@@ -19,6 +19,8 @@ import type { McpToolSession } from '../mcp-tool-session'
 import type { TaskMemoryStore } from '../task-memory'
 import type { BackgroundWatch } from '../background-watch'
 import type { CompressResult } from '../context-window'
+import type { PinFactResult } from '../pinned-facts'
+import type { PinnedFact } from '@shared/types'
 import type { QueuedReplyTake } from '../pending-user-reply'
 
 // 错误分类
@@ -147,6 +149,11 @@ export interface ToolExecutorConfig {
   compressCurrentContext?: (hint?: string) => Promise<CompressResult | null>
   getCompressedArchives?: () => Array<{ id: string; summary: string; messageCount: number; timestamp: number }>
   getCompressedArchive?: (archiveId: string) => import('../../ai.service').AiMessage[] | null
+  // 钉死区（压缩五期，context 工具的 pin / unpin / pins 动作）
+  pinContextFact?: (text: string, source: 'user' | 'model') => PinFactResult
+  unpinContextFact?: (match: string) => PinnedFact | null
+  listPinnedFacts?: () => PinnedFact[]
+  pinnedFactsTokens?: () => number
   // 历史记录服务（search_history 工具使用）
   historyService?: HistoryService
   // AI 服务（工具触发 LLM 调用时使用）

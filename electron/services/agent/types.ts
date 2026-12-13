@@ -222,6 +222,9 @@ export interface AgentRun {
     summary: string                                   // AI 提供的摘要
     timestamp: number
   }>
+  // 钉死事实（压缩五期）：由代码逐字携带穿过每次压缩，不经模型改写；
+  // 随会话落盘、重开恢复（见 Conversation 的 pinnedFacts 通道）
+  pinnedFacts?: import('@shared/types').PinnedFact[]
   // 本次 run 累计的 token 用量（由 LLM provider 返回的精确值）
   tokenUsage?: TokenUsage
   /**

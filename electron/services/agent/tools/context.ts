@@ -7,6 +7,7 @@ import type { ToolExecutorConfig, ToolResult } from './types'
 import type { CompressionLevel } from '../context-builder'
 import type { AgentStep } from '@shared/types'
 import type { CompressResult } from '../context-window'
+import { MAX_PINNED_TOKENS } from '../pinned-facts'
 
 type CompactStepSink = {
   addStep: (step: Partial<AgentStep>) => AgentStep
@@ -166,16 +167,17 @@ export function failUserCompactTurn(
   return result
 }
 
-export function resolveContextAction(args: Record<string, unknown>): 'check' | 'compress' | string {
+export function resolveContextAction(args: Record<string, unknown>): 'check' | 'compress' | 'pin' | 'unpin' | 'pins' | string {
   const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : ''
   const summary = typeof args.summary === 'string' ? args.summary.trim() : ''
   if (action === 'compress' || (action === '' && summary)) return 'compress'
   if (action === 'check' || action === '') return 'check'
+  if (action === 'pin' || action === 'unpin' || action === 'pins') return action
   return action
 }
 
 /**
- * context：查看用量或压缩较早过程。
+ * context：查看用量、压缩当前对话，或管理钉死区（pin / unpin / pins）。
  * check 只报数，不附带「该压缩了」「还很宽裕」之类的判断——怎么应对由模型自己定。
  */
 export async function dispatchContext(
@@ -187,6 +189,9 @@ export async function dispatchContext(
   if (resolved === 'check') {
     return checkContext(executor)
   }
+  if (resolved === 'pin') return pinContextFact(args, executor)
+  if (resolved === 'unpin') return unpinContextFact(args, executor)
+  if (resolved === 'pins') return listPinnedFacts(executor)
   const error = t('context_tool.unknown_action', { action: resolved })
   executor.addStep({
     type: 'tool_call',
@@ -298,6 +303,129 @@ export async function compressContext(
     toolResult: shown
   })
 
+  return { success: true, output }
+}
+
+/** 钉死区不可用时的统一收尾（测试/精简环境没有注入回调）。 */
+function pinnedUnavailable(executor: ToolExecutorConfig): ToolResult {
+  const error = 'pinned facts are not available in this context'
+  executor.addStep({
+    type: 'tool_result',
+    content: error,
+    toolName: 'context',
+    toolResult: error
+  })
+  return { success: false, output: '', error }
+}
+
+/**
+ * pin：把一条事实钉进钉死区。裁决（容量、淘汰、拒绝）在 manager 的纯逻辑里，
+ * 这里只负责把结果如实带回——尤其是「被淘汰了哪些」，不许只报成功一半。
+ */
+export function pinContextFact(
+  args: Record<string, unknown>,
+  executor: ToolExecutorConfig
+): ToolResult {
+  executor.addStep({
+    type: 'tool_call',
+    content: t('context_tool.pin_step'),
+    toolName: 'context',
+    toolArgs: args,
+    riskLevel: 'safe'
+  })
+  if (!executor.pinContextFact) return pinnedUnavailable(executor)
+
+  const text = typeof args.fact === 'string' ? args.fact : ''
+  const source = args.source === 'user' ? 'user' as const : 'model' as const
+  const result = executor.pinContextFact(text, source)
+
+  if (!result.ok) {
+    const shown = result.reason === 'too_large'
+      ? t('context_tool.pin_too_large', { tokens: result.tokens, cap: MAX_PINNED_TOKENS })
+      : t('context_tool.pin_empty')
+    executor.addStep({ type: 'tool_result', content: shown, toolName: 'context', toolResult: shown })
+    return { success: false, output: '', error: shown }
+  }
+
+  const tokens = executor.pinnedFactsTokens?.() ?? 0
+  const lines: string[] = []
+  const stillIn = result.facts.some(f => f.id === result.fact.id)
+  if (!stillIn) {
+    lines.push(t('context_tool.pin_evicted_self', { text: result.fact.text }))
+  } else if (result.added) {
+    lines.push(t('context_tool.pin_success', {
+      text: result.fact.text,
+      count: result.facts.length,
+      tokens,
+      cap: MAX_PINNED_TOKENS
+    }))
+  } else {
+    lines.push(t('context_tool.pin_refreshed', {
+      text: result.fact.text,
+      count: result.facts.length,
+      tokens
+    }))
+  }
+  const evictedOthers = result.evicted.filter(f => f.id !== result.fact.id)
+  if (evictedOthers.length > 0) {
+    lines.push(t('context_tool.pin_evicted', {
+      items: evictedOthers.map(f => `- ${f.text}`).join('\n')
+    }))
+  }
+  const output = lines.join('\n')
+  executor.addStep({ type: 'tool_result', content: output, toolName: 'context', toolResult: output })
+  return { success: stillIn, output }
+}
+
+/** unpin：按编号（pin-N）或全文精确匹配取消一条钉死。 */
+export function unpinContextFact(
+  args: Record<string, unknown>,
+  executor: ToolExecutorConfig
+): ToolResult {
+  executor.addStep({
+    type: 'tool_call',
+    content: t('context_tool.unpin_step'),
+    toolName: 'context',
+    toolArgs: args,
+    riskLevel: 'safe'
+  })
+  if (!executor.unpinContextFact) return pinnedUnavailable(executor)
+
+  const match = typeof args.fact === 'string' ? args.fact : ''
+  const removed = executor.unpinContextFact(match)
+  if (!removed) {
+    const error = t('context_tool.unpin_not_found', { match })
+    executor.addStep({ type: 'tool_result', content: error, toolName: 'context', toolResult: error })
+    return { success: false, output: '', error }
+  }
+  const remaining = executor.listPinnedFacts?.().length ?? 0
+  const output = t('context_tool.unpin_success', { text: removed.text, count: remaining })
+  executor.addStep({ type: 'tool_result', content: output, toolName: 'context', toolResult: output })
+  return { success: true, output }
+}
+
+/** pins：列出当前钉死清单（编号 + 全文）。 */
+export function listPinnedFacts(executor: ToolExecutorConfig): ToolResult {
+  executor.addStep({
+    type: 'tool_call',
+    content: t('context_tool.pins_step'),
+    toolName: 'context',
+    toolArgs: { action: 'pins' },
+    riskLevel: 'safe'
+  })
+  if (!executor.listPinnedFacts) return pinnedUnavailable(executor)
+
+  const facts = executor.listPinnedFacts()
+  if (facts.length === 0) {
+    const msg = t('context_tool.pins_empty')
+    executor.addStep({ type: 'tool_result', content: msg, toolName: 'context', toolResult: msg })
+    return { success: true, output: msg }
+  }
+  const output = [
+    t('context_tool.pins_heading'),
+    ...facts.map(f => t('context_tool.pins_item', { id: f.id, text: f.text }))
+  ].join('\n')
+  executor.addStep({ type: 'tool_result', content: output, toolName: 'context', toolResult: output })
   return { success: true, output }
 }
 

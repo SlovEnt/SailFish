@@ -3604,6 +3604,32 @@ ipcMain.handle('inspectionPack:unregister', async (_event, name: string) => {
   return runInspectionPack(() => inspectionPackService.unregister(name))
 })
 
+ipcMain.handle('inspectionPack:listItems', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.loadPackageItems(name))
+})
+
+ipcMain.handle(
+  'inspectionPack:startRun',
+  async (_event, input: { name: string; planId?: 'premarket' | 'intraday' | 'aftermarket' }) => {
+    return runInspectionPack(() => inspectionPackService.startInspectionRun(input))
+  }
+)
+
+ipcMain.handle('inspectionPack:getRun', async (_event, runId: string) => {
+  return runInspectionPack(async () => {
+    const run = inspectionPackService.getInspectionRun(runId)
+    if (!run) throw new InspectionPackError('run-not-found', `巡检轮次不存在：${runId}`)
+    return run
+  })
+})
+
+// 执行事件流广播：引擎逐项状态变化推给全部窗口，进度视图据此实时刷新节点。
+inspectionPackService.onRunEvent(event => {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('inspectionPack:run-event', event)
+  }
+})
+
 // 巡检模板与轮次快照
 ipcMain.handle('config:getInspectionTemplates', async () => {
   return configService.getInspectionTemplates()

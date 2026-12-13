@@ -847,7 +847,22 @@ const electronAPI = {
       listRegistrations: () => ipcRenderer.invoke('inspectionPack:listRegistrations'),
       setRegistrationEnabled: (name: string, enabled: boolean) =>
         ipcRenderer.invoke('inspectionPack:setRegistrationEnabled', name, enabled),
-      unregister: (name: string) => ipcRenderer.invoke('inspectionPack:unregister', name)
+      unregister: (name: string) => ipcRenderer.invoke('inspectionPack:unregister', name),
+      listItems: (name: string) => ipcRenderer.invoke('inspectionPack:listItems', name),
+      startRun: (input: {
+        name: string
+        planId?: import('./services/inspection-pack/inspection-items').InspectionPlanId
+      }) => ipcRenderer.invoke('inspectionPack:startRun', input),
+      getRun: (runId: string) => ipcRenderer.invoke('inspectionPack:getRun', runId),
+      onRunEvent: (
+        callback: (
+          event: import('./services/inspection-pack/inspection-engine').InspectionRunEvent
+        ) => void
+      ) => {
+        const handler = (_event: unknown, data: unknown) => callback(data as never)
+        ipcRenderer.on('inspectionPack:run-event', handler)
+        return () => ipcRenderer.removeListener('inspectionPack:run-event', handler)
+      }
     },
 
     // 会话分组

@@ -30,6 +30,27 @@ import {
   type PackageRegistration,
   type ValidationIssue
 } from './inspection-pack'
+import {
+  INSPECTION_PLANS,
+  parsePackageItems,
+  recommendPlanId,
+  selectPlanItems,
+  type InspectionItem,
+  type InspectionPlan,
+  type InspectionPlanId
+} from './inspection-items'
+import { InspectionEngine, type InspectionRun, type InspectionRunEvent } from './inspection-engine'
+import { StubExecutor } from './inspection-executor'
+
+/** loadPackageItems 的返回：条目 + 解析问题 + 各套餐条数 + 当前时点推荐套餐。 */
+export interface PackageItemsResult {
+  packageName: string
+  packageVersion: string
+  items: InspectionItem[]
+  issues: ValidationIssue[]
+  plans: Array<InspectionPlan & { itemCount: number }>
+  recommendedPlanId: InspectionPlanId
+}
 
 /** 结构化错误：code 供程序分支，issues 携带全部校验问题（校验失败时）。 */
 export class InspectionPackError extends Error {
@@ -96,6 +117,12 @@ export interface ExportPackageResult {
 export class InspectionPackService {
   private readonly packagesRoot: string
   private readonly sourceRoot?: string
+  /**
+   * 执行引擎装配点：【桩执行器】——包内 scripts 本体待小旗收编，本棒以
+   * StubExecutor 联调引擎与进度视图；真实 SSH 执行器就位后只换这里的
+   * 构造入参（见 inspection-executor.ts 的接点说明），服务与 IPC 不动。
+   */
+  private readonly runEngine = new InspectionEngine(new StubExecutor())
 
   constructor(options: InspectionPackServiceOptions) {
     this.packagesRoot = options.packagesRoot
@@ -328,6 +355,82 @@ export class InspectionPackService {
         parsed.issues
       )
     return { ...parsed.manifest, path: packagePath }
+  }
+
+  // ==================== 项级解析与执行（项级解析片 + 执行片） ====================
+
+  /**
+   * 装载一个包的巡检项：读包目录内 items.yaml（机器可读索引，必备）与
+   * 01-巡检项.md（口径源，补每条基线文本；缺失只记 issue 不拦）。
+   * items.yaml 缺失/整体不合规抛结构化错误；单条问题随 issues 显形。
+   */
+  async loadPackageItems(name: string): Promise<PackageItemsResult> {
+    const { index } = await this.loadIndex()
+    const entry = index.entries.find((e) => e.name === name)
+    if (!entry) throw new InspectionPackError('package-not-found', `索引中没有这个巡检包：${name}`)
+    const dir = path.join(this.packagesRoot, entry.path)
+    let itemsText: string
+    try {
+      itemsText = await readFile(path.join(dir, 'items.yaml'), 'utf8')
+    } catch (err) {
+      if (isEnoent(err))
+        throw new InspectionPackError('items-not-found', `包内没有 items.yaml（巡检项索引）：${dir}`)
+      throw new InspectionPackError('items-read-failed', `items.yaml 读取失败：${(err as Error).message}`)
+    }
+    let mdText: string | undefined
+    const issues: ValidationIssue[] = []
+    try {
+      mdText = await readFile(path.join(dir, '01-巡检项.md'), 'utf8')
+    } catch {
+      issues.push({
+        path: 'items',
+        code: 'items-md-missing',
+        message: '包内没有 01-巡检项.md，条目基线文本缺失（不影响执行）'
+      })
+    }
+    const parsed = parsePackageItems(itemsText, mdText)
+    if (parsed.items.length === 0 && parsed.issues.length > 0)
+      throw new InspectionPackError(
+        'items-invalid',
+        `巡检项解析未通过（${parsed.issues.length} 项问题）`,
+        parsed.issues
+      )
+    return {
+      packageName: entry.name,
+      packageVersion: entry.version,
+      items: parsed.items,
+      issues: [...issues, ...parsed.issues],
+      plans: INSPECTION_PLANS.map((plan) => ({
+        ...plan,
+        itemCount: selectPlanItems(parsed.items, plan.id).selected.length
+      })),
+      recommendedPlanId: recommendPlanId(new Date())
+    }
+  }
+
+  // ---- 执行片：引擎在本服务内装配，事件流经 onRunEvent 供接线层广播给渲染层 ----
+
+  /** 发起一轮巡检（未指定套餐按时点推荐）；版本门由调用方先行 checkVersionSync 把关。 */
+  async startInspectionRun(input: {
+    name: string
+    planId?: InspectionPlanId
+  }): Promise<InspectionRun> {
+    const loaded = await this.loadPackageItems(input.name)
+    return this.runEngine.startRun({
+      packageName: loaded.packageName,
+      packageVersion: loaded.packageVersion,
+      items: loaded.items,
+      planId: input.planId
+    })
+  }
+
+  getInspectionRun(runId: string): InspectionRun | undefined {
+    return this.runEngine.getRun(runId)
+  }
+
+  /** 订阅执行事件流（接线层转发到渲染进程）；返回退订函数。 */
+  onRunEvent(listener: (event: InspectionRunEvent) => void): () => void {
+    return this.runEngine.onEvent(listener)
   }
 
   /**

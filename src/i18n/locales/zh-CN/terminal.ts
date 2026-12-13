@@ -161,6 +161,7 @@ export default {
       paste: '粘贴',
       selectAll: '全选',
       clear: '清屏',
+      redraw: '重画画面',
       sendToAi: '发送到 AI 分析',
       search: '搜索',
       openFileManager: '打开文件管理器'

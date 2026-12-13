@@ -198,6 +198,12 @@ export interface AgentRun {
   currentPlan?: AgentPlan
   // Worker 模式选项（智能巡检）
   workerOptions?: WorkerAgentOptions
+  /**
+   * 智能体经 context 工具 relay 动作排队的原地接力（压缩五期·第二步）：
+   * 只登记不执行；finalizeRun 收口落盘后转存到 Agent 实例，下一回合组装
+   * 上下文前校验换入。用户点名接力不走这里（独立回合直接执行）。
+   */
+  pendingContextRelay?: { hint?: string }
   // 当前执行阶段（用于智能打断）
   executionPhase: AgentExecutionPhase
   // 当前正在执行的工具名（用于显示）

@@ -1,13 +1,14 @@
 import { parseGoalHint, type GoalSlashAction } from '@shared/utils/goal-command'
 
 export interface SlashCommandDef {
-  id: 'compact' | 'goal'
+  id: 'compact' | 'goal' | 'relay'
   names: string[]
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
   { id: 'compact', names: ['compact', '压缩'] },
-  { id: 'goal', names: ['goal'] }
+  { id: 'goal', names: ['goal'] },
+  { id: 'relay', names: ['relay', '接力'] }
 ]
 
 export interface ParsedSlash {

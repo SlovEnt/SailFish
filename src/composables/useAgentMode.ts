@@ -1570,13 +1570,13 @@ export function useAgentMode(
         if (!isAgentRunning.value) scheduleNextFollowUp(tabId)
         return
       }
-      if (compactSlash?.def.id === 'compact' && !options?.enqueue) {
+      if ((compactSlash?.def.id === 'compact' || compactSlash?.def.id === 'relay') && !options?.enqueue) {
         putBackQueued()
-        toast.warning(t('ai.slashCompactRunning', { shortcut: queueShortcutLabel() }))
+        toast.warning(t(compactSlash.def.id === 'relay' ? 'ai.slashRelayRunning' : 'ai.slashCompactRunning', { shortcut: queueShortcutLabel() }))
         return
       }
       if (options?.enqueue) {
-        if (compactSlash?.def.id === 'compact') {
+        if (compactSlash?.def.id === 'compact' || compactSlash?.def.id === 'relay') {
           followUpQueue.value = [
             ...followUpQueue.value,
             {
@@ -1686,6 +1686,22 @@ export function useAgentMode(
           toast.error(t('ai.slashCompactFailed'))
         } else {
           toast.info(t('ai.slashCompactEmpty'))
+        }
+      }
+      return
+    }
+
+    if (compactSlash?.def.id === 'relay') {
+      if (!queued) inputText.value = ''
+      const result = await relayContext(compactSlash.hint)
+      if (!result.ok) {
+        if (result.reason === 'running') {
+          putBackQueued()
+          toast.warning(t('ai.slashRelayRunning', { shortcut: queueShortcutLabel() }))
+        } else if (result.reason === 'failed') {
+          toast.error(t('ai.slashRelayFailed'))
+        } else {
+          toast.info(t('ai.slashRelayEmpty'))
         }
       }
       return
@@ -2099,6 +2115,40 @@ export function useAgentMode(
     }
   }
 
+  const relayContext = async (hint?: string): Promise<
+    | { ok: true; freedTokens: number }
+    | { ok: false; reason: 'running' | 'empty' | 'failed' }
+  > => {
+    const agentKey = getAgentKey()
+    const tab = currentTab.value
+    const tabId = currentTabId.value
+    // 与 compactContext 同口径：联络页是本机这场对话、能接力；真正的远程页没有本地上下文
+    const companion = tab?.agentId === COMPANION_TAB_AGENT_ID
+    if (!agentKey || !tab || !tabId || (tab.isRemote && !companion)) return { ok: false, reason: 'empty' }
+    if (isAgentRunning.value) return { ok: false, reason: 'running' }
+    const extra = hint?.trim()
+    const title = extra
+      ? `${t('ai.toolNames.relay_context')}：${extra}`
+      : t('ai.toolNames.relay_context')
+    const epoch = ++agentRunEpoch
+    terminalStore.setAgentRunning(tabId, true, agentKey, title)
+    try {
+      return await window.electronAPI.agent.relayContext({
+        agentKey,
+        sessionId: agentState.value?.sessionId,
+        sessionStartTime: agentState.value?.sessionStartTime,
+        terminalType: tab.type,
+        sshHost: tab.sshConfig?.host,
+        hint
+      })
+    } finally {
+      if (epoch === agentRunEpoch) {
+        terminalStore.finalizeAgentRunState(tabId)
+        if (!isAgentRunning.value) scheduleNextFollowUp(tabId)
+      }
+    }
+  }
+
   /** 这句话在界面上按「补进当前这场」显示，还是按「开新一轮」显示。只管显示，实际怎样由那场对话决定。 */
   const checkInjectIntoCurrentRun = async (): Promise<boolean> => {
     if (isAgentRunning.value) return true
@@ -2355,18 +2405,19 @@ export function useAgentMode(
     const queuedItem = followUpQueue.value[index]
     if (
       queuedItem &&
-      resolveExactSlash(queuedItem.message)?.def.id === 'compact' &&
+      (resolveExactSlash(queuedItem.message)?.def.id === 'compact' ||
+        resolveExactSlash(queuedItem.message)?.def.id === 'relay') &&
       await checkInjectIntoCurrentRun()
     ) {
-      toast.warning(t('ai.slashCompactCannotInsert'))
+      toast.warning(t(resolveExactSlash(queuedItem.message)?.def.id === 'relay' ? 'ai.slashRelayCannotInsert' : 'ai.slashCompactCannotInsert'))
       return
     }
     const item = takeFollowUp(id)
     if (!item) return
     cancelFollowUpDrain()
 
-    if (resolveExactSlash(item.message)?.def.id === 'compact') {
-      log.info('插入排队压缩为下一件任务:', item.message)
+    if (resolveExactSlash(item.message)?.def.id === 'compact' || resolveExactSlash(item.message)?.def.id === 'relay') {
+      log.info('插入排队上下文操作为下一件任务:', item.message)
       void runAgent(item.message, { queuedPayload: item })
       return
     }
@@ -3377,6 +3428,7 @@ export function useAgentMode(
     toggleProcessFold,
     runAgent,
     compactContext,
+    relayContext,
     handleGoalSlash,
     resumeActiveGoal,
     abortAgent,

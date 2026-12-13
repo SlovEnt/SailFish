@@ -4527,6 +4527,45 @@ ipcMain.handle('agent:compactContext', async (event, params: {
   })
 })
 
+ipcMain.handle('agent:relayContext', async (event, params: {
+  agentKey: string
+  sessionId?: string
+  sessionStartTime?: number
+  terminalType: import('@shared/types').TerminalType
+  sshHost?: string
+  hint?: string
+}) => {
+  const { agentService } = await rt()
+  const { agentKey } = params
+  return agentService.relayContext({
+    ...params,
+    callbacks: {
+      onStep: (_runId, step) => {
+        if (!event.sender.isDestroyed()) {
+          const serializedStep = serializeAgentStepForIpc(step)
+          if (serializedStep) {
+            event.sender.send('agent:step', { agentId: agentKey, ptyId: agentKey, step: serializedStep })
+          }
+        }
+      },
+      onStepRemoved: (_runId, stepId) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('agent:stepRemoved', { agentId: agentKey, ptyId: agentKey, stepId })
+        }
+      },
+      onContextBar: (_runId, contextBar) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('agent:contextBar', {
+            agentId: agentKey,
+            ptyId: agentKey,
+            contextBar: JSON.parse(JSON.stringify(contextBar)),
+          })
+        }
+      },
+    },
+  })
+})
+
 ipcMain.handle('agent:clearHistory', async (_event, ptyId: string) => {
   const { agentService } = await rt()
   agentService.resetSession(ptyId)

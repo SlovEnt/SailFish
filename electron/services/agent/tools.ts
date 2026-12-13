@@ -1843,10 +1843,11 @@ function getAlwaysOnContextTools(): ToolDefinition[] {
       type: 'function',
       function: {
         name: 'context',
-        description: `查看或压缩当前对话占用的上下文，或管理钉死区。
+        description: `查看或压缩当前对话占用的上下文，排队原地接力，或管理钉死区。
 
 - check：只回报已用 / 上限 / 剩余（估算，含本轮新增）。不附带该不该压的判断。
 - compress：和人按「压缩上下文」同一套交接。读完整场，把较早的过程收成给未来的你的小结并归档，可用 recall(archive_id) 取回。不用自己写全文小结，也不用指定留几轮。
+- relay：排队原地接力。同一个对话里，接力前的对话整体归档（编号续走），新上下文以交接单 + 钉死事实 + 归档目录起步，界面滚动记录不丢。它只排队：本回合收口落盘后、下一回合开始前才执行，交接单在执行时按当时的完整历史写。
 - pin：把 fact 里的一条事实钉进钉死区。钉死的事实由系统逐字保留、穿过每次压缩，不进小结合并、不会被改写。钉死区有容量上限（条数与总体积双封顶），满了会按「用户钉的优先、其余先钉的先出」淘汰，被淘汰的会在返回里列明。用户明确要求把某条钉死时，source 传 "user"；自己判断要钉的传 "model" 或省略。
 - unpin：取消钉死，fact 传钉死编号（pin-N）或事实全文。
 - pins：列出当前钉死清单。
@@ -1857,12 +1858,12 @@ function getAlwaysOnContextTools(): ToolDefinition[] {
           properties: {
             action: {
               type: 'string',
-              enum: ['check', 'compress', 'pin', 'unpin', 'pins'],
-              description: 'check 查看用量；compress 压缩较早过程；pin 钉死一条事实；unpin 取消钉死；pins 查看钉死清单。省略且未写 summary 时按 check。'
+              enum: ['check', 'compress', 'relay', 'pin', 'unpin', 'pins'],
+              description: 'check 查看用量；compress 压缩较早过程；relay 排队原地接力；pin 钉死一条事实；unpin 取消钉死；pins 查看钉死清单。省略且未写 summary 时按 check。'
             },
             summary: {
               type: 'string',
-              description: 'compress 时可选。只写要重点留下的一两句，不是交接正文。不写也能压。'
+              description: 'compress / relay 时可选。只写要重点留下的一两句，不是交接正文。不写也能压。'
             },
             fact: {
               type: 'string',

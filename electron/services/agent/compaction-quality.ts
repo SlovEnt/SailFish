@@ -59,19 +59,25 @@ export const DEFAULT_COMPACTION_QUALITY_TUNABLES: CompactionQualityTunables = {
   rollingGrowthChars: COMPACTION_ROLLING_GROWTH_CHARS
 }
 
-// ==================== 结构化四段 ====================
+// ==================== 结构化五段（四期四段 + 五期大意段） ====================
 
-/** 结构化摘要的四段（顺序固定）。 */
-export type SummarySectionKey = 'decided' | 'facts' | 'open' | 'verbatim'
+/**
+ * 结构化摘要的段（顺序固定）。前四段是四期的细段；第五段「历史大意」是
+ * 五期第二步加的降精度：较老的内容从细段降入此段、只留一句话级。
+ * 大意段是增量格式：为空时不渲染——存量四段旧摘要解析/渲染往返逐字不变，
+ * 只有真有内容降进来时摘要才长出第五段。
+ */
+export type SummarySectionKey = 'decided' | 'facts' | 'open' | 'verbatim' | 'gist'
 
-export const SUMMARY_SECTION_KEYS: SummarySectionKey[] = ['decided', 'facts', 'open', 'verbatim']
+export const SUMMARY_SECTION_KEYS: SummarySectionKey[] = ['decided', 'facts', 'open', 'verbatim', 'gist']
 
 /** 两套段标题都认：生成按当前语言，解析中英都吃（历史摘要可能是另一种语言写的）。 */
 const SECTION_TITLES: Record<SummarySectionKey, { 'zh-CN': string; 'en-US': string }> = {
   decided: { 'zh-CN': '已定事项', 'en-US': 'Decided' },
   facts: { 'zh-CN': '关键事实', 'en-US': 'Key facts' },
   open: { 'zh-CN': '未完成事项', 'en-US': 'Open items' },
-  verbatim: { 'zh-CN': '关键原文', 'en-US': 'Verbatim facts' }
+  verbatim: { 'zh-CN': '关键原文', 'en-US': 'Verbatim facts' },
+  gist: { 'zh-CN': '历史大意', 'en-US': 'Earlier history' }
 }
 
 const TITLE_TO_KEY = new Map<string, SummarySectionKey>()
@@ -95,7 +101,7 @@ function emptySectionWord(): string {
  * 四段全空（调用方据此判定「不是结构化产物」）。
  */
 export function parseStructuredSummary(text: string): Record<SummarySectionKey, string> {
-  const sections: Record<SummarySectionKey, string> = { decided: '', facts: '', open: '', verbatim: '' }
+  const sections: Record<SummarySectionKey, string> = { decided: '', facts: '', open: '', verbatim: '', gist: '' }
   const lines = text.split('\n')
   let current: SummarySectionKey | null = null
   const buf: string[] = []
@@ -126,23 +132,30 @@ export function hasStructuredSections(text: string): boolean {
   })
 }
 
-/** 按四段顺序拼回摘要文本（段标题用当前语言）。 */
+/**
+ * 按段顺序拼回摘要文本（段标题用当前语言）。前四段永远齐全（空段补占位词）；
+ * 大意段只在有内容时才渲染——这是它作为增量格式的兼容口径：没有内容降进
+ * 大意段的摘要（含全部存量旧摘要）渲染结果与四期逐字一致。
+ */
 export function renderStructuredSummary(sections: Record<SummarySectionKey, string>): string {
   const empty = emptySectionWord()
-  return SUMMARY_SECTION_KEYS
-    .map(key => `${summarySectionHeading(key)}\n${sections[key].trim() || empty}`)
+  // 容忍缺段的记录（旧代码/旧测试按四段构造的对象字面量）：缺哪段按空段渲染，
+  // 大意段缺失即按无大意处理——渲染器不许因为增量格式的新段对旧形态入参崩掉
+  const keys = SUMMARY_SECTION_KEYS.filter(key => key !== 'gist' || (sections.gist ?? '').trim().length > 0)
+  return keys
+    .map(key => `${summarySectionHeading(key)}\n${(sections[key] ?? '').trim() || empty}`)
     .join('\n\n')
 }
 
 /**
- * 把模型产物规范化成固定四段——四段齐全由这一步用代码保证，不靠模型自觉：
+ * 把模型产物规范化成固定分段——段齐全由这一步用代码保证，不靠模型自觉：
  * 认得出段的按段归位；一个段都没认出时全文进「关键事实」段（散文摘要最接近
  * 的归宿），其余段补占位词。
  */
 export function normalizeStructuredSummary(text: string): string {
   const trimmed = text.trim()
   if (!hasStructuredSections(trimmed)) {
-    return renderStructuredSummary({ decided: '', facts: trimmed, open: '', verbatim: '' })
+    return renderStructuredSummary({ decided: '', facts: trimmed, open: '', verbatim: '', gist: '' })
   }
   return renderStructuredSummary(parseStructuredSummary(trimmed))
 }
@@ -161,6 +174,146 @@ export function appendToSection(
   }).filter(Boolean)
   if (lines.length === 0) return
   sections[key] = existing ? `${existing}\n${lines.join('\n')}` : lines.join('\n')
+}
+
+// ==================== 段级降精（压缩五期·第二步） ====================
+
+/**
+ * 降精启用线一：已有归档份数。本次合并将生成第 N+1 份归档，N 达到这个数
+ * （即第 3 份起）启用——评估口径：覆盖率从第 3–5 次压缩起跌破 2%，摘要
+ * 已由「记录」退化为「提纲」，衰减区从这里开始算。
+ */
+export const GIST_ACTIVATION_MIN_ARCHIVES = 2
+/** 降精启用线二：覆盖率（摘要预算 tokens ÷ 累计归档 tokens）低于此值启用。 */
+export const GIST_ACTIVATION_MAX_COVERAGE = 0.02
+/** 启用降精后，细段（已定事项 + 关键事实）合计占摘要预算字数的份额上限。 */
+export const GIST_DETAIL_SHARE = 0.5
+/** 大意段自身占摘要预算字数的份额上限。 */
+export const GIST_SECTION_SHARE = 0.3
+/** 大意段里一句话的字数上限（与归档目录的一句话大意同一量级）。 */
+export const GIST_LINE_MAX_CHARS = 80
+
+/** 降精触发判定（量化口径见 SPEC「压缩极限处理·第二步」）。 */
+export function shouldDegradeSummary(input: {
+  /** 本次合并之前已有的归档份数 */
+  priorArchiveCount: number
+  /** 已有归档的累计规模（tokens 估算） */
+  priorArchivedTokens: number
+  /** 摘要预算（tokens） */
+  summaryBudgetTokens: number
+}): boolean {
+  if (input.priorArchiveCount >= GIST_ACTIVATION_MIN_ARCHIVES) return true
+  if (input.priorArchivedTokens > 0 && input.summaryBudgetTokens > 0) {
+    return input.summaryBudgetTokens / input.priorArchivedTokens < GIST_ACTIVATION_MAX_COVERAGE
+  }
+  return false
+}
+
+/** 把一段正文收成一句话：折叠空白，在字数上限内找句末标点断句，找不到就硬截断加省略号。 */
+export function gistOneSentence(text: string): string {
+  const body = text.replace(/\s+/g, ' ').trim()
+  if (body.length <= GIST_LINE_MAX_CHARS) return body
+  const window = body.slice(0, GIST_LINE_MAX_CHARS)
+  const cut = Math.max(window.lastIndexOf('。'), window.lastIndexOf('；'))
+  if (cut >= 20) return window.slice(0, cut + 1)
+  return `${window}…`
+}
+
+/** 段内容的条目行（去掉空行与占位词行）；保留原始行形（带不带「- 」都原样）。 */
+function sectionItemLines(content: string): string[] {
+  const empty = emptySectionWord()
+  return content
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length > 0 && l !== empty)
+}
+
+/** 条目正文（剥掉条目符号），逐字沿用判定与一句话化都以它为准。 */
+function itemBody(line: string): string {
+  return line.replace(/^[-*]\s*/, '').trim()
+}
+
+export interface SummaryAgingResult {
+  summary: string
+  /** 从细段搬进大意段的条数 */
+  movedCount: number
+  /** 大意段封顶时丢掉的最老条数（丢的只是大意行，原文在归档里） */
+  droppedCount: number
+}
+
+/**
+ * 段级降精：把细段里较老的内容降入「历史大意」段。确定性规则（不靠模型自觉）：
+ *
+ * - 只搬「逐字沿用」的条目：本轮细段（已定事项 / 关键事实）里与上次小结同段
+ *   逐字相同的行。模型本轮重写过的条目视为仍然活跃，不动。
+ * - 只在细段合计超出份额（GIST_DETAIL_SHARE × 预算字数）时才搬，从关键事实段
+ *   最老的条目先搬（已定事项相对更硬，后搬）；搬够到份额内为止。
+ * - 「未完成事项」「关键原文」永不降精：未完成降了就没人知道要做，关键原文
+ *   是逐字地板。
+ * - 大意段封顶（GIST_SECTION_SHARE × 预算字数）：超限先把全部大意行截成
+ *   一句话，仍超限才从最老一行起丢弃并计数（调用方记日志）。
+ * - active 为 false 时不搬移，只做大意段封顶（格式不变量，任何时候都成立）。
+ * - 没有任何变化时原样返回入参字符串，不做解析/渲染往返——存量摘要零风险。
+ *
+ * 执行点在摘要管线末端（规范化与双遍校验之后）：程序核对的逐字补入不会
+ * 把刚降精的内容补回细段；且大意段里出现过的 token 在核对时算「已在册」。
+ */
+export function degradeStructuredSummary(
+  summary: string,
+  input: { previousSummary: string | null; budgetChars: number; active: boolean }
+): SummaryAgingResult {
+  const unchanged: SummaryAgingResult = { summary, movedCount: 0, droppedCount: 0 }
+  if (!hasStructuredSections(summary) || input.budgetChars <= 0) return unchanged
+  const sections = parseStructuredSummary(summary)
+  let movedCount = 0
+  let droppedCount = 0
+  let changed = false
+
+  // —— 搬移：启用降精且有上次小结可比对时才发生 ——
+  if (input.active && input.previousSummary && hasStructuredSections(input.previousSummary)) {
+    const prev = parseStructuredSummary(input.previousSummary)
+    const detailAllowance = Math.floor(input.budgetChars * GIST_DETAIL_SHARE)
+    let detailChars = sections.decided.length + sections.facts.length
+    const gistLines = sectionItemLines(sections.gist)
+    for (const key of ['facts', 'decided'] as const) {
+      if (detailChars <= detailAllowance) break
+      const prevBodies = new Set(sectionItemLines(prev[key]).map(itemBody))
+      if (prevBodies.size === 0) continue
+      const kept: string[] = []
+      for (const line of sectionItemLines(sections[key])) {
+        if (detailChars > detailAllowance && prevBodies.has(itemBody(line))) {
+          gistLines.push(`- ${gistOneSentence(itemBody(line))}`)
+          detailChars -= line.length + 1
+          movedCount++
+          changed = true
+        } else {
+          kept.push(line)
+        }
+      }
+      sections[key] = kept.join('\n')
+    }
+    if (movedCount > 0) sections.gist = gistLines.join('\n')
+  }
+
+  // —— 大意段封顶：格式不变量，启用与否都执行 ——
+  const gistCap = Math.floor(input.budgetChars * GIST_SECTION_SHARE)
+  let gistLines = sectionItemLines(sections.gist)
+  if (gistLines.length > 0 && gistLines.join('\n').length > gistCap) {
+    gistLines = gistLines.map(line => `- ${gistOneSentence(itemBody(line))}`)
+    changed = true
+    while (gistLines.length > 1 && gistLines.join('\n').length > gistCap) {
+      gistLines.shift()
+      droppedCount++
+    }
+    if (gistLines.join('\n').length > gistCap) {
+      // 只剩一行仍超限：把这一行硬截到封顶字数（大意行而已，原文在归档）
+      gistLines = [`- ${gistLines[0].replace(/^[-*]\s*/, '').slice(0, Math.max(0, gistCap - 2))}…`]
+    }
+    sections.gist = gistLines.join('\n')
+  }
+
+  if (!changed) return unchanged
+  return { summary: renderStructuredSummary(sections), movedCount, droppedCount }
 }
 
 // ==================== 切块 ====================

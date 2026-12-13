@@ -24,11 +24,18 @@ import {
 } from './pinned-facts'
 import { renderArchiveCatalog, type ArchiveCatalogEntry } from './archive-catalog'
 import {
+  buildRelayMarker,
+  normalizeHandoverNote,
+  buildFallbackHandoverNote
+} from './context-relay'
+import {
   chunkMessages,
   messagesChars,
   runWithConcurrency,
   buildChunkPlaceholder,
   normalizeStructuredSummary,
+  degradeStructuredSummary,
+  shouldDegradeSummary,
   parseSummaryPatch,
   applySummaryPatch,
   programmaticVerifySummary,
@@ -137,8 +144,10 @@ export interface ContextWindowDeps {
     /**
      * 结构化摘要（压缩四期）：实现方改用固定四段（已定事项/关键事实/
      * 未完成事项/关键原文）的提示词。缺省散文版（既有行为）。
+     * 原地接力（五期第二步）：format='relay' 时改用交接单四段
+     * （当前任务目标/已完成/未完成步骤/关键现场值）的提示词，产物是交接单。
      */
-    format?: 'structured'
+    format?: 'structured' | 'relay'
   }) => Promise<string | null>
   /**
    * 按指令问一段对话（压缩四期原语）：分块摘要、合并、校验都经它调用。
@@ -244,7 +253,7 @@ export interface BackgroundCompactionPlan {
   /** B2 瘦身范围（快照坐标系） */
   archiveRange: { fromIndex: number; toIndex: number }
   /** 增量小结锚点（C2）；null 走全量 */
-  incremental: { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling' } | null
+  incremental: { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling'; aging?: { priorArchiveCount: number; priorArchivedTokens: number } } | null
   /** 快照正文总字符数（日志用） */
   snapshotChars: number
   /**
@@ -290,6 +299,17 @@ export interface CompressResult {
   archiveId: string
   /** 本次压缩实际保留的最近对话轮数（紧急压缩可能从 2 降到 1） */
   keepRecent: number
+}
+
+/** 原地接力（压缩五期·第二步）的结果。 */
+export interface RelayResult {
+  beforeTokens: number
+  afterTokens: number
+  freedTokens: number
+  /** 接力前对话整体归档的编号（续走这场已有编号） */
+  archiveId: string
+  /** 交接单正文（即新归档的 summary，接力消息正文的主体） */
+  handover: string
 }
 
 export class ContextWindowManager {
@@ -1265,6 +1285,102 @@ export class ContextWindowManager {
     return this.findLastRealUserIndex(run.messages) !== -1
   }
 
+  /**
+   * 接力消息正文：接力标记头 + 交接单 + 代码拼的两块（钉死区、归档目录）。
+   * 与 buildSummaryMessageContent 同一套拼法：后两块不进归档存的交接单正文，
+   * 按 run 当前状态渲染——钉死事实逐字在场，目录与归档实际内容对齐。
+   */
+  private buildRelayMessageContent(archiveId: string, handover: string, run: AgentRun): string {
+    const parts = [`${buildRelayMarker(archiveId)}\n\n${handover}`]
+    const pinnedBlock = renderPinnedFactsBlock(run.pinnedFacts ?? [])
+    if (pinnedBlock) parts.push(pinnedBlock)
+    const catalog = renderArchiveCatalog(this.archiveCatalogEntries(run))
+    if (catalog) parts.push(catalog)
+    return parts.join('\n\n')
+  }
+
+  /**
+   * 原地接力（压缩五期·第二步）：同一个对话内把底层上下文整体换新。
+   *
+   * 覆盖范围 [0, coverToIndex) 内的全部非 system 消息整体归档为新的一份
+   * 归档（编号续走，交接单即这份归档的 summary），原地换成一条接力消息；
+   * coverToIndex 之后的消息原样保留（排队接力时那是排队之后新增的回合）。
+   * 与压缩不同，接力不保留任务成对原文——接力包就是新上下文的全部起点，
+   * 细节按归档目录 recall 回原文。
+   *
+   * 只在回合边界调用（用户点名走独立回合、智能体排队走下一回合组装前），
+   * 本方法不感知「有没有回合在跑」，纪律由调用方守。
+   * 覆盖范围内没有真实用户消息时返回 null（没东西可接力）。
+   */
+  async relayContext(
+    run: AgentRun,
+    opts?: { userHint?: string; coverToIndex?: number }
+  ): Promise<RelayResult | null> {
+    const coverToIndex = Math.min(opts?.coverToIndex ?? run.messages.length, run.messages.length)
+    if (coverToIndex <= 0) return null
+    const covered = run.messages.slice(0, coverToIndex)
+    const firstUser = covered.find(m => m.role === 'user' && !m._systemInjected)
+    if (!firstUser) return null
+
+    const beforeTokens = this.estimateTotalTokens(run.messages)
+    const archiveId = nextCompressedArchiveId(run.compressedArchives ?? [])
+
+    // 交接单：让模型在原语境里写（与小结同一条通道）；拿不到就用模板兜底，
+    // 兜底只陈述事实、不假装知道进展，原文整段归档、recall 可取回。
+    let handover: string | null = null
+    if (this.deps.summarizeMessages) {
+      try {
+        handover = await this.deps.summarizeMessages({
+          // 只喂覆盖范围：coverToIndex 之后是排队之后的新消息，不归这次接力管，
+          // 交接单不该把还没归档的新一轮也写进去。
+          conversation: covered,
+          keepRecent: 0,
+          ...(opts?.userHint ? { userHint: opts.userHint } : {}),
+          format: 'relay'
+        })
+      } catch (err) {
+        log.warn('Relay handover generation failed, falling back to template:', err)
+        handover = null
+      }
+    }
+    const archivedMessages = covered.filter(m => m.role !== 'system')
+    handover = handover?.trim()
+      ? normalizeHandoverNote(handover)
+      : buildFallbackHandoverNote({
+          firstUserText: typeof firstUser.content === 'string' ? firstUser.content : undefined,
+          archivedMessageCount: archivedMessages.length,
+          archiveId
+        })
+
+    // 归档先落（目录渲染要含这份新归档），再拼接力消息、换入。
+    run.compressedArchives = run.compressedArchives ?? []
+    run.compressedArchives.push({
+      id: archiveId,
+      messages: JSON.parse(JSON.stringify(archivedMessages)) as AiMessage[],
+      summary: handover,
+      timestamp: Date.now()
+    })
+
+    const systemMessages = covered.filter(m => m.role === 'system')
+    const relayMessage: AiMessage = {
+      role: 'assistant',
+      content: this.buildRelayMessageContent(archiveId, handover, run)
+    }
+    run.messages = [...systemMessages, relayMessage, ...run.messages.slice(coverToIndex)]
+
+    // 上下文已整体换新：停手状态清零，自动路径重新有机会；用量锚点同压缩
+    // 一样作废（上一轮的 prompt_tokens 不再对应当前序列）。
+    this._proactiveCompressStalled = false
+    this.deps.invalidateTokenAnchor?.()
+
+    const afterTokens = this.estimateTotalTokens(run.messages)
+    log.info(
+      `In-place relay: archived ${archivedMessages.length} messages as ${archiveId}, ` +
+      `freed ${beforeTokens - afterTokens} tokens (${beforeTokens} → ${afterTokens})`
+    )
+    return { beforeTokens, afterTokens, freedTokens: beforeTokens - afterTokens, archiveId, handover }
+  }
+
   private async compressByHandoff(run: AgentRun, opts?: {
     userHint?: string
     plan?: { keepRecent: number; range: { lastUserIndex: number; toCompress: AiMessage[] } }
@@ -1351,7 +1467,16 @@ export class ContextWindowManager {
   private planIncrementalSummary(
     run: AgentRun,
     range: { lastUserIndex: number; toCompress: AiMessage[] }
-  ): { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling' } | null {
+  ): { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling'; aging?: { priorArchiveCount: number; priorArchivedTokens: number } } | null {
+    // 段级降精（五期第二步）的触发材料：本次合并之前已有多少份归档、累计多大。
+    // 在计划时算好带走——合并发生在快照/后台路径时 run 可能已不是当时那份。
+    const aging = {
+      priorArchiveCount: (run.compressedArchives ?? []).length,
+      priorArchivedTokens: (run.compressedArchives ?? []).reduce(
+        (sum, a) => sum + this.estimateMessagesTokens(a.messages),
+        0
+      )
+    }
     const fromIndex = range.lastUserIndex + 1
     const toIndex = fromIndex + range.toCompress.length
     const first = run.messages[fromIndex]
@@ -1362,7 +1487,7 @@ export class ContextWindowManager {
         if (archive?.summary?.trim()) {
           const segmentStart = fromIndex + 1
           if (segmentStart < toIndex) {
-            return { previousSummary: archive.summary, archiveId, segmentStart, source: 'archive' }
+            return { previousSummary: archive.summary, archiveId, segmentStart, source: 'archive', aging }
           }
         }
       }
@@ -1382,7 +1507,8 @@ export class ContextWindowManager {
           previousSummary: anchor.summary,
           archiveId: 'rolling',
           segmentStart: anchor.coverToIndex,
-          source: 'rolling'
+          source: 'rolling',
+          aging
         }
       }
     }
@@ -1408,7 +1534,7 @@ export class ContextWindowManager {
     keepRecent: number,
     userHint?: string,
     archiveRange?: { fromIndex: number; toIndex: number },
-    incremental?: { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling' } | null
+    incremental?: { previousSummary: string; archiveId: string; segmentStart: number; source?: 'archive' | 'rolling'; aging?: { priorArchiveCount: number; priorArchivedTokens: number } } | null
   ): Promise<string> {
     const flags = this.qualityFlags()
     const summarize = this.deps.summarizeMessages
@@ -1532,6 +1658,28 @@ export class ContextWindowManager {
     } else if (flags.verify) {
       // 没有模型原语时模型校验做不了，程序逐字核对仍照常兜底
       draft = programmaticVerifySummary(draft, sourceText).summary
+    }
+
+    // —— 段级降精（压缩五期·第二步）：放在双遍校验之后。旧内容从细段降入
+    // 「历史大意」段只留一句话；必须在校验之后搬，否则程序核对会把刚降精
+    // 的内容按原文补回细段。触发是量化的（归档份数 / 覆盖率，见
+    // shouldDegradeSummary），未触发时只做大意段封顶这一格式不变量。
+    if (flags.structured) {
+      const budget = this.getSummaryBudget()
+      const aging = degradeStructuredSummary(draft, {
+        previousSummary: incremental?.previousSummary ?? null,
+        budgetChars: budget.chars,
+        active: incremental?.aging
+          ? shouldDegradeSummary({ ...incremental.aging, summaryBudgetTokens: budget.outputTokens })
+          : false
+      })
+      if (aging.movedCount > 0 || aging.droppedCount > 0) {
+        log.info(
+          `Summary aging (compaction phase 5): moved ${aging.movedCount} carried-over items into the gist section, ` +
+          `dropped ${aging.droppedCount} oldest gist lines`
+        )
+      }
+      draft = aging.summary
     }
 
     return draft.trim()

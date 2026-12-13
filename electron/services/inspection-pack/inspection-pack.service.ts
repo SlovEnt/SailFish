@@ -11,9 +11,13 @@
  * 4. 包的导入/注销/启停/导出与注册表维护：导入先校验后拷贝，注册记录落注册目录根
  *    registry.json，每次注册变更后由各包清单重生成 index.yaml（停用包不入索引）。
  *
- * 不做的事：执行巡检、生成报告、授权拦截、UI——均为后续片，本服务只供数据。
+ * 后续片已陆续并入本服务：项级解析与执行引擎（startInspectionRun）、命令
+ * 守卫与审计落盘（GuardedExecutor 装配 + audit/<运行号>.jsonl）、待授权
+ * 定点补巡（resumeInspectionRun）。仍不做：生成报告、UI。
  */
 import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
 import {
@@ -39,8 +43,16 @@ import {
   type InspectionPlan,
   type InspectionPlanId
 } from './inspection-items'
-import { InspectionEngine, type InspectionRun, type InspectionRunEvent } from './inspection-engine'
+import {
+  InspectionEngine,
+  type InspectionRun,
+  type InspectionRunEvent,
+  type ResumeRunResult
+} from './inspection-engine'
 import { StubExecutor } from './inspection-executor'
+import { GuardedExecutor } from './inspection-guarded-executor'
+import type { GuardContext } from './inspection-guard'
+import { parseAuditLog, type CommandAuditRecord } from './inspection-audit'
 
 /** loadPackageItems 的返回：条目 + 解析问题 + 各套餐条数 + 当前时点推荐套餐。 */
 export interface PackageItemsResult {
@@ -118,11 +130,29 @@ export class InspectionPackService {
   private readonly packagesRoot: string
   private readonly sourceRoot?: string
   /**
-   * 执行引擎装配点：【桩执行器】——包内 scripts 本体待小旗收编，本棒以
-   * StubExecutor 联调引擎与进度视图；真实 SSH 执行器就位后只换这里的
-   * 构造入参（见 inspection-executor.ts 的接点说明），服务与 IPC 不动。
+   * 当前包的守卫上下文补充（脚本登记表/实际哈希）：startInspectionRun /
+   * resumeInspectionRun 在发起前按目标包刷新，GuardedExecutor 每次采集时
+   * 读取。单机单用户、轮次串行发起的现状下够用；并发多包轮次时须改按
+   * runId 分桶（真实 SSH 执行器接入时一并处理）。
    */
-  private readonly runEngine = new InspectionEngine(new StubExecutor())
+  private guardPackageContext: Partial<GuardContext> = {}
+
+  /**
+   * 执行引擎装配点：【守卫 + 桩执行器】——引擎与执行器之间接
+   * GuardedExecutor（授权棒）：每条项采集前先过命令守卫并落审计，
+   * block → 未巡·守卫拦截、needs-human → 未巡·待授权、admit 才交执行器。
+   * 包内 scripts 本体待小旗收编，内层仍是 StubExecutor 联调；真实 SSH
+   * 执行器就位后只换 GuardedExecutor 的内层构造入参（见
+   * inspection-executor.ts 的接点说明），守卫/审计/服务与 IPC 不动。
+   */
+  private readonly runEngine = new InspectionEngine(
+    new GuardedExecutor(new StubExecutor(), {
+      contextFor: () => this.guardPackageContext,
+      audit: record => {
+        this.appendAuditRecord(record)
+      }
+    })
+  )
 
   constructor(options: InspectionPackServiceOptions) {
     this.packagesRoot = options.packagesRoot
@@ -410,18 +440,92 @@ export class InspectionPackService {
 
   // ---- 执行片：引擎在本服务内装配，事件流经 onRunEvent 供接线层广播给渲染层 ----
 
+  /**
+   * 按包刷新守卫上下文：脚本登记表取 package.yaml 的 scripts 清单，
+   * 实际哈希逐个读包内 scripts/<脚本名> 文件算 sha256（文件缺失不填，
+   * 守卫按「仅登记校验」放行并在审计 detail 里显形）。
+   */
+  private async refreshGuardContext(packageName: string): Promise<void> {
+    const manifest = await this.loadPackage(packageName)
+    const next: Partial<GuardContext> = { packageName }
+    if (manifest.scripts) {
+      next.packageScripts = { ...manifest.scripts }
+      const actual: Record<string, string> = {}
+      const pkgDir = path.join(this.packagesRoot, manifest.path ?? `${packageName}/`)
+      for (const scriptName of Object.keys(manifest.scripts)) {
+        try {
+          const content = await readFile(path.join(pkgDir, 'scripts', scriptName))
+          actual[scriptName] = createHash('sha256').update(content).digest('hex')
+        } catch {
+          // 脚本文件不在包内（待收编）：不填实际哈希，守卫 detail 会显形。
+        }
+      }
+      if (Object.keys(actual).length > 0) next.actualScriptHashes = actual
+    }
+    this.guardPackageContext = next
+  }
+
+  /**
+   * 审计落盘：注册目录 audit/<运行号>.jsonl 一行一条。同步写：审计回调
+   * 发生在采集热路径上，异步写会出现「轮次已结束、审计还没落盘」的竞态
+   * （回放与归档都以轮次结束为界），小行 JSON 同步追加的代价可忽略且
+   * 顺序天然有序。落盘失败不拖垮巡检（检测层定位，设计 5.2），错误吞掉
+   * 但不静默造假——回放时缺记录即缺证据。
+   */
+  private appendAuditRecord(record: CommandAuditRecord): void {
+    try {
+      const dir = path.join(this.packagesRoot, 'audit')
+      mkdirSync(dir, { recursive: true })
+      appendFileSync(path.join(dir, `${record.runId}.jsonl`), `${JSON.stringify(record)}\n`, 'utf8')
+    } catch {
+      // 审计落盘失败不中断巡检执行；本轮审计不完整会体现在日志条数上。
+    }
+  }
+
+  /** 读一轮的命令审计日志（回放校验的输入）；日志不存在视为空。 */
+  async getRunAuditLog(runId: string): Promise<CommandAuditRecord[]> {
+    let text: string
+    try {
+      text = await readFile(path.join(this.packagesRoot, 'audit', `${runId}.jsonl`), 'utf8')
+    } catch (err) {
+      if (isEnoent(err)) return []
+      throw new InspectionPackError('audit-read-failed', `审计日志读取失败：${(err as Error).message}`)
+    }
+    return parseAuditLog(text).records
+  }
+
   /** 发起一轮巡检（未指定套餐按时点推荐）；版本门由调用方先行 checkVersionSync 把关。 */
   async startInspectionRun(input: {
     name: string
     planId?: InspectionPlanId
   }): Promise<InspectionRun> {
     const loaded = await this.loadPackageItems(input.name)
+    await this.refreshGuardContext(input.name)
     return this.runEngine.startRun({
       packageName: loaded.packageName,
       packageVersion: loaded.packageVersion,
       items: loaded.items,
       planId: input.planId
     })
+  }
+
+  /**
+   * 定点补巡（设计 5.3）：用户批准后只补跑指定待授权项，结果并回原 run
+   * 记录（引擎 resumeRun）；轮次不存在/仍在执行抛结构化错误，逐条跳过
+   * 原因在返回的 skipped 里显形。
+   */
+  async resumeInspectionRun(runId: string, itemIds: string[]): Promise<ResumeRunResult> {
+    const run = this.runEngine.getRun(runId)
+    if (!run) throw new InspectionPackError('run-not-found', `巡检轮次不存在：${runId}`)
+    await this.refreshGuardContext(run.packageName)
+    try {
+      return await this.runEngine.resumeRun(runId, itemIds)
+    } catch (err) {
+      throw new InspectionPackError(
+        'run-resume-failed',
+        err instanceof Error ? err.message : String(err)
+      )
+    }
   }
 
   getInspectionRun(runId: string): InspectionRun | undefined {

@@ -40,6 +40,12 @@ export interface PackageManifest {
   ipRanges: string[]
   /** 五部分版本（档案/巡检项/脚本/判定规则/执行规程），键名不约束、值须为版本格式。 */
   parts?: Record<string, string>
+  /**
+   * 包内脚本登记表（scripts 清单）：脚本名 → sha256 登记值（设计 5.2/5.4）。
+   * 守卫按此校验脚本哈希：登记存在即启用严格校验（未登记/哈希不符 block）；
+   * 字段缺失 = 脚本待收编，守卫以 script-registry-absent 显形放行。
+   */
+  scripts?: Record<string, string>
   /** 本版入库的 SVN 修订号，只作溯源、不参与版本比较。 */
   svnRevision?: number
   /** 清单所在目录相对包根的路径（索引条目才有；package.yaml 本身不写）。 */
@@ -124,6 +130,7 @@ export function serializePackageManifest(manifest: PackageManifest): string {
   }
   if (manifest.ipRanges.length > 0) doc.ip_ranges = manifest.ipRanges
   if (manifest.parts && Object.keys(manifest.parts).length > 0) doc.parts = manifest.parts
+  if (manifest.scripts && Object.keys(manifest.scripts).length > 0) doc.scripts = manifest.scripts
   return yamlDump(doc)
 }
 
@@ -370,6 +377,24 @@ function validateManifestObject(
     }
   }
 
+  let scripts: Record<string, string> | undefined
+  if (raw.scripts !== undefined && raw.scripts !== null) {
+    if (!isRecord(raw.scripts)) {
+      issues.push({ path: `${basePath}.scripts`, code: 'invalid-type', message: 'scripts（脚本登记表）必须是对象（脚本名→sha256）' })
+    } else {
+      scripts = {}
+      for (const [k, v] of Object.entries(raw.scripts)) {
+        if (typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v)) scripts[k] = v.toLowerCase()
+        else
+          issues.push({
+            path: `${basePath}.scripts.${k}`,
+            code: 'invalid-script-hash',
+            message: `脚本 ${k} 的登记哈希必须是 64 位十六进制 sha256，实际：${String(v)}`
+          })
+      }
+    }
+  }
+
   let svnRevision: number | undefined
   if (raw.svnRevision !== undefined && raw.svnRevision !== null) {
     if (typeof raw.svnRevision === 'number' && Number.isInteger(raw.svnRevision) && raw.svnRevision >= 0)
@@ -392,6 +417,7 @@ function validateManifestObject(
   if (issues.length > 0) return { issues }
   const manifest: PackageManifest = { name, aliases, group, version, hosts, ipRanges }
   if (parts && Object.keys(parts).length > 0) manifest.parts = parts
+  if (scripts && Object.keys(scripts).length > 0) manifest.scripts = scripts
   if (svnRevision !== undefined) manifest.svnRevision = svnRevision
   if (path !== undefined) manifest.path = path
   return { manifest, issues }

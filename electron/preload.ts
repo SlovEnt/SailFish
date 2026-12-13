@@ -854,6 +854,8 @@ const electronAPI = {
         planId?: import('./services/inspection-pack/inspection-items').InspectionPlanId
       }) => ipcRenderer.invoke('inspectionPack:startRun', input),
       getRun: (runId: string) => ipcRenderer.invoke('inspectionPack:getRun', runId),
+      resumeRun: (runId: string, itemIds: string[]) =>
+        ipcRenderer.invoke('inspectionPack:resumeRun', runId, itemIds),
       onRunEvent: (
         callback: (
           event: import('./services/inspection-pack/inspection-engine').InspectionRunEvent

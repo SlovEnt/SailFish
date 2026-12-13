@@ -3623,6 +3623,13 @@ ipcMain.handle('inspectionPack:getRun', async (_event, runId: string) => {
   })
 })
 
+ipcMain.handle(
+  'inspectionPack:resumeRun',
+  async (_event, runId: string, itemIds: string[]) => {
+    return runInspectionPack(() => inspectionPackService.resumeInspectionRun(runId, itemIds ?? []))
+  }
+)
+
 // 执行事件流广播：引擎逐项状态变化推给全部窗口，进度视图据此实时刷新节点。
 inspectionPackService.onRunEvent(event => {
   for (const win of BrowserWindow.getAllWindows()) {

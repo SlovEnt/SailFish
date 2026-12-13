@@ -581,6 +581,16 @@ interface Window {
           }
         | { success: false; code: string; error: string }
       >
+      resumeRun: (
+        runId: string,
+        itemIds: string[]
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-engine').ResumeRunResult
+          }
+        | { success: false; code: string; error: string }
+      >
       onRunEvent: (
         callback: (
           event: import('../electron/services/inspection-pack/inspection-engine').InspectionRunEvent

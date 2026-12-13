@@ -17,8 +17,8 @@
  * 完整性汇总（应巡 planned / 实巡 passed+abnormal / 未巡清单），item 带状态、
  * 未巡子状态（reason）、逐台载荷 payload、证据摘要 summary、耗时。报告棒直接
  * 消费 getRun() 的快照或订阅事件流落盘，不需要再回引擎取数；待授权项即
- * items 里 reason='pending-authorization' 的集合，授权棒的补巡可按 itemId
- * 定向重跑（引擎 startRun 支持整轮，定点补巡留待授权棒按此结构扩展）。
+ * items 里 reason='pending-authorization' 的集合，用户批准后经 resumeRun
+ * 按 itemId 定点补巡、结果并回原轮（授权棒已落地，见 resumeRun）。
  */
 import {
   getInspectionPlan,
@@ -53,6 +53,11 @@ export type InspectionItemStatus = 'pending' | 'running' | 'passed' | 'abnormal'
 /**
  * 未巡子状态（reason，仅 status='not-inspected' 时有值）：
  * - pending-authorization：未巡·待授权（包外项/需人决定/等人超时降级）；
+ * - guard-blocked：未巡·守卫拦截（授权棒扩展：命令守卫工具层硬拦截——写
+ *   操作/脚本哈希不符/未登记脚本等，命中即拒绝不等待，设计 5.2 第一层；
+ *   与 pending-authorization 分工：guard-blocked 是规则明文禁止、批准也
+ *   不能在本轮放行，须先改包/修脚本；pending-authorization 是包外待授权、
+ *   用户批准后可定点补巡）；
  * - timeout：未巡·超时跳过（硬超时熔断）；
  * - dependency-not-inspected：未巡·依赖未巡（前置条目未巡，本项不跑）；
  * - join-manual-review：未巡·待人工拼合（勾连组缺结构化拼合口径，采集已齐）；
@@ -61,6 +66,7 @@ export type InspectionItemStatus = 'pending' | 'running' | 'passed' | 'abnormal'
  */
 export type InspectionNotInspectedReason =
   | 'pending-authorization'
+  | 'guard-blocked'
   | 'timeout'
   | 'dependency-not-inspected'
   | 'join-manual-review'
@@ -116,6 +122,12 @@ export interface InspectionRun {
   finishedAt?: number
   items: InspectionItemRun[]
   summary: InspectionRunSummary
+  /**
+   * 定点补巡记录（授权棒）：用户批准后只补跑待授权项、结果并回本轮记录，
+   * 每次补巡在此留一条（时间 + 补巡条目），原轮 item 的状态/载荷被补巡
+   * 结果覆盖，报告消费 getRun() 即见合并后全貌，不另立一轮。
+   */
+  supplements?: Array<{ at: number; itemIds: string[] }>
 }
 
 /** 事件流：UI 订阅后按 item-updated 增量刷新节点，run-finished 收整轮汇总。 */
@@ -123,6 +135,13 @@ export type InspectionRunEvent =
   | { type: 'run-started'; run: InspectionRun }
   | { type: 'item-updated'; runId: string; item: InspectionItemRun }
   | { type: 'run-finished'; run: InspectionRun }
+
+/** 定点补巡结果：实际补跑的条目 + 被跳过的条目及原因（跳过必须显形）。 */
+export interface ResumeRunResult {
+  run: InspectionRun
+  resumed: string[]
+  skipped: Array<{ itemId: string; reason: string }>
+}
 
 export interface StartRunInput {
   packageName: string
@@ -202,6 +221,8 @@ export class InspectionEngine {
   private readonly options: Required<InspectionEngineOptions>
   private readonly listeners = new Set<(event: InspectionRunEvent) => void>()
   private readonly runs = new Map<string, InspectionRun>()
+  /** 每轮的原始条目清单（定点补巡按 itemId 回查条目定义用）。 */
+  private readonly runSources = new Map<string, InspectionItem[]>()
 
   constructor(executor: InspectionExecutor, options: InspectionEngineOptions = {}) {
     this.executor = executor
@@ -293,6 +314,7 @@ export class InspectionEngine {
       summary: summarize(itemRuns)
     }
     this.runs.set(run.id, run)
+    this.runSources.set(run.id, input.items)
     this.emit({ type: 'run-started', run })
     void this.execute(run, selected)
       .catch(err => {
@@ -327,6 +349,158 @@ export class InspectionEngine {
         }
       })
     })
+  }
+
+  /**
+   * 定点补巡（设计 5.3）：用户批准后只补跑指定 itemId 集合中的待授权项
+   * （status='not-inspected' 且 reason='pending-authorization'），不重跑整轮；
+   * 其余 id 逐条 skipped 并给原因（不在轮内/并非待授权）。补巡结果并回
+   * 原 run 记录（item 状态/载荷原地更新、summary 重算、supplements 留痕），
+   * 不另立新轮——报告只消费一份 getRun() 即见合并全貌。勾连组条目补巡时
+   * 只重采被批准的成员，拼合用原轮已存载荷 + 本次新载荷合并判定，结论
+   * 只落被补巡的成员（其余成员原结论不动）。
+   */
+  async resumeRun(runId: string, itemIds: string[]): Promise<ResumeRunResult> {
+    const run = this.runs.get(runId)
+    if (!run) throw new Error(`巡检轮次不存在：${runId}`)
+    if (run.status === 'running') throw new Error(`巡检轮次仍在执行中，不能补巡：${runId}`)
+    const sources = this.runSources.get(runId) ?? []
+    const sourceById = new Map(sources.map(it => [it.id, it]))
+    const itemRunById = new Map(run.items.map(ir => [ir.itemId, ir]))
+
+    const skipped: ResumeRunResult['skipped'] = []
+    const eligible: InspectionItem[] = []
+    for (const itemId of [...new Set(itemIds)]) {
+      const ir = itemRunById.get(itemId)
+      if (!ir) {
+        skipped.push({ itemId, reason: '轮次中无此条目' })
+        continue
+      }
+      if (ir.status !== 'not-inspected' || ir.reason !== 'pending-authorization') {
+        skipped.push({
+          itemId,
+          reason: `条目当前状态为 ${ir.status}${ir.reason ? `·${ir.reason}` : ''}，不是待授权项，不补巡`
+        })
+        continue
+      }
+      const source = sourceById.get(itemId)
+      if (!source) {
+        skipped.push({ itemId, reason: '条目定义缺失（原轮清单未保留），不能补巡' })
+        continue
+      }
+      eligible.push(source)
+    }
+    if (eligible.length === 0) return { run, resumed: [], skipped }
+
+    run.status = 'running'
+    for (const item of eligible) {
+      const ir = itemRunById.get(item.id)!
+      this.setItem(run, ir, {
+        status: 'pending',
+        reason: undefined,
+        detail: undefined,
+        summary: undefined
+      })
+    }
+
+    try {
+      // 先补勾连组（其结论可能被单条的依赖引用），再跑单条（依赖走原轮定论）。
+      const joinGroups = new Map<string, InspectionItem[]>()
+      const singles: InspectionItem[] = []
+      for (const item of eligible) {
+        if (item.execMode === 'join' && item.joinGroup) {
+          const list = joinGroups.get(item.joinGroup) ?? []
+          list.push(item)
+          joinGroups.set(item.joinGroup, list)
+        } else singles.push(item)
+      }
+      const semaphore = new Semaphore(this.options.concurrency)
+      for (const [group, members] of joinGroups) {
+        const startedAt = Date.now()
+        for (const m of members)
+          this.setItem(run, itemRunById.get(m.id)!, { status: 'running', startedAt })
+        const outcomes = await Promise.all(members.map(m => this.collectOne(run, m, semaphore)))
+        const finishedAt = Date.now()
+        const newPayloads = new Map<string, CollectedPayload>()
+        members.forEach((m, idx) => {
+          const outcome = outcomes[idx]
+          const ir = itemRunById.get(m.id)!
+          if (outcome.kind === 'not-inspected') {
+            this.setItem(run, ir, {
+              status: 'not-inspected',
+              reason: outcome.reason,
+              detail: outcome.detail,
+              finishedAt,
+              durationMs: finishedAt - startedAt
+            })
+          } else {
+            newPayloads.set(m.id, outcome.payload)
+          }
+        })
+        const collected = members.filter(m => newPayloads.has(m.id))
+        if (collected.length === 0) continue
+        // 拼合载荷 = 全组各成员（原轮已存 ∪ 本次新采）；缺任一成员载荷则拼不齐。
+        const groupItemRuns = run.items.filter(ir => ir.joinGroup === group)
+        const merged = new Map<string, CollectedPayload>()
+        for (const ir of groupItemRuns) {
+          const payload = newPayloads.get(ir.itemId) ?? ir.payload
+          if (payload) merged.set(ir.itemId, payload)
+        }
+        const groupSources = sources.filter(it => it.joinGroup === group)
+        if (groupSources.every(s => merged.has(s.id))) {
+          const judged = this.judgeJoinGroup(groupSources, merged)
+          for (const m of collected) {
+            const ir = itemRunById.get(m.id)!
+            if (judged.verdict === 'manual') {
+              this.setItem(run, ir, {
+                status: 'not-inspected',
+                reason: 'join-manual-review',
+                detail: judged.detail,
+                summary: judged.detail,
+                payload: newPayloads.get(m.id),
+                finishedAt,
+                durationMs: finishedAt - startedAt
+              })
+            } else {
+              this.setItem(run, ir, {
+                status: judged.verdict === 'pass' ? 'passed' : 'abnormal',
+                detail: `补巡拼合：${judged.detail}`,
+                payload: newPayloads.get(m.id),
+                finishedAt,
+                durationMs: finishedAt - startedAt
+              })
+            }
+          }
+        } else {
+          for (const m of collected) {
+            this.setItem(run, itemRunById.get(m.id)!, {
+              status: 'not-inspected',
+              reason: 'join-manual-review',
+              detail: `勾连组 ${group} 补巡后仍有成员无载荷，拼合未完成，待人工拼合`,
+              payload: newPayloads.get(m.id),
+              finishedAt,
+              durationMs: finishedAt - startedAt
+            })
+          }
+        }
+      }
+      if (singles.length > 0) {
+        const externalDepStatus = new Map(
+          run.items.map(ir => [ir.itemId, ir.status] as [string, InspectionItemStatus])
+        )
+        await this.execute(run, singles, externalDepStatus)
+      }
+    } finally {
+      run.supplements = [
+        ...(run.supplements ?? []),
+        { at: Date.now(), itemIds: eligible.map(it => it.id) }
+      ]
+      run.status = 'finished'
+      run.finishedAt = Date.now()
+      run.summary = summarize(run.items)
+      this.emit({ type: 'run-finished', run })
+    }
+    return { run, resumed: eligible.map(it => it.id), skipped }
   }
 
   private setItem(
@@ -407,6 +581,9 @@ export class InspectionEngine {
       }
       if (result.kind === 'authorization-required') {
         return { kind: 'not-inspected', reason: 'pending-authorization', detail: result.reason }
+      }
+      if (result.kind === 'guard-blocked') {
+        return { kind: 'not-inspected', reason: 'guard-blocked', detail: result.reason }
       }
       return {
         kind: 'data',
@@ -511,7 +688,11 @@ export class InspectionEngine {
    * 依赖里任一条未巡 → 本单元条目全部标未巡·依赖未巡（不空跑采集）；
    * 依赖异常不阻塞（数据仍可采，判定照走）。
    */
-  private async execute(run: InspectionRun, selected: InspectionItem[]): Promise<void> {
+  private async execute(
+    run: InspectionRun,
+    selected: InspectionItem[],
+    externalDepStatus?: Map<string, InspectionItemStatus>
+  ): Promise<void> {
     const itemRunById = new Map(run.items.map(ir => [ir.itemId, ir]))
     const semaphore = new Semaphore(this.options.concurrency)
 
@@ -555,11 +736,19 @@ export class InspectionEngine {
         for (const depKey of unit.deps) {
           const depUnit = units.get(depKey)
           if (!depUnit) {
+            const depId = depKey.replace('missing:', '')
+            // 定点补巡场景：依赖项不在本次补巡集合内，但其在原轮已有定论——
+            // 已巡（通过/异常）视为满足；未巡则本项仍按依赖未巡收口。
+            const external = externalDepStatus?.get(depId)
+            if (external === 'passed' || external === 'abnormal') continue
             for (const m of unit.members) {
               this.setItem(run, itemRunById.get(m.id)!, {
                 status: 'not-inspected',
                 reason: 'dependency-not-inspected',
-                detail: `依赖条目 ${depKey.replace('missing:', '')} 不在本轮清单中`
+                detail:
+                  external === 'not-inspected'
+                    ? `依赖条目 ${depId} 在原轮未巡，补巡本项仍缺前置`
+                    : `依赖条目 ${depId} 不在本轮清单中`
               })
             }
             return

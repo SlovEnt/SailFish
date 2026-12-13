@@ -18,6 +18,7 @@
  * （授权拦截本体）属下一棒，本接口不预设任何命令过滤。
  */
 import type { InspectionItem } from './inspection-items'
+import type { GuardRequest } from './inspection-guard'
 
 export interface CollectContext {
   runId: string
@@ -44,6 +45,16 @@ export type CollectResult =
     }
   | {
       /**
+       * 被命令守卫硬拦截（写操作/哈希不符/未登记脚本等）：引擎标
+       * 「未巡·守卫拦截」（reason='guard-blocked'）并继续，不弹确认不等用户
+       * （设计 5.2 第一层）。只有守卫包装器（GuardedExecutor）产出此态，
+       * 真实执行器不直接返回。
+       */
+      kind: 'guard-blocked'
+      reason: string
+    }
+  | {
+      /**
        * 底层工具在等人工响应（如 SSH 首次指纹、sudo 密码提示）：
        * response 在人工完成/拒绝时 settle（true=已处理可继续采集，false=拒绝）；
        * 引擎以 humanWaitTimeoutMs（默认 120 秒）赛跑，超时按拒绝降级（设计 5.3）。
@@ -57,6 +68,13 @@ export interface InspectionExecutor {
   /** 执行器名（进运行记录，便于报告棒区分桩/真实）。 */
   readonly name: string
   collect(ctx: CollectContext): Promise<CollectResult>
+  /**
+   * 本项采集将要执行的命令/脚本清单（守卫接线口，GuardedExecutor 用）：
+   * 返回 undefined = 本执行器不预告命令面（如纯桩），守卫包装器改按条目
+   * scriptRef 走脚本准入通道判定；返回数组（含空数组）则逐条过守卫，
+   * 任一 block/needs-human 即不调 collect。
+   */
+  planCommands?(ctx: CollectContext): GuardRequest[] | undefined
 }
 
 /** 桩行为：按条目 id 编程，联调与单测共用。 */
@@ -73,6 +91,13 @@ export interface StubBehavior {
   awaitingHuman?: { respondAfterMs: number | null; approved?: boolean }
   /** 模拟执行器抛错（脚本失败类）。 */
   throwError?: string
+  /**
+   * 本项预告的待执行命令（守卫联调用）：经 GuardedExecutor 时逐条过守卫，
+   * 演示 admit/block/needs-human 三类决定；不经守卫包装时无作用。
+   */
+  commands?: string[]
+  /** 本项预告的沙箱脚本全文（守卫联调用）：{位置, 内容}，过检后才采集。 */
+  scriptContent?: { location: string; content: string }
 }
 
 export interface StubExecutorOptions {
@@ -94,6 +119,21 @@ export class StubExecutor implements InspectionExecutor {
   constructor(options: StubExecutorOptions = {}) {
     this.behaviors = options.behaviors ?? {}
     this.defaultDelayMs = options.defaultDelayMs ?? 0
+  }
+
+  planCommands(ctx: CollectContext): GuardRequest[] | undefined {
+    const behavior = this.behaviors[ctx.item.id] ?? {}
+    if (!behavior.commands && !behavior.scriptContent) return undefined
+    const requests: GuardRequest[] = []
+    for (const command of behavior.commands ?? [])
+      requests.push({ kind: 'command', command })
+    if (behavior.scriptContent)
+      requests.push({
+        kind: 'script-content',
+        location: behavior.scriptContent.location,
+        content: behavior.scriptContent.content
+      })
+    return requests
   }
 
   async collect(ctx: CollectContext): Promise<CollectResult> {

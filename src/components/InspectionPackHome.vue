@@ -22,19 +22,44 @@ const {
   gateBySystem,
   startingBySystem,
   currentRun,
+  proposalsBySystem,
+  proposalError,
+  decidingProposalId,
   reportMarkdown,
   reportError
 } = pack
 
+const SOURCE_LABELS: Record<string, string> = {
+  drift: '漂移',
+  'false-alarm': '误报',
+  solidify: '固化',
+  manual: '手动'
+}
+
+function proposalTargetText(p: import('../../electron/services/inspection-pack/inspection-pack').PackageChangeProposal): string {
+  const t = p.target
+  if (!t) return '—'
+  if (t.kind === 'item-rule') return `条目规则 ${t.itemId}`
+  if (t.kind === 'item') return t.itemId ? `巡检项 ${t.itemId}` : '巡检项'
+  if (t.kind === 'baseline') return `基线/档案 ${t.subject}`
+  return `脚本 ${t.scriptName}`
+}
+
 onMounted(async () => {
   pack.subscribeRunEvents()
   await pack.loadSystems()
-  for (const reg of systems.value) void pack.loadPlans(reg.name)
+  for (const reg of systems.value) {
+    void pack.loadPlans(reg.name)
+    void pack.loadProposals(reg.name)
+  }
 })
 
 async function onImport(): Promise<void> {
   await pack.importFromDirectoryPicker()
-  for (const reg of systems.value) void pack.loadPlans(reg.name)
+  for (const reg of systems.value) {
+    void pack.loadPlans(reg.name)
+    void pack.loadProposals(reg.name)
+  }
 }
 </script>
 
@@ -104,6 +129,50 @@ async function onImport(): Promise<void> {
           <button class="btn-gate-go" @click="pack.startInspection(reg.name, true)">
             仍要继续
           </button>
+        </div>
+      </div>
+
+      <div class="pack-proposals">
+        <div class="pack-proposals-head">
+          <span class="pack-proposals-title">
+            待确认变更建议（{{ (proposalsBySystem[reg.name] ?? []).length }}）
+          </span>
+          <button class="btn-proposals-refresh" @click="pack.loadProposals(reg.name)">刷新</button>
+        </div>
+        <div v-if="proposalError" class="pack-proposals-error">{{ proposalError }}</div>
+        <div
+          v-if="(proposalsBySystem[reg.name] ?? []).length === 0"
+          class="pack-proposals-empty"
+        >
+          暂无待确认建议。建议只出建议、确认后才改包：误报标记、漂移检测、二次固化与手动创建都先落到这里。
+        </div>
+        <div
+          v-for="p in proposalsBySystem[reg.name] ?? []"
+          :key="p.id"
+          class="pack-proposal"
+        >
+          <div class="pack-proposal-main">
+            <span class="pack-proposal-source">{{ SOURCE_LABELS[p.source] ?? p.source }}</span>
+            <span class="pack-proposal-target">{{ proposalTargetText(p) }}</span>
+            <span class="pack-proposal-base">基于版本 {{ p.baseVersion }}</span>
+          </div>
+          <div class="pack-proposal-summary">{{ p.summary }}</div>
+          <div class="pack-proposal-actions">
+            <button
+              class="btn-proposal-apply"
+              :disabled="decidingProposalId === p.id"
+              @click="pack.applyProposal(reg.name, p.id)"
+            >
+              批准并改包
+            </button>
+            <button
+              class="btn-proposal-reject"
+              :disabled="decidingProposalId === p.id"
+              @click="pack.rejectProposal(reg.name, p.id)"
+            >
+              驳回
+            </button>
+          </div>
         </div>
       </div>
 
@@ -204,6 +273,57 @@ async function onImport(): Promise<void> {
 }
 button {
   cursor: pointer;
+}
+.pack-proposals {
+  margin-top: 12px;
+  border: 1px dashed var(--border-color, #d9d9d9);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.pack-proposals-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.pack-proposals-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.pack-proposals-error {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #cf1322;
+}
+.pack-proposals-empty {
+  margin-top: 8px;
+  font-size: 12px;
+  opacity: 0.7;
+}
+.pack-proposal {
+  margin-top: 10px;
+  border-top: 1px dashed var(--border-color, #d9d9d9);
+  padding-top: 8px;
+}
+.pack-proposal-main {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+}
+.pack-proposal-source {
+  font-weight: 600;
+}
+.pack-proposal-target,
+.pack-proposal-base {
+  opacity: 0.75;
+}
+.pack-proposal-summary {
+  margin-top: 4px;
+  font-size: 13px;
+}
+.pack-proposal-actions {
+  margin-top: 6px;
+  display: flex;
+  gap: 8px;
 }
 .pack-report-bar {
   margin-top: 10px;

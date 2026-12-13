@@ -17,24 +17,46 @@
  * 生成 Markdown 报告、遗留比对与 alert 投递（见文末报告片一节）。
  */
 import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
+import { dump as yamlDump, load as yamlLoad } from 'js-yaml'
 import {
   buildPackageIndex,
   comparePackageVersions,
   discoverInIndex,
+  nextPackageVersion,
   parsePackageIndex,
   parsePackageManifest,
   serializePackageIndex,
   type DiscoveryQuery,
   type DiscoveryResult,
+  type PackageChangeProposal,
   type PackageIndex,
   type PackageManifest,
   type PackageRegistration,
+  type ProposalTarget,
   type ValidationIssue
 } from './inspection-pack'
+import {
+  appendChangelogEntry,
+  appendHostInManifestText,
+  applyItemActionToItemsDoc,
+  buildDriftProposal,
+  buildFalseAlarmProposal,
+  buildSolidifyProposal,
+  dateLabel,
+  detectDriftFindings,
+  extractYamlHeaderComments,
+  findSolidifyCandidates,
+  registerScriptInManifestText,
+  setVersionInManifestText,
+  sha256Hex,
+  todayNumber,
+  updateBaselineInItemsMd,
+  validateProposalAction
+} from './inspection-proposals'
 import {
   INSPECTION_PLANS,
   parsePackageItems,
@@ -50,7 +72,7 @@ import {
   type InspectionRunEvent,
   type ResumeRunResult
 } from './inspection-engine'
-import { StubExecutor } from './inspection-executor'
+import { StubExecutor, type StubBehavior } from './inspection-executor'
 import { GuardedExecutor } from './inspection-guarded-executor'
 import type { GuardContext } from './inspection-guard'
 import { parseAuditLog, type CommandAuditRecord } from './inspection-audit'
@@ -102,7 +124,14 @@ export interface InspectionPackServiceOptions {
   alertDir?: string
   /** 通知投递开关：缺省开。关时只落结构化结果与报告，不投 alert。 */
   notificationsEnabled?: boolean
+  /**
+   * 桩执行器行为表（联调/单测注入点）：按条目 id 编程采集结果（含可编程
+   * 异常制造红项）。真实 SSH 执行器就位后此项随内层执行器替换一并退场。
+   */
+  stubBehaviors?: Record<string, StubBehavior>
 }
+
+let proposalSeq = 0
 
 /** 一轮终态处理（落盘+报告+投递）的结果汇总，供 IPC 与单测消费。 */
 export interface FinalizedRun {
@@ -175,14 +204,7 @@ export class InspectionPackService {
    * 执行器就位后只换 GuardedExecutor 的内层构造入参（见
    * inspection-executor.ts 的接点说明），守卫/审计/服务与 IPC 不动。
    */
-  private readonly runEngine = new InspectionEngine(
-    new GuardedExecutor(new StubExecutor(), {
-      contextFor: () => this.guardPackageContext,
-      audit: record => {
-        this.appendAuditRecord(record)
-      }
-    })
-  )
+  private readonly runEngine: InspectionEngine
 
   /** alert 投递器（报告+通知片）：投递目录可配，队列/状态/日志落注册目录 alerts/。 */
   private readonly alertDispatcher: AlertDispatcher
@@ -195,6 +217,14 @@ export class InspectionPackService {
   constructor(options: InspectionPackServiceOptions) {
     this.packagesRoot = options.packagesRoot
     this.sourceRoot = options.sourceRoot
+    this.runEngine = new InspectionEngine(
+      new GuardedExecutor(new StubExecutor({ behaviors: options.stubBehaviors ?? {} }), {
+        contextFor: () => this.guardPackageContext,
+        audit: record => {
+          this.appendAuditRecord(record)
+        }
+      })
+    )
     this.notificationsEnabled = options.notificationsEnabled ?? true
     this.alertDispatcher = new AlertDispatcher({
       outboxDir: options.alertDir ?? path.join(this.packagesRoot, 'alerts', 'outbox'),
@@ -750,6 +780,410 @@ export class InspectionPackService {
   /** 订阅执行事件流（接线层转发到渲染进程）；返回退订函数。 */
   onRunEvent(listener: (event: InspectionRunEvent) => void): () => void {
     return this.runEngine.onEvent(listener)
+  }
+
+  // ==================== 变更建议（最小闭环：生成 → 确认 → 改包升版） ====================
+  //
+  // 落盘：注册目录 proposals/<包名>.json（数组）。口径（用户定死）：只出
+  // 建议、确认后才改包，不许静默自改；批准 → 按 action 改注册副本包文件 →
+  // nextPackageVersion 递增 → changelog 追加 → 注册记录与索引同步版本；
+  // 改后 loadPackage/loadPackageItems 校验不过 → 整单回滚（包文件、注册表、
+  // 索引全部还原），建议保持 pending 并抛结构化错误。驳回只改状态不改包。
+
+  private proposalsPath(packageName: string): string {
+    return path.join(this.packagesRoot, 'proposals', `${packageName}.json`)
+  }
+
+  private async readProposals(packageName: string): Promise<PackageChangeProposal[]> {
+    try {
+      const text = await readFile(this.proposalsPath(packageName), 'utf8')
+      const doc = JSON.parse(text) as unknown
+      return Array.isArray(doc) ? (doc as PackageChangeProposal[]) : []
+    } catch (err) {
+      if (isEnoent(err)) return []
+      throw new InspectionPackError('proposals-read-failed', `建议列表读取失败：${(err as Error).message}`)
+    }
+  }
+
+  private async saveProposals(packageName: string, proposals: PackageChangeProposal[]): Promise<void> {
+    const file = this.proposalsPath(packageName)
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, `${JSON.stringify(proposals, null, 2)}\n`, 'utf8')
+  }
+
+  private nextProposalId(): string {
+    return `prop-${Date.now()}-${++proposalSeq}`
+  }
+
+  /** 列建议：给包名按包列；不给则汇总全部包。status 给定时只列该状态。 */
+  async listProposals(packageName?: string, status?: PackageChangeProposal['status']): Promise<PackageChangeProposal[]> {
+    let all: PackageChangeProposal[] = []
+    if (packageName) {
+      all = await this.readProposals(packageName)
+    } else {
+      const dir = path.join(this.packagesRoot, 'proposals')
+      if (existsSync(dir)) {
+        for (const name of readdirSync(dir)) {
+          if (!name.endsWith('.json')) continue
+          all.push(...(await this.readProposals(name.slice(0, -'.json'.length))))
+        }
+      }
+    }
+    const filtered = status ? all.filter(p => p.status === status) : all
+    return filtered.sort((a, b) => b.createdAt - a.createdAt)
+  }
+
+  private async appendProposal(proposal: PackageChangeProposal): Promise<PackageChangeProposal> {
+    const proposals = await this.readProposals(proposal.packageName)
+    proposals.push(proposal)
+    await this.saveProposals(proposal.packageName, proposals)
+    return proposal
+  }
+
+  /** 同包同 dedupKey 已有 pending 建议时返回它（生成侧去重，不重复打扰确认人）。 */
+  private async findPendingByDedupKey(packageName: string, dedupKey: string): Promise<PackageChangeProposal | undefined> {
+    const proposals = await this.readProposals(packageName)
+    return proposals.find(p => p.status === 'pending' && p.dedupKey === dedupKey)
+  }
+
+  /**
+   * 误报标记（设计 9.3）：对某轮结构化结果中某异常项标记误报（标记人/原因
+   * 必填）→ 回写结果文件留痕 + 生成修订类建议（指向该项判定规则/基线）。
+   * 同轮同项重复标记返回既有 pending 建议，不重复生成。
+   */
+  async markFalseAlarm(input: {
+    packageName: string
+    runId: string
+    itemId: string
+    markedBy: string
+    reason: string
+  }): Promise<PackageChangeProposal> {
+    if (!input.markedBy?.trim() || !input.reason?.trim())
+      throw new InspectionPackError('proposal-invalid', '标记误报必须带标记人与原因')
+    const stored = this.readStoredResult(input.packageName, input.runId)
+    if (!stored)
+      throw new InspectionPackError('run-result-not-found', `结构化结果不存在：${input.packageName}/${input.runId}`)
+    const item = stored.items.find(i => i.itemId === input.itemId)
+    if (!item)
+      throw new InspectionPackError('proposal-item-not-found', `本轮结果中没有条目：${input.itemId}`)
+    if (item.status !== 'abnormal')
+      throw new InspectionPackError(
+        'proposal-target-not-abnormal',
+        `条目 ${input.itemId} 本轮结论为 ${item.status}，只有异常项可标记误报`
+      )
+    const dedupKey = `false-alarm:${input.runId}:${input.itemId}`
+    const existing = await this.findPendingByDedupKey(input.packageName, dedupKey)
+    if (existing) return existing
+
+    const manifest = await this.loadPackage(input.packageName)
+    let rulesRef: string | undefined
+    try {
+      const loaded = await this.loadPackageItems(input.packageName)
+      rulesRef = loaded.items.find(i => i.id === input.itemId)?.rulesRef
+    } catch {
+      // items 解析问题不拦误报回流：建议照常生成，rulesRef 缺省。
+    }
+    const proposal = buildFalseAlarmProposal({
+      id: this.nextProposalId(),
+      createdAt: Date.now(),
+      packageName: input.packageName,
+      baseVersion: manifest.version,
+      runId: input.runId,
+      item: {
+        itemId: item.itemId,
+        name: item.name,
+        status: item.status,
+        severity: item.severity,
+        detail: item.detail,
+        summary: item.summary
+      },
+      markedBy: input.markedBy.trim(),
+      reason: input.reason.trim(),
+      rulesRef
+    })
+    // 结果文件回写误报留痕（报告/历史读取据此可见该项已被标记）。
+    item.falseAlarm = { markedBy: input.markedBy.trim(), reason: input.reason.trim(), at: Date.now(), proposalId: proposal.id }
+    const resultFile = this.storedResultPath(input.packageName, input.runId)
+    writeFileSync(resultFile, `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+    return this.appendProposal(proposal)
+  }
+
+  /**
+   * 漂移检测（设计 7.3）：拿一轮结构化结果与包内基线/档案做结构化比对，
+   * 不一致逐条生成调整建议（与 pending 同键去重）。runId 缺省取最近一轮。
+   */
+  async detectDriftProposals(input: {
+    packageName: string
+    runId?: string
+  }): Promise<{ created: PackageChangeProposal[]; skippedDuplicates: number; findings: number }> {
+    const manifest = await this.loadPackage(input.packageName)
+    const stored = input.runId
+      ? this.readStoredResult(input.packageName, input.runId)
+      : ((await this.listStoredRunResults(input.packageName))[0] ?? null)
+    if (!stored)
+      throw new InspectionPackError('run-result-not-found', `没有可供漂移比对的结构化结果：${input.packageName}`)
+    const findings = detectDriftFindings(manifest, stored.items)
+    const created: PackageChangeProposal[] = []
+    let skippedDuplicates = 0
+    for (const finding of findings) {
+      if (await this.findPendingByDedupKey(input.packageName, finding.dedupKey)) {
+        skippedDuplicates++
+        continue
+      }
+      created.push(
+        await this.appendProposal(
+          buildDriftProposal({
+            id: this.nextProposalId(),
+            createdAt: Date.now(),
+            packageName: input.packageName,
+            baseVersion: manifest.version,
+            runId: stored.runId,
+            finding
+          })
+        )
+      )
+    }
+    return { created, skippedDuplicates, findings: findings.length }
+  }
+
+  /**
+   * 固化扫描（设计 10.4）：扫审计日志中本包的 needs-human / 沙箱现编脚本
+   * 记录，同类 ≥2 次逐个生成「固化入包」建议（与 pending 同键去重）。
+   */
+  async detectSolidifyProposals(input: {
+    packageName: string
+  }): Promise<{ created: PackageChangeProposal[]; skippedDuplicates: number; candidates: number }> {
+    const manifest = await this.loadPackage(input.packageName)
+    const auditDir = path.join(this.packagesRoot, 'audit')
+    const records: CommandAuditRecord[] = []
+    if (existsSync(auditDir)) {
+      for (const name of readdirSync(auditDir)) {
+        if (!name.endsWith('.jsonl')) continue
+        records.push(...(await this.getRunAuditLog(name.slice(0, -'.jsonl'.length))))
+      }
+    }
+    const candidates = findSolidifyCandidates(records, input.packageName)
+    const created: PackageChangeProposal[] = []
+    let skippedDuplicates = 0
+    for (const candidate of candidates) {
+      if (await this.findPendingByDedupKey(input.packageName, candidate.dedupKey)) {
+        skippedDuplicates++
+        continue
+      }
+      created.push(
+        await this.appendProposal(
+          buildSolidifyProposal({
+            id: this.nextProposalId(),
+            createdAt: Date.now(),
+            packageName: input.packageName,
+            baseVersion: manifest.version,
+            candidate
+          })
+        )
+      )
+    }
+    return { created, skippedDuplicates, candidates: candidates.length }
+  }
+
+  /**
+   * 手动创建建议：增/删/改项、改基线、改规则、增删脚本引用四类目标都经
+   * action 结构落（validateProposalAction 校验），无可落盘动作不许生成。
+   */
+  async createManualProposal(input: {
+    packageName: string
+    summary: string
+    target?: ProposalTarget
+    action: unknown
+    createdBy?: string
+  }): Promise<PackageChangeProposal> {
+    if (!input.summary?.trim())
+      throw new InspectionPackError('proposal-invalid', '手动建议必须带摘要')
+    const { action, issues } = validateProposalAction(input.action)
+    if (!action)
+      throw new InspectionPackError('proposal-invalid', `建议动作不合规（${issues.length} 项问题），未生成`, issues)
+    const manifest = await this.loadPackage(input.packageName)
+    const proposal: PackageChangeProposal = {
+      id: this.nextProposalId(),
+      packageName: input.packageName,
+      source: 'manual',
+      summary: input.summary.trim(),
+      baseVersion: manifest.version,
+      status: 'pending',
+      createdAt: Date.now(),
+      action,
+      ...(input.target ? { target: input.target } : {}),
+      ...(input.createdBy ? { detail: { createdBy: input.createdBy } } : {})
+    }
+    return this.appendProposal(proposal)
+  }
+
+  /** 驳回：只改建议状态，不动包文件、不升版。 */
+  async rejectProposal(input: {
+    packageName: string
+    proposalId: string
+    decidedBy: string
+    reason?: string
+  }): Promise<PackageChangeProposal> {
+    const proposals = await this.readProposals(input.packageName)
+    const proposal = proposals.find(p => p.id === input.proposalId)
+    if (!proposal)
+      throw new InspectionPackError('proposal-not-found', `变更建议不存在：${input.proposalId}`)
+    if (proposal.status !== 'pending')
+      throw new InspectionPackError('proposal-not-pending', `建议已是 ${proposal.status} 状态，不能再驳回`)
+    proposal.status = 'rejected'
+    proposal.decidedAt = Date.now()
+    proposal.decidedBy = input.decidedBy
+    if (input.reason) proposal.rejectReason = input.reason
+    await this.saveProposals(input.packageName, proposals)
+    return proposal
+  }
+
+  /**
+   * 批准并改包落盘（确认流的落地半边）：按 action 改注册副本包文件 →
+   * 版本递增（nextPackageVersion，同日 +1/跨天归 .01/不许倒退）→
+   * changelog 追加 → loadPackage + loadPackageItems 校验 → 注册记录登记
+   * 新版本 + regenerateIndex 同步索引。任一步失败：全部文件快照回滚、
+   * 建议保持 pending、抛 proposal-apply-failed 结构化错误（包不被改坏）。
+   * baseVersionStale=true 表示建议生成后包已升过版，口径可能已变（提示用）。
+   */
+  async applyProposal(input: {
+    packageName: string
+    proposalId: string
+    confirmedBy: string
+  }): Promise<{ proposal: PackageChangeProposal; newVersion: string; baseVersionStale: boolean }> {
+    const proposals = await this.readProposals(input.packageName)
+    const proposal = proposals.find(p => p.id === input.proposalId)
+    if (!proposal)
+      throw new InspectionPackError('proposal-not-found', `变更建议不存在：${input.proposalId}`)
+    if (proposal.status !== 'pending')
+      throw new InspectionPackError('proposal-not-pending', `建议已是 ${proposal.status} 状态，不能重复批准`)
+    if (!proposal.action)
+      throw new InspectionPackError('proposal-invalid', '建议缺少可落盘的改包动作（action），不能批准')
+
+    const manifest = await this.loadPackage(input.packageName)
+    const baseVersionStale = proposal.baseVersion !== manifest.version
+    const now = new Date()
+    const newVersion = nextPackageVersion(manifest.version, todayNumber(now))
+    if (!newVersion)
+      throw new InspectionPackError(
+        'proposal-version-exhausted',
+        `无法从 ${manifest.version} 递增版本（格式不合/同日序号已满/日期倒退），未改包`
+      )
+
+    const packagePath = manifest.path ?? `${input.packageName}/`
+    const pkgDir = path.join(this.packagesRoot, packagePath)
+    const action = proposal.action
+
+    // ---- 快照（回滚凭据）：所有可能被触碰的文件 + 注册表 + 索引 ----
+    const touched = new Set<string>([
+      path.join(pkgDir, 'package.yaml'),
+      path.join(pkgDir, 'items.yaml'),
+      path.join(pkgDir, '01-巡检项.md'),
+      path.join(pkgDir, '02-判定规则.md'),
+      path.join(pkgDir, 'changelog.md'),
+      this.registryPath,
+      path.join(this.packagesRoot, 'index.yaml')
+    ])
+    if (action.kind === 'register-script')
+      touched.add(path.join(pkgDir, 'scripts', action.scriptName))
+    const snapshot = new Map<string, string | null>()
+    for (const file of touched)
+      snapshot.set(file, existsSync(file) ? readFileSync(file, 'utf8') : null)
+    const rollback = () => {
+      for (const [file, content] of snapshot) {
+        try {
+          if (content === null) rmSync(file, { force: true })
+          else {
+            mkdirSync(path.dirname(file), { recursive: true })
+            writeFileSync(file, content, 'utf8')
+          }
+        } catch {
+          // 回滚尽力而为：单文件还原失败不掩盖原始错误（原始错误照常抛出）。
+        }
+      }
+    }
+
+    const readText = (file: string): string | null =>
+      existsSync(file) ? readFileSync(file, 'utf8') : null
+    const writeText = (file: string, text: string) => {
+      mkdirSync(path.dirname(file), { recursive: true })
+      writeFileSync(file, text, 'utf8')
+    }
+
+    try {
+      // ---- 按 action 改包文件 ----
+      let manifestText = readText(path.join(pkgDir, 'package.yaml'))
+      if (!manifestText) throw new Error('注册副本缺少 package.yaml')
+      if (action.kind === 'append-rule-note') {
+        const rulesFile = path.join(pkgDir, '02-判定规则.md')
+        const existing = readText(rulesFile) ?? '# 判定规则\n'
+        writeText(rulesFile, `${existing.replace(/\s+$/, '')}\n\n${action.note}\n`)
+      } else if (action.kind === 'update-baseline') {
+        const mdFile = path.join(pkgDir, '01-巡检项.md')
+        const md = readText(mdFile)
+        if (!md) throw new Error('包内缺少 01-巡检项.md，无法改基线')
+        const updated = updateBaselineInItemsMd(md, action.itemId, action.baselineText)
+        if (!updated) throw new Error(`01-巡检项.md 中找不到条目 ${action.itemId} 的基线行，无法改基线`)
+        writeText(mdFile, updated)
+      } else if (action.kind === 'update-item' || action.kind === 'add-item' || action.kind === 'remove-item') {
+        const itemsFile = path.join(pkgDir, 'items.yaml')
+        const itemsText = readText(itemsFile)
+        if (!itemsText) throw new Error('包内缺少 items.yaml，无法改巡检项')
+        const doc = yamlLoad(itemsText)
+        const nextDoc = applyItemActionToItemsDoc(doc, action, newVersion)
+        writeText(itemsFile, extractYamlHeaderComments(itemsText) + yamlDump(nextDoc))
+      } else if (action.kind === 'add-host') {
+        const withHost = appendHostInManifestText(manifestText, action.host)
+        if (!withHost) throw new Error('package.yaml 中找不到 hosts 块，无法登记主机')
+        manifestText = withHost
+      } else if (action.kind === 'register-script') {
+        writeText(path.join(pkgDir, 'scripts', action.scriptName), action.scriptContent)
+        manifestText = registerScriptInManifestText(manifestText, action.scriptName, sha256Hex(action.scriptContent))
+      }
+      // ---- 版本递增登记（所有改包动作的共同收尾） ----
+      const versioned = setVersionInManifestText(manifestText, newVersion)
+      if (!versioned) throw new Error('package.yaml 中找不到 version 行，无法登记新版本')
+      writeText(path.join(pkgDir, 'package.yaml'), versioned)
+      // ---- changelog 留痕 ----
+      const changelogFile = path.join(pkgDir, 'changelog.md')
+      writeText(
+        changelogFile,
+        appendChangelogEntry(readText(changelogFile), {
+          version: newVersion,
+          date: dateLabel(now),
+          summary: proposal.summary,
+          confirmedBy: input.confirmedBy,
+          source: proposal.source,
+          proposalId: proposal.id
+        })
+      )
+      // ---- 改后校验：清单与巡检项必须仍可装载，且版本已是新版本 ----
+      const reloaded = await this.loadPackageByPath(packagePath)
+      if (reloaded.version !== newVersion)
+        throw new Error(`改包后清单版本为 ${reloaded.version}，与目标新版本 ${newVersion} 不一致`)
+      await this.loadPackageItems(input.packageName)
+      // ---- 注册记录登记新版本 + 索引同步 ----
+      const registrations = await this.listRegistrations()
+      const registration = registrations.find(r => r.name === input.packageName)
+      if (!registration) throw new Error(`注册记录缺失：${input.packageName}`)
+      registration.registeredVersion = newVersion
+      await this.saveRegistrations(registrations)
+      await this.regenerateIndex()
+    } catch (err) {
+      rollback()
+      throw new InspectionPackError(
+        'proposal-apply-failed',
+        `批准落地失败，已整单回滚（包未改动）：${err instanceof Error ? err.message : String(err)}`,
+        err instanceof InspectionPackError ? err.issues : undefined
+      )
+    }
+
+    proposal.status = 'applied'
+    proposal.decidedAt = Date.now()
+    proposal.decidedBy = input.confirmedBy
+    proposal.appliedVersion = newVersion
+    await this.saveProposals(input.packageName, proposals)
+    return { proposal, newVersion, baseVersionStale }
   }
 
   /**

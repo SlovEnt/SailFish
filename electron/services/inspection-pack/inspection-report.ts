@@ -63,6 +63,8 @@ return '选查项异常（需观察），定黄'
 export interface StoredItemResult extends InspectionItemRun {
 /** 异常定级（red/yellow）；非异常为 null。 */
 severity: AlertSeverity | null
+/** 误报标记（变更建议片）：被标记为误报时由服务层回写，带标记人/原因与生成的建议 id。 */
+falseAlarm?: { markedBy: string; reason: string; at: number; proposalId: string }
 }
 
 /**

@@ -641,6 +641,96 @@ interface Window {
           }
         | { success: false; code: string; error: string }
       >
+      listProposals: (
+        name?: string,
+        status?: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal['status']
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal[]
+          }
+        | { success: false; code: string; error: string }
+      >
+      markFalseAlarm: (input: {
+        packageName: string
+        runId: string
+        itemId: string
+        markedBy: string
+        reason: string
+      }) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal
+          }
+        | { success: false; code: string; error: string }
+      >
+      detectDriftProposals: (input: { packageName: string; runId?: string }) => Promise<
+        | {
+            success: true
+            data: {
+              created: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal[]
+              skippedDuplicates: number
+              findings: number
+            }
+          }
+        | { success: false; code: string; error: string }
+      >
+      detectSolidifyProposals: (input: { packageName: string }) => Promise<
+        | {
+            success: true
+            data: {
+              created: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal[]
+              skippedDuplicates: number
+              candidates: number
+            }
+          }
+        | { success: false; code: string; error: string }
+      >
+      createManualProposal: (input: {
+        packageName: string
+        summary: string
+        target?: import('../electron/services/inspection-pack/inspection-pack').ProposalTarget
+        action: unknown
+        createdBy?: string
+      }) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal
+          }
+        | {
+            success: false
+            code: string
+            error: string
+            issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
+          }
+      >
+      applyProposal: (input: {
+        packageName: string
+        proposalId: string
+        confirmedBy: string
+      }) => Promise<
+        | {
+            success: true
+            data: {
+              proposal: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal
+              newVersion: string
+              baseVersionStale: boolean
+            }
+          }
+        | { success: false; code: string; error: string }
+      >
+      rejectProposal: (input: {
+        packageName: string
+        proposalId: string
+        decidedBy: string
+        reason?: string
+      }) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageChangeProposal
+          }
+        | { success: false; code: string; error: string }
+      >
       onRunEvent: (
         callback: (
           event: import('../electron/services/inspection-pack/inspection-engine').InspectionRunEvent

@@ -863,6 +863,36 @@ const electronAPI = {
       listPendingAlerts: () => ipcRenderer.invoke('inspectionPack:listPendingAlerts'),
       retryPendingAlerts: () => ipcRenderer.invoke('inspectionPack:retryPendingAlerts'),
       dispatchDailyDigest: () => ipcRenderer.invoke('inspectionPack:dispatchDailyDigest'),
+      listProposals: (
+        name?: string,
+        status?: import('./services/inspection-pack/inspection-pack').PackageChangeProposal['status']
+      ) => ipcRenderer.invoke('inspectionPack:listProposals', name, status),
+      markFalseAlarm: (input: {
+        packageName: string
+        runId: string
+        itemId: string
+        markedBy: string
+        reason: string
+      }) => ipcRenderer.invoke('inspectionPack:markFalseAlarm', input),
+      detectDriftProposals: (input: { packageName: string; runId?: string }) =>
+        ipcRenderer.invoke('inspectionPack:detectDriftProposals', input),
+      detectSolidifyProposals: (input: { packageName: string }) =>
+        ipcRenderer.invoke('inspectionPack:detectSolidifyProposals', input),
+      createManualProposal: (input: {
+        packageName: string
+        summary: string
+        target?: import('./services/inspection-pack/inspection-pack').ProposalTarget
+        action: unknown
+        createdBy?: string
+      }) => ipcRenderer.invoke('inspectionPack:createManualProposal', input),
+      applyProposal: (input: { packageName: string; proposalId: string; confirmedBy: string }) =>
+        ipcRenderer.invoke('inspectionPack:applyProposal', input),
+      rejectProposal: (input: {
+        packageName: string
+        proposalId: string
+        decidedBy: string
+        reason?: string
+      }) => ipcRenderer.invoke('inspectionPack:rejectProposal', input),
       onRunEvent: (
         callback: (
           event: import('./services/inspection-pack/inspection-engine').InspectionRunEvent

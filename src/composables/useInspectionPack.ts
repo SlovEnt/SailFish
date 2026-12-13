@@ -5,6 +5,7 @@
  */
 import { computed, onUnmounted, ref } from 'vue'
 import type {
+  PackageChangeProposal,
   PackageRegistration,
   ValidationIssue
 } from '../../electron/services/inspection-pack/inspection-pack'
@@ -78,6 +79,53 @@ export function useInspectionPack() {
   const startingBySystem = ref<Record<string, boolean>>({})
 
   const currentRun = ref<InspectionRun | null>(null)
+
+  // 变更建议（最小闭环确认流）：按包列 pending 建议，批准/驳回后刷新列表
+  // 与注册版本。口径：只出建议、确认后才改包（服务层落地），界面只呈现与决定。
+  const proposalsBySystem = ref<Record<string, PackageChangeProposal[]>>({})
+  const proposalError = ref<string | null>(null)
+  const decidingProposalId = ref<string | null>(null)
+
+  async function loadProposals(name: string): Promise<void> {
+    const res = await api().listProposals(name, 'pending')
+    if (res.success)
+      proposalsBySystem.value = { ...proposalsBySystem.value, [name]: res.data }
+    else proposalError.value = res.error
+  }
+
+  async function applyProposal(name: string, proposalId: string): Promise<void> {
+    proposalError.value = null
+    decidingProposalId.value = proposalId
+    try {
+      const res = await api().applyProposal({
+        packageName: name,
+        proposalId,
+        confirmedBy: '桌面端确认'
+      })
+      if (res.success) {
+        await loadProposals(name)
+        await loadSystems()
+      } else proposalError.value = res.error
+    } finally {
+      decidingProposalId.value = null
+    }
+  }
+
+  async function rejectProposal(name: string, proposalId: string): Promise<void> {
+    proposalError.value = null
+    decidingProposalId.value = proposalId
+    try {
+      const res = await api().rejectProposal({
+        packageName: name,
+        proposalId,
+        decidedBy: '桌面端确认'
+      })
+      if (res.success) await loadProposals(name)
+      else proposalError.value = res.error
+    } finally {
+      decidingProposalId.value = null
+    }
+  }
 
   // 报告查看（最小挂点）：从一轮记录打开落盘的 Markdown 报告全文。
   const reportMarkdown = ref<string | null>(null)
@@ -208,6 +256,12 @@ export function useInspectionPack() {
     gateBySystem,
     startingBySystem,
     currentRun,
+    proposalsBySystem,
+    proposalError,
+    decidingProposalId,
+    loadProposals,
+    applyProposal,
+    rejectProposal,
     reportMarkdown,
     reportError,
     openReport,

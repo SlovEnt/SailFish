@@ -3656,6 +3656,53 @@ ipcMain.handle('inspectionPack:dispatchDailyDigest', async () => {
   return runInspectionPack(() => inspectionPackService.dispatchDailyDigest())
 })
 
+// 变更建议片：四源生成（误报/漂移/固化/手动）+ 列表 + 批准改包/驳回。
+// 口径：只出建议、确认后才改包；批准在服务层整单事务化（失败回滚）。
+ipcMain.handle('inspectionPack:listProposals', async (_event, name?: string, status?: string) => {
+  return runInspectionPack(() =>
+    inspectionPackService.listProposals(name, status as never)
+  )
+})
+
+ipcMain.handle(
+  'inspectionPack:markFalseAlarm',
+  async (_event, input: { packageName: string; runId: string; itemId: string; markedBy: string; reason: string }) => {
+    return runInspectionPack(() => inspectionPackService.markFalseAlarm(input))
+  }
+)
+
+ipcMain.handle(
+  'inspectionPack:detectDriftProposals',
+  async (_event, input: { packageName: string; runId?: string }) => {
+    return runInspectionPack(() => inspectionPackService.detectDriftProposals(input))
+  }
+)
+
+ipcMain.handle(
+  'inspectionPack:detectSolidifyProposals',
+  async (_event, input: { packageName: string }) => {
+    return runInspectionPack(() => inspectionPackService.detectSolidifyProposals(input))
+  }
+)
+
+ipcMain.handle('inspectionPack:createManualProposal', async (_event, input) => {
+  return runInspectionPack(() => inspectionPackService.createManualProposal(input))
+})
+
+ipcMain.handle(
+  'inspectionPack:applyProposal',
+  async (_event, input: { packageName: string; proposalId: string; confirmedBy: string }) => {
+    return runInspectionPack(() => inspectionPackService.applyProposal(input))
+  }
+)
+
+ipcMain.handle(
+  'inspectionPack:rejectProposal',
+  async (_event, input: { packageName: string; proposalId: string; decidedBy: string; reason?: string }) => {
+    return runInspectionPack(() => inspectionPackService.rejectProposal(input))
+  }
+)
+
 // 执行事件流广播：引擎逐项状态变化推给全部窗口，进度视图据此实时刷新节点。
 inspectionPackService.onRunEvent(event => {
   for (const win of BrowserWindow.getAllWindows()) {

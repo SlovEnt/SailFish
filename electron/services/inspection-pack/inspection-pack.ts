@@ -163,12 +163,62 @@ export interface PackageChangelogEntry {
   date: string
   summary: string
   confirmedBy: string
+  /** 变更来源（建议来源枚举；手工直接改包留痕时可缺省）。 */
+  source?: PackageChangeProposal['source']
+  /** 触发本条变更的建议 id（经确认流落地的变更才有）。 */
+  proposalId?: string
 }
 
 /**
- * 待确认的变更建议（后续片落地，本片先定结构）：智能增删改的唯一入口——
- * 漂移检测、误报治理、/tmp 现编固化三条回流都落成这种建议，用户在巡检功能里
- * 确认后才真正改包并递增版本，不许静默自改（设计七/九/十节的共同口径）。
+ * 变更建议的目标（确认流呈现与改包落盘的共同口径）：
+ * - item-rule：某巡检项的判定规则/基线（误报修订、漂移记录的主落点）；
+ * - item：巡检项本身的增/删/改；
+ * - baseline：包级基线/档案（如主机登记）；
+ * - script：包内脚本登记（固化入包）。
+ */
+export type ProposalTarget =
+  | { kind: 'item-rule'; itemId: string; rulesRef?: string }
+  | { kind: 'item'; itemId?: string }
+  | { kind: 'baseline'; subject: string }
+  | { kind: 'script'; scriptName: string }
+
+/** 巡检项可改字段（手动建议「改项」与漂移调整共用；值形态与 items.yaml 条目对齐）。 */
+export interface ProposalItemPatch {
+  name?: string
+  tier?: string
+  slots?: string[]
+  execMode?: string
+  scriptRef?: string
+  rulesRef?: string
+  riskLevel?: string
+  hosts?: string[]
+  dependsOn?: string[]
+  joinGroup?: string
+}
+
+/**
+ * 建议被批准后对注册副本包文件的具体改动（改包落盘的唯一指令形态，服务层
+ * 按 kind 分发到对应文件；任何一步失败整单回滚，建议保持 pending）：
+ * - append-rule-note：向 02-判定规则.md 追加一段记录（误报修订/漂移调整的落点）；
+ * - update-baseline：改写 01-巡检项.md 中某条的「基线与定级」文本；
+ * - update-item / add-item / remove-item：改 items.yaml 对应条目；
+ * - add-host：向 package.yaml 主机清单登记一台主机（角色由建议创建者明示，不代填）；
+ * - register-script：脚本本体写入包内 scripts/ 并在 package.yaml 的 scripts 登记其 sha256。
+ */
+export type ProposalAction =
+  | { kind: 'append-rule-note'; itemId?: string; note: string }
+  | { kind: 'update-baseline'; itemId: string; baselineText: string }
+  | { kind: 'update-item'; itemId: string; patch: ProposalItemPatch }
+  | { kind: 'add-item'; item: Record<string, unknown> }
+  | { kind: 'remove-item'; itemId: string }
+  | { kind: 'add-host'; host: PackageHost }
+  | { kind: 'register-script'; scriptName: string; scriptContent: string }
+
+/**
+ * 待确认的变更建议（变更建议片落地）：智能增删改的唯一入口——
+ * 漂移检测、误报治理、/tmp 现编固化三条回流与手动创建都落成这种建议，
+ * 用户在巡检功能里确认后才真正改包并递增版本，不许静默自改
+ * （设计七/九/十/十二节的共同口径）。落盘形态：注册目录 proposals/<包名>.json。
  */
 export interface PackageChangeProposal {
   id: string
@@ -179,6 +229,20 @@ export interface PackageChangeProposal {
   baseVersion: string
   status: 'pending' | 'applied' | 'rejected'
   createdAt: number
+  /** 建议目标（呈现用：来源/目标/摘要/基于版本四要素中的「目标」）。 */
+  target?: ProposalTarget
+  /** 批准后执行的改包动作；缺省 = 无文件动作的建议不许生成（生成侧校验）。 */
+  action?: ProposalAction
+  /** 结构化依据（原判定/漂移对照/审计出处等，随来源而定，进建议详情与 changelog 溯源）。 */
+  detail?: Record<string, unknown>
+  /** 去重键（漂移/固化生成侧用）：同包同键已有 pending 建议时不重复生成。 */
+  dedupKey?: string
+  /** 决定（批准/驳回）信息。 */
+  decidedAt?: number
+  decidedBy?: string
+  rejectReason?: string
+  /** 批准落地后的新包版本。 */
+  appliedVersion?: string
 }
 
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/

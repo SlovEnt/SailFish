@@ -79,7 +79,10 @@ const addComposerImage = async (image: { dataUrl: string; name: string; width?: 
 }
 
 /** 加号菜单「截图」（微信式）：抓屏流程与 AiPanel 共用 useScreenshotCapture */
-const { captureScreenshot } = useScreenshotCapture(addComposerImage)
+const { captureScreenshot } = useScreenshotCapture(addComposerImage, {
+  isActive: () => Boolean(props.active),
+  getShortcut: () => configStore.keyboardShortcuts.captureScreenshot,
+})
 
 /**
  * 欢迎页 @ 锁定的待生效作用域。欢迎页还没有会话，先攒在这里：

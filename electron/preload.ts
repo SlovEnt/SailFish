@@ -3764,11 +3764,11 @@ const electronAPI = {
       ipcRenderer.invoke('workspace:deletePastedImage', filePath) as Promise<{ success: boolean }>,
   },
 
-  // 聊天截图（微信式框选）：captureInteractive 隐藏主窗口并打开框选页，
-  // getPendingFrame / submitResult 只供框选页用（主进程按发送方校验）。
+  // 聊天截图（微信式窗口识别 + 框选 + 多屏覆盖 + 标注）：captureInteractive 默认保留主窗口，
+  // 也支持菜单「隐藏窗口截图」；其余方法只供框选页用（主进程按发送方校验）。
   screenshot: {
-    captureInteractive: () =>
-      ipcRenderer.invoke('screenshot:captureInteractive') as Promise<{
+    captureInteractive: (options?: { hideMainWindow?: boolean }) =>
+      ipcRenderer.invoke('screenshot:captureInteractive', options) as Promise<{
         success: boolean
         cancelled?: boolean
         dataUrl?: string
@@ -3777,15 +3777,69 @@ const electronAPI = {
         errorCode?: 'busy' | 'permission' | 'no-source' | 'unknown'
         error?: string
       }>,
+    setGlobalShortcutSuspended: (suspended: boolean) =>
+      ipcRenderer.send('screenshot:setGlobalShortcutSuspended', suspended),
+    openPermissionSettings: () =>
+      ipcRenderer.invoke('screenshot:openPermissionSettings') as Promise<boolean>,
+    onGlobalCaptured: (
+      callback: (payload: { dataUrl: string; width: number; height: number }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        payload: { dataUrl: string; width: number; height: number },
+      ) => callback(payload)
+      ipcRenderer.on('screenshot:globalCaptured', handler)
+      return () => ipcRenderer.removeListener('screenshot:globalCaptured', handler)
+    },
+    onGlobalError: (
+      callback: (payload: { errorCode: 'permission' | 'no-source' | 'unknown'; error?: string }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        payload: { errorCode: 'permission' | 'no-source' | 'unknown'; error?: string },
+      ) => callback(payload)
+      ipcRenderer.on('screenshot:globalError', handler)
+      return () => ipcRenderer.removeListener('screenshot:globalError', handler)
+    },
     getPendingFrame: () =>
       ipcRenderer.invoke('screenshot:getPendingFrame') as Promise<{
+        displayId: number
         dataUrl: string
         dipWidth: number
         dipHeight: number
+        imageWidth: number
+        imageHeight: number
         scaleFactor: number
+        locale: string
+        isPrimaryTarget: boolean
+        windowRects: Array<{ x: number; y: number; width: number; height: number; title?: string; owner?: string }>
+        initialCursorPoint: { x: number; y: number } | null
       } | null>,
-    submitResult: (payload: { cancelled: boolean; rect: { x: number; y: number; width: number; height: number } | null }) =>
-      ipcRenderer.send('screenshot:submitResult', payload),
+    onWindowRectsUpdated: (
+      callback: (
+        rects: Array<{ x: number; y: number; width: number; height: number; title?: string; owner?: string }>,
+      ) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        rects: Array<{ x: number; y: number; width: number; height: number; title?: string; owner?: string }>,
+      ) => callback(rects)
+      ipcRenderer.on('screenshot:windowRectsUpdated', handler)
+      return () => ipcRenderer.removeListener('screenshot:windowRectsUpdated', handler)
+    },
+    notifyReady: () => ipcRenderer.send('screenshot:overlayReady'),
+    notifyActivate: () => ipcRenderer.send('screenshot:overlayActivate'),
+    onDeactivate: (callback: () => void) => {
+      const handler = () => callback()
+      ipcRenderer.on('screenshot:deactivate', handler)
+      return () => ipcRenderer.removeListener('screenshot:deactivate', handler)
+    },
+    submitResult: (payload: {
+      cancelled: boolean
+      rect: { x: number; y: number; width: number; height: number } | null
+      viewportSize?: { width: number; height: number }
+      annotationPngDataUrl?: string | null
+    }) => ipcRenderer.send('screenshot:submitResult', payload),
   },
 
   // Shell 操作

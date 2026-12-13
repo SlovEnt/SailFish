@@ -21,7 +21,9 @@ const {
   recommendedBySystem,
   gateBySystem,
   startingBySystem,
-  currentRun
+  currentRun,
+  reportMarkdown,
+  reportError
 } = pack
 
 onMounted(async () => {
@@ -109,6 +111,18 @@ async function onImport(): Promise<void> {
         v-if="currentRun && currentRun.packageName === reg.name"
         :run="currentRun"
       />
+
+      <div v-if="currentRun && currentRun.packageName === reg.name && currentRun.status === 'finished'" class="pack-report-bar">
+        <button class="btn-report" @click="pack.openReport(currentRun.id)">查看本轮报告</button>
+        <span v-if="reportError" class="pack-report-error">报告打开失败：{{ reportError }}</span>
+      </div>
+      <div v-if="reportMarkdown && currentRun && currentRun.packageName === reg.name" class="pack-report">
+        <div class="pack-report-head">
+          <span>巡检报告（Markdown 原文）</span>
+          <button class="btn-report-close" @click="pack.closeReport()">收起</button>
+        </div>
+        <pre class="pack-report-body">{{ reportMarkdown }}</pre>
+      </div>
     </div>
   </section>
 </template>
@@ -190,5 +204,37 @@ async function onImport(): Promise<void> {
 }
 button {
   cursor: pointer;
+}
+.pack-report-bar {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.pack-report-error {
+  font-size: 12px;
+  color: #cf1322;
+}
+.pack-report {
+  margin-top: 10px;
+  border: 1px solid var(--border-color, #d9d9d9);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.pack-report-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 600;
+}
+.pack-report-body {
+  margin: 8px 0 0;
+  max-height: 480px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.6;
 }
 </style>

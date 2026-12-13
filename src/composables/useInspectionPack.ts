@@ -79,6 +79,22 @@ export function useInspectionPack() {
 
   const currentRun = ref<InspectionRun | null>(null)
 
+  // 报告查看（最小挂点）：从一轮记录打开落盘的 Markdown 报告全文。
+  const reportMarkdown = ref<string | null>(null)
+  const reportError = ref<string | null>(null)
+
+  async function openReport(runId: string): Promise<void> {
+    reportError.value = null
+    const res = await api().getRunReport(runId)
+    if (res.success) reportMarkdown.value = res.data.markdown
+    else reportError.value = res.error
+  }
+
+  function closeReport(): void {
+    reportMarkdown.value = null
+    reportError.value = null
+  }
+
   let offRunEvent: (() => void) | null = null
 
   async function loadSystems(): Promise<void> {
@@ -192,6 +208,10 @@ export function useInspectionPack() {
     gateBySystem,
     startingBySystem,
     currentRun,
+    reportMarkdown,
+    reportError,
+    openReport,
+    closeReport,
     loadSystems,
     importFromDirectoryPicker,
     loadPlans,

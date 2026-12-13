@@ -13,10 +13,11 @@
  *
  * 后续片已陆续并入本服务：项级解析与执行引擎（startInspectionRun）、命令
  * 守卫与审计落盘（GuardedExecutor 装配 + audit/<运行号>.jsonl）、待授权
- * 定点补巡（resumeInspectionRun）。仍不做：生成报告、UI。
+ * 定点补巡（resumeInspectionRun）；报告片+通知片：终态落结构化结果、
+ * 生成 Markdown 报告、遗留比对与 alert 投递（见文末报告片一节）。
  */
 import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
@@ -53,6 +54,17 @@ import { StubExecutor } from './inspection-executor'
 import { GuardedExecutor } from './inspection-guarded-executor'
 import type { GuardContext } from './inspection-guard'
 import { parseAuditLog, type CommandAuditRecord } from './inspection-audit'
+import {
+  buildDailyDigestAlert,
+  buildRunAlerts,
+  compareRunResults,
+  generateReportMarkdown,
+  toStoredRunResult,
+  type InspectionAlert,
+  type RunComparison,
+  type StoredRunResult
+} from './inspection-report'
+import { AlertDispatcher, type DeliverAllOutcome } from './inspection-alert'
 
 /** loadPackageItems 的返回：条目 + 解析问题 + 各套餐条数 + 当前时点推荐套餐。 */
 export interface PackageItemsResult {
@@ -82,6 +94,24 @@ export interface InspectionPackServiceOptions {
   packagesRoot: string
   /** 源根目录（同构：含 index.yaml）；不配则版本校验恒为 source-unreachable。 */
   sourceRoot?: string
+  /**
+   * alert 文件投递目录（py 巡检任务台框架的扫描落点，可配置）：
+   * 缺省 <注册目录>/alerts/outbox/（框架扫描目录就位后改指即可，见
+   * inspection-alert.ts 的协议假设说明）。
+   */
+  alertDir?: string
+  /** 通知投递开关：缺省开。关时只落结构化结果与报告，不投 alert。 */
+  notificationsEnabled?: boolean
+}
+
+/** 一轮终态处理（落盘+报告+投递）的结果汇总，供 IPC 与单测消费。 */
+export interface FinalizedRun {
+  result: StoredRunResult
+  /** 报告落盘路径（reports/<包名>/<运行号>.md）。 */
+  reportPath: string
+  comparison: RunComparison
+  /** 本轮通知投递结果；通知关时为 null。 */
+  notify: DeliverAllOutcome | null
 }
 
 export type VersionSyncStatus = 'up-to-date' | 'behind' | 'ahead' | 'source-unreachable' | 'local-missing'
@@ -154,9 +184,34 @@ export class InspectionPackService {
     })
   )
 
+  /** alert 投递器（报告+通知片）：投递目录可配，队列/状态/日志落注册目录 alerts/。 */
+  private readonly alertDispatcher: AlertDispatcher
+  private readonly notificationsEnabled: boolean
+  /** 每轮发起时点的版本同步结论（报告头用），按 runId 存。 */
+  private readonly versionSyncByRun = new Map<string, VersionSyncResult>()
+  /** 已终态处理的轮次（runId → 落盘结果），供 getRunReport 直查。 */
+  private readonly finalizedByRun = new Map<string, FinalizedRun>()
+
   constructor(options: InspectionPackServiceOptions) {
     this.packagesRoot = options.packagesRoot
     this.sourceRoot = options.sourceRoot
+    this.notificationsEnabled = options.notificationsEnabled ?? true
+    this.alertDispatcher = new AlertDispatcher({
+      outboxDir: options.alertDir ?? path.join(this.packagesRoot, 'alerts', 'outbox'),
+      stateDir: path.join(this.packagesRoot, 'alerts')
+    })
+    // 终态处理挂点：每轮（含补巡并回后的再次终态）run-finished 即落结构化
+    // 结果、比对遗留、生成报告、投递 alert。同步落盘（与审计同口径）保证
+    // 「轮次结束即可查报告」；处理失败不反噬引擎（引擎 emit 已隔离订阅异常，
+    // 这里再吞一层并留 finalized 缺失显形）。
+    this.runEngine.onEvent(event => {
+      if (event.type !== 'run-finished') return
+      try {
+        this.finalizeRun(event.run)
+      } catch {
+        // 落盘/报告/投递任一失败不改变轮次结论；getRunReport 时会显形缺失。
+      }
+    })
   }
 
   /** 注册目录根（接线层展示/排障用）。 */
@@ -501,12 +556,18 @@ export class InspectionPackService {
   }): Promise<InspectionRun> {
     const loaded = await this.loadPackageItems(input.name)
     await this.refreshGuardContext(input.name)
-    return this.runEngine.startRun({
+    // 报告头要落本轮的版本同步结论：发起时点先取一份快照（与版本门同口径），
+    // 按 runId 存，终态生成报告时消费——source-unreachable 时报告原样落
+    // 「未能确认最新」（设计 12.3）。
+    const sync = await this.checkVersionSync(input.name)
+    const run = this.runEngine.startRun({
       packageName: loaded.packageName,
       packageVersion: loaded.packageVersion,
       items: loaded.items,
       planId: input.planId
     })
+    this.versionSyncByRun.set(run.id, sync)
+    return run
   }
 
   /**
@@ -530,6 +591,160 @@ export class InspectionPackService {
 
   getInspectionRun(runId: string): InspectionRun | undefined {
     return this.runEngine.getRun(runId)
+  }
+
+  // ==================== 报告片 + 通知片（终态落盘/报告/遗留比对/alert 投递） ====================
+  //
+  // 落点（注册目录下，与 audit/ 同级）：
+  // - 结构化结果 runs/<包名>/<运行号>.json（设计 9.1，遗留比对与二期趋势的数据基础）；
+  // - Markdown 报告 reports/<包名>/<运行号>.md（报告是最终留底，设计 11.3）；
+  // - alert 投递 alerts/outbox/（可配）+ 队列/状态/日志 alerts/{queue,state}.json、delivered.jsonl。
+
+  private storedResultPath(packageName: string, runId: string): string {
+    return path.join(this.packagesRoot, 'runs', packageName, `${runId}.json`)
+  }
+
+  private reportPathFor(packageName: string, runId: string): string {
+    return path.join(this.packagesRoot, 'reports', packageName, `${runId}.md`)
+  }
+
+  private readStoredResult(packageName: string, runId: string): StoredRunResult | null {
+    const file = this.storedResultPath(packageName, runId)
+    if (!existsSync(file)) return null
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')) as StoredRunResult
+    } catch {
+      return null
+    }
+  }
+
+  /** 按包列出已落盘的历史轮次（新→旧），供报告中心与遗留比对消费。 */
+  async listStoredRunResults(packageName: string): Promise<StoredRunResult[]> {
+    const dir = path.join(this.packagesRoot, 'runs', packageName)
+    if (!existsSync(dir)) return []
+    const results: StoredRunResult[] = []
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue
+      const parsed = this.readStoredResult(packageName, name.slice(0, -'.json'.length))
+      if (parsed) results.push(parsed)
+    }
+    return results.sort((a, b) => b.finishedAt - a.finishedAt)
+  }
+
+  /** 按包+运行号读一轮结构化结果；不存在返回 null（不抛，历史查询口径）。 */
+  async getStoredRunResult(packageName: string, runId: string): Promise<StoredRunResult | null> {
+    return this.readStoredResult(packageName, runId)
+  }
+
+  /** 同包同套餐、早于本轮的最近一轮结构化结果（遗留比对基准）。 */
+  private previousStoredResult(current: StoredRunResult): StoredRunResult | null {
+    const dir = path.join(this.packagesRoot, 'runs', current.packageName)
+    if (!existsSync(dir)) return null
+    let best: StoredRunResult | null = null
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue
+      const candidate = this.readStoredResult(current.packageName, name.slice(0, -'.json'.length))
+      if (!candidate || candidate.runId === current.runId) continue
+      if (candidate.planId !== current.planId) continue
+      if (candidate.finishedAt > current.finishedAt) continue
+      if (!best || candidate.finishedAt > best.finishedAt) best = candidate
+    }
+    return best
+  }
+
+  /**
+   * 终态处理（一轮结束及补巡并回后各走一次，运行号不变、文件覆盖更新）：
+   * 落结构化结果 → 取上轮比对遗留 → 投递 alert（先补发队列）→ 生成报告
+   * （报告里明示待补发数，故报告在投递之后写）。同步 IO：与审计落盘同
+   * 口径，保证 run-finished 事件返回时报告已可查。
+   */
+  finalizeRun(run: InspectionRun): FinalizedRun {
+    const result = toStoredRunResult(run, this.versionSyncByRun.get(run.id) ?? null, Date.now())
+    const resultFile = this.storedResultPath(run.packageName, run.id)
+    mkdirSync(path.dirname(resultFile), { recursive: true })
+    writeFileSync(resultFile, `${JSON.stringify(result, null, 2)}\n`, 'utf8')
+
+    const previous = this.previousStoredResult(result)
+    const comparison = compareRunResults(result, previous)
+    const reportPath = this.reportPathFor(run.packageName, run.id)
+
+    let notify: DeliverAllOutcome | null = null
+    if (this.notificationsEnabled) {
+      const alerts = buildRunAlerts(result, previous, reportPath, Date.now())
+      notify = this.alertDispatcher.deliverAll(alerts)
+    }
+
+    const markdown = generateReportMarkdown({
+      result,
+      comparison,
+      auditLogRef: `audit/${run.id}.jsonl`,
+      reportPath,
+      notifications: {
+        delivered: notify?.delivered ?? 0,
+        pending: notify?.pendingTotal ?? this.alertDispatcher.pendingCount()
+      }
+    })
+    mkdirSync(path.dirname(reportPath), { recursive: true })
+    writeFileSync(reportPath, markdown, 'utf8')
+
+    const finalized: FinalizedRun = { result, reportPath, comparison, notify }
+    this.finalizedByRun.set(run.id, finalized)
+    return finalized
+  }
+
+  /**
+   * 读一轮的报告全文（渲染层「打开报告」挂点）：优先内存终态记录，其次
+   * 按运行号在 reports/ 各包目录下找文件；都没有抛 run-report-not-found。
+   */
+  async getRunReport(runId: string): Promise<{ reportPath: string; markdown: string }> {
+    const known = this.finalizedByRun.get(runId)
+    if (known && existsSync(known.reportPath))
+      return { reportPath: known.reportPath, markdown: readFileSync(known.reportPath, 'utf8') }
+    const reportsRoot = path.join(this.packagesRoot, 'reports')
+    if (existsSync(reportsRoot)) {
+      for (const pkg of readdirSync(reportsRoot)) {
+        const file = path.join(reportsRoot, pkg, `${runId}.md`)
+        if (existsSync(file)) return { reportPath: file, markdown: readFileSync(file, 'utf8') }
+      }
+    }
+    throw new InspectionPackError('run-report-not-found', `巡检报告不存在（轮次未终态或未落盘）：${runId}`)
+  }
+
+  /** 待发队列现状（落盘可查）：条数 + 逐条 alert 与失败原因。 */
+  listPendingAlerts(): { count: number; queue: ReturnType<AlertDispatcher['listQueue']> } {
+    const queue = this.alertDispatcher.listQueue()
+    return { count: queue.length, queue }
+  }
+
+  /** 手动补发待发队列（自动补发挂点在每轮投递前，见 deliverAll）。 */
+  retryPendingAlerts(): { flushed: number; remaining: number } {
+    return this.alertDispatcher.flushQueue()
+  }
+
+  /**
+   * 日报投递（设计 11.2）：汇总当日（缺省今天，本地日期）各包各轮结构化
+   * 结果生成一条日报 alert 并投递。**定时触发不在本棒**：挂点即本方法，
+   * 后续由 py 任务台定时任务或应用内定时器按日调用即可。当日无轮次返回
+   * null（不投空日报）。
+   */
+  async dispatchDailyDigest(date?: Date): Promise<InspectionAlert | null> {
+    const at = date ?? new Date()
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const dateLabel = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`
+    const dayStart = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime()
+    const dayEnd = dayStart + 24 * 60 * 60 * 1000
+    const runsRoot = path.join(this.packagesRoot, 'runs')
+    if (!existsSync(runsRoot)) return null
+    const todays: StoredRunResult[] = []
+    for (const pkg of readdirSync(runsRoot)) {
+      for (const stored of await this.listStoredRunResults(pkg)) {
+        if (stored.finishedAt >= dayStart && stored.finishedAt < dayEnd) todays.push(stored)
+      }
+    }
+    if (todays.length === 0) return null
+    const alert = buildDailyDigestAlert(todays, dateLabel, Date.now())
+    if (this.notificationsEnabled) this.alertDispatcher.deliver(alert)
+    return alert
   }
 
   /** 订阅执行事件流（接线层转发到渲染进程）；返回退订函数。 */

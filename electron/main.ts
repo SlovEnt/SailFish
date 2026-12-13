@@ -3630,6 +3630,32 @@ ipcMain.handle(
   }
 )
 
+// 报告片：结构化结果历史与报告全文（渲染层从一轮记录打开报告的挂点）。
+ipcMain.handle('inspectionPack:listRunResults', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.listStoredRunResults(name))
+})
+
+ipcMain.handle('inspectionPack:getRunResult', async (_event, name: string, runId: string) => {
+  return runInspectionPack(() => inspectionPackService.getStoredRunResult(name, runId))
+})
+
+ipcMain.handle('inspectionPack:getRunReport', async (_event, runId: string) => {
+  return runInspectionPack(() => inspectionPackService.getRunReport(runId))
+})
+
+// 通知片：待发队列可查与手动补发；日报投递方法（定时触发挂点，后续任务台/定时器调用）。
+ipcMain.handle('inspectionPack:listPendingAlerts', async () => {
+  return runInspectionPack(async () => inspectionPackService.listPendingAlerts())
+})
+
+ipcMain.handle('inspectionPack:retryPendingAlerts', async () => {
+  return runInspectionPack(async () => inspectionPackService.retryPendingAlerts())
+})
+
+ipcMain.handle('inspectionPack:dispatchDailyDigest', async () => {
+  return runInspectionPack(() => inspectionPackService.dispatchDailyDigest())
+})
+
 // 执行事件流广播：引擎逐项状态变化推给全部窗口，进度视图据此实时刷新节点。
 inspectionPackService.onRunEvent(event => {
   for (const win of BrowserWindow.getAllWindows()) {

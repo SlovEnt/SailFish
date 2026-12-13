@@ -591,6 +591,56 @@ interface Window {
           }
         | { success: false; code: string; error: string }
       >
+      listRunResults: (
+        name: string
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-report').StoredRunResult[]
+          }
+        | { success: false; code: string; error: string }
+      >
+      getRunResult: (
+        name: string,
+        runId: string
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-report').StoredRunResult | null
+          }
+        | { success: false; code: string; error: string }
+      >
+      getRunReport: (
+        runId: string
+      ) => Promise<
+        | { success: true; data: { reportPath: string; markdown: string } }
+        | { success: false; code: string; error: string }
+      >
+      listPendingAlerts: () => Promise<
+        | {
+            success: true
+            data: {
+              count: number
+              queue: Array<{
+                alert: import('../electron/services/inspection-pack/inspection-report').InspectionAlert
+                queuedAt: number
+                lastError: string
+              }>
+            }
+          }
+        | { success: false; code: string; error: string }
+      >
+      retryPendingAlerts: () => Promise<
+        | { success: true; data: { flushed: number; remaining: number } }
+        | { success: false; code: string; error: string }
+      >
+      dispatchDailyDigest: () => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-report').InspectionAlert | null
+          }
+        | { success: false; code: string; error: string }
+      >
       onRunEvent: (
         callback: (
           event: import('../electron/services/inspection-pack/inspection-engine').InspectionRunEvent

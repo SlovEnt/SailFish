@@ -443,6 +443,151 @@ interface Window {
         usedName: string
       }) => void) => () => void
     }
+    // 一键巡检包（结构与 electron/services/inspection-pack 的类型对齐；
+    // 失败不抛错，走 success:false 信封，issues 为包清单校验问题全量）
+    inspectionPack: {
+      discover: (query: {
+        text?: string
+        ips?: string[]
+        hostnames?: string[]
+        name?: string
+      }) => Promise<
+        | {
+            success: true
+            data: {
+              result:
+                | {
+                    kind: 'matched'
+                    entry: import('../electron/services/inspection-pack/inspection-pack').PackageIndexEntry
+                    matchedBy: Array<{ type: string; value: string }>
+                  }
+                | {
+                    kind: 'multiple'
+                    candidates: Array<{
+                      entry: import('../electron/services/inspection-pack/inspection-pack').PackageIndexEntry
+                      matchedBy: Array<{ type: string; value: string }>
+                    }>
+                  }
+                | { kind: 'none' }
+              indexIssues: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
+            }
+          }
+        | {
+            success: false
+            code: string
+            error: string
+            issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
+          }
+      >
+      loadPackage: (
+        name: string
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageManifest
+          }
+        | {
+            success: false
+            code: string
+            error: string
+            issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
+          }
+      >
+      checkVersionSync: (
+        name: string
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack.service').VersionSyncResult
+          }
+        | { success: false; code: string; error: string }
+      >
+      importPackage: (
+        sourceDir: string,
+        options?: { sourceKind?: 'svn' | 'folder' }
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageRegistration
+          }
+        | {
+            success: false
+            code: string
+            error: string
+            issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
+          }
+      >
+      exportPackage: (
+        name: string,
+        destDir: string,
+        options?: { format?: 'directory' | 'zip' }
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack.service').ExportPackageResult
+          }
+        | { success: false; code: string; error: string }
+      >
+      listRegistrations: () => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageRegistration[]
+          }
+        | { success: false; code: string; error: string }
+      >
+      setRegistrationEnabled: (
+        name: string,
+        enabled: boolean
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack').PackageRegistration
+          }
+        | { success: false; code: string; error: string }
+      >
+      unregister: (
+        name: string
+      ) => Promise<{ success: true; data: void } | { success: false; code: string; error: string }>
+      listItems: (
+        name: string
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-pack.service').PackageItemsResult
+          }
+        | {
+            success: false
+            code: string
+            error: string
+            issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
+          }
+      >
+      startRun: (input: {
+        name: string
+        planId?: import('../electron/services/inspection-pack/inspection-items').InspectionPlanId
+      }) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-engine').InspectionRun
+          }
+        | { success: false; code: string; error: string }
+      >
+      getRun: (
+        runId: string
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-engine').InspectionRun
+          }
+        | { success: false; code: string; error: string }
+      >
+      onRunEvent: (
+        callback: (
+          event: import('../electron/services/inspection-pack/inspection-engine').InspectionRunEvent
+        ) => void
+      ) => () => void
+    }
+
     config: {
       get: (key: string) => Promise<unknown>
       set: (key: string, value: unknown) => Promise<void>
@@ -510,112 +655,6 @@ interface Window {
       setInspectionTemplates: (templates: import('@shared/types').InspectionTemplate[]) => Promise<void>
       getInspectionRuns: () => Promise<import('@shared/types').InspectionRun[]>
       setInspectionRuns: (runs: import('@shared/types').InspectionRun[]) => Promise<void>
-      // 一键巡检包（结构与 electron/services/inspection-pack 的类型对齐；
-      // 失败不抛错，走 success:false 信封，issues 为包清单校验问题全量）
-      inspectionPack: {
-        discover: (query: {
-          text?: string
-          ips?: string[]
-          hostnames?: string[]
-          name?: string
-        }) => Promise<
-          | {
-              success: true
-              data: {
-                result:
-                  | {
-                      kind: 'matched'
-                      entry: import('../electron/services/inspection-pack/inspection-pack').PackageIndexEntry
-                      matchedBy: Array<{ type: string; value: string }>
-                    }
-                  | {
-                      kind: 'multiple'
-                      candidates: Array<{
-                        entry: import('../electron/services/inspection-pack/inspection-pack').PackageIndexEntry
-                        matchedBy: Array<{ type: string; value: string }>
-                      }>
-                    }
-                  | { kind: 'none' }
-                indexIssues: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
-              }
-            }
-          | {
-              success: false
-              code: string
-              error: string
-              issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
-            }
-        >
-        loadPackage: (
-          name: string
-        ) => Promise<
-          | {
-              success: true
-              data: import('../electron/services/inspection-pack/inspection-pack').PackageManifest
-            }
-          | {
-              success: false
-              code: string
-              error: string
-              issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
-            }
-        >
-        checkVersionSync: (
-          name: string
-        ) => Promise<
-          | {
-              success: true
-              data: import('../electron/services/inspection-pack/inspection-pack.service').VersionSyncResult
-            }
-          | { success: false; code: string; error: string }
-        >
-        importPackage: (
-          sourceDir: string,
-          options?: { sourceKind?: 'svn' | 'folder' }
-        ) => Promise<
-          | {
-              success: true
-              data: import('../electron/services/inspection-pack/inspection-pack').PackageRegistration
-            }
-          | {
-              success: false
-              code: string
-              error: string
-              issues?: import('../electron/services/inspection-pack/inspection-pack').ValidationIssue[]
-            }
-        >
-        exportPackage: (
-          name: string,
-          destDir: string,
-          options?: { format?: 'directory' | 'zip' }
-        ) => Promise<
-          | {
-              success: true
-              data: import('../electron/services/inspection-pack/inspection-pack.service').ExportPackageResult
-            }
-          | { success: false; code: string; error: string }
-        >
-        listRegistrations: () => Promise<
-          | {
-              success: true
-              data: import('../electron/services/inspection-pack/inspection-pack').PackageRegistration[]
-            }
-          | { success: false; code: string; error: string }
-        >
-        setRegistrationEnabled: (
-          name: string,
-          enabled: boolean
-        ) => Promise<
-          | {
-              success: true
-              data: import('../electron/services/inspection-pack/inspection-pack').PackageRegistration
-            }
-          | { success: false; code: string; error: string }
-        >
-        unregister: (
-          name: string
-        ) => Promise<{ success: true; data: void } | { success: false; code: string; error: string }>
-      }
       getTheme: () => Promise<string>
       setTheme: (theme: string) => Promise<void>
       getUiTheme: () => Promise<import('@shared/types').UiThemeName>

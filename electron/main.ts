@@ -392,6 +392,8 @@ fixShellEnvAsync()
 import { AiService, resolveAiProfile } from './services/ai.service'
 import { resolveRequestBudget } from './services/ai-request-budget'
 import { ConfigService, McpServerConfig, setConfigServiceInstance, DEFAULT_KEYBOARD_SHORTCUTS, type KeyboardShortcuts } from './services/config.service'
+import { InspectionPackService, InspectionPackError } from './services/inspection-pack/inspection-pack.service'
+import type { ValidationIssue } from './services/inspection-pack/inspection-pack'
 import { initLogging, setLogLevel as setBackendLogLevel, getLogDir, createLogger } from './utils/logger'
 import { serializeAgentStepForIpc } from './utils/agent-step-ipc'
 import { toSafeErrorMessage } from './utils/safe-error-message'
@@ -599,6 +601,17 @@ let quitTerminalCountHandled = false
 
 const configService = new ConfigService()
 setConfigServiceInstance(configService)
+
+// 一键巡检包服务：注册目录与源路径经 ConfigService 配置——
+// 键 inspectionPackagesRoot（缺省 <userData>/inspection-packs/）、
+// 键 inspectionSourceRoot（缺省未配置，版本校验即 source-unreachable「未能确认最新」）。
+const inspectionPackService = new InspectionPackService({
+  packagesRoot:
+    (configService.get('inspectionPackagesRoot' as any) as string | undefined) ||
+    path.join(app.getPath('userData'), 'inspection-packs'),
+  sourceRoot:
+    (configService.get('inspectionSourceRoot' as any) as string | undefined) || undefined
+})
 
 function readUiZoomFactor(): number {
   return clampUiZoomFactor(configService.get('uiZoomFactor'))
@@ -3536,6 +3549,165 @@ ipcMain.handle('config:getSshSessions', async () => {
 
 ipcMain.handle('config:setSshSessions', async (_event, sessions) => {
   configService.setSshSessions(sessions)
+})
+
+// 一键巡检包（发现/装载/版本校验/导入/导出/注册管理）
+// 失败统一走 { success:false, code, error, issues? } 信封：InspectionPackError 的
+// 结构化校验问题（issues）必须原样到 UI 层，invoke 抛错会丢字段，故不抛。
+type InspectionPackIpcResult<T> =
+  | { success: true; data: T }
+  | { success: false; code: string; error: string; issues?: ValidationIssue[] }
+
+async function runInspectionPack<T>(fn: () => Promise<T>): Promise<InspectionPackIpcResult<T>> {
+  try {
+    return { success: true, data: await fn() }
+  } catch (err) {
+    if (err instanceof InspectionPackError)
+      return { success: false, code: err.code, error: err.message, issues: err.issues }
+    return {
+      success: false,
+      code: 'internal-error',
+      error: err instanceof Error ? err.message : String(err)
+    }
+  }
+}
+
+ipcMain.handle('inspectionPack:discover', async (_event, query) => {
+  return runInspectionPack(() => inspectionPackService.discover(query ?? {}))
+})
+
+ipcMain.handle('inspectionPack:loadPackage', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.loadPackage(name))
+})
+
+ipcMain.handle('inspectionPack:checkVersionSync', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.checkVersionSync(name))
+})
+
+ipcMain.handle('inspectionPack:importPackage', async (_event, sourceDir: string, options?) => {
+  return runInspectionPack(() => inspectionPackService.importPackage(sourceDir, options))
+})
+
+ipcMain.handle('inspectionPack:exportPackage', async (_event, name: string, destDir: string, options?) => {
+  return runInspectionPack(() => inspectionPackService.exportPackage(name, destDir, options))
+})
+
+ipcMain.handle('inspectionPack:listRegistrations', async () => {
+  return runInspectionPack(() => inspectionPackService.listRegistrations())
+})
+
+ipcMain.handle('inspectionPack:setRegistrationEnabled', async (_event, name: string, enabled: boolean) => {
+  return runInspectionPack(() => inspectionPackService.setRegistrationEnabled(name, enabled))
+})
+
+ipcMain.handle('inspectionPack:unregister', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.unregister(name))
+})
+
+ipcMain.handle('inspectionPack:listItems', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.loadPackageItems(name))
+})
+
+ipcMain.handle(
+  'inspectionPack:startRun',
+  async (_event, input: { name: string; planId?: 'premarket' | 'intraday' | 'aftermarket' }) => {
+    return runInspectionPack(() => inspectionPackService.startInspectionRun(input))
+  }
+)
+
+ipcMain.handle('inspectionPack:getRun', async (_event, runId: string) => {
+  return runInspectionPack(async () => {
+    const run = inspectionPackService.getInspectionRun(runId)
+    if (!run) throw new InspectionPackError('run-not-found', `巡检轮次不存在：${runId}`)
+    return run
+  })
+})
+
+ipcMain.handle(
+  'inspectionPack:resumeRun',
+  async (_event, runId: string, itemIds: string[]) => {
+    return runInspectionPack(() => inspectionPackService.resumeInspectionRun(runId, itemIds ?? []))
+  }
+)
+
+// 报告片：结构化结果历史与报告全文（渲染层从一轮记录打开报告的挂点）。
+ipcMain.handle('inspectionPack:listRunResults', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.listStoredRunResults(name))
+})
+
+ipcMain.handle('inspectionPack:getRunResult', async (_event, name: string, runId: string) => {
+  return runInspectionPack(() => inspectionPackService.getStoredRunResult(name, runId))
+})
+
+ipcMain.handle('inspectionPack:getRunReport', async (_event, runId: string) => {
+  return runInspectionPack(() => inspectionPackService.getRunReport(runId))
+})
+
+// 通知片：待发队列可查与手动补发；日报投递方法（定时触发挂点，后续任务台/定时器调用）。
+ipcMain.handle('inspectionPack:listPendingAlerts', async () => {
+  return runInspectionPack(async () => inspectionPackService.listPendingAlerts())
+})
+
+ipcMain.handle('inspectionPack:retryPendingAlerts', async () => {
+  return runInspectionPack(async () => inspectionPackService.retryPendingAlerts())
+})
+
+ipcMain.handle('inspectionPack:dispatchDailyDigest', async () => {
+  return runInspectionPack(() => inspectionPackService.dispatchDailyDigest())
+})
+
+// 变更建议片：四源生成（误报/漂移/固化/手动）+ 列表 + 批准改包/驳回。
+// 口径：只出建议、确认后才改包；批准在服务层整单事务化（失败回滚）。
+ipcMain.handle('inspectionPack:listProposals', async (_event, name?: string, status?: string) => {
+  return runInspectionPack(() =>
+    inspectionPackService.listProposals(name, status as never)
+  )
+})
+
+ipcMain.handle(
+  'inspectionPack:markFalseAlarm',
+  async (_event, input: { packageName: string; runId: string; itemId: string; markedBy: string; reason: string }) => {
+    return runInspectionPack(() => inspectionPackService.markFalseAlarm(input))
+  }
+)
+
+ipcMain.handle(
+  'inspectionPack:detectDriftProposals',
+  async (_event, input: { packageName: string; runId?: string }) => {
+    return runInspectionPack(() => inspectionPackService.detectDriftProposals(input))
+  }
+)
+
+ipcMain.handle(
+  'inspectionPack:detectSolidifyProposals',
+  async (_event, input: { packageName: string }) => {
+    return runInspectionPack(() => inspectionPackService.detectSolidifyProposals(input))
+  }
+)
+
+ipcMain.handle('inspectionPack:createManualProposal', async (_event, input) => {
+  return runInspectionPack(() => inspectionPackService.createManualProposal(input))
+})
+
+ipcMain.handle(
+  'inspectionPack:applyProposal',
+  async (_event, input: { packageName: string; proposalId: string; confirmedBy: string }) => {
+    return runInspectionPack(() => inspectionPackService.applyProposal(input))
+  }
+)
+
+ipcMain.handle(
+  'inspectionPack:rejectProposal',
+  async (_event, input: { packageName: string; proposalId: string; decidedBy: string; reason?: string }) => {
+    return runInspectionPack(() => inspectionPackService.rejectProposal(input))
+  }
+)
+
+// 执行事件流广播：引擎逐项状态变化推给全部窗口，进度视图据此实时刷新节点。
+inspectionPackService.onRunEvent(event => {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('inspectionPack:run-event', event)
+  }
 })
 
 // 巡检模板与轮次快照

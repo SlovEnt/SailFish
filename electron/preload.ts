@@ -827,6 +827,83 @@ const electronAPI = {
     setInspectionRuns: (runs: InspectionRun[]) =>
       ipcRenderer.invoke('config:setInspectionRuns', runs),
 
+    // 一键巡检包：发现/装载/版本校验/导入/导出/注册管理（结果为 success 信封，
+    // 失败时 code/error/issues 结构化返回，issues 为包清单校验问题全量）
+    inspectionPack: {
+      discover: (query: import('./services/inspection-pack/inspection-pack').DiscoveryQuery) =>
+        ipcRenderer.invoke('inspectionPack:discover', query),
+      loadPackage: (name: string) => ipcRenderer.invoke('inspectionPack:loadPackage', name),
+      checkVersionSync: (name: string) =>
+        ipcRenderer.invoke('inspectionPack:checkVersionSync', name),
+      importPackage: (
+        sourceDir: string,
+        options?: import('./services/inspection-pack/inspection-pack.service').ImportPackageOptions
+      ) => ipcRenderer.invoke('inspectionPack:importPackage', sourceDir, options),
+      exportPackage: (
+        name: string,
+        destDir: string,
+        options?: { format?: 'directory' | 'zip' }
+      ) => ipcRenderer.invoke('inspectionPack:exportPackage', name, destDir, options),
+      listRegistrations: () => ipcRenderer.invoke('inspectionPack:listRegistrations'),
+      setRegistrationEnabled: (name: string, enabled: boolean) =>
+        ipcRenderer.invoke('inspectionPack:setRegistrationEnabled', name, enabled),
+      unregister: (name: string) => ipcRenderer.invoke('inspectionPack:unregister', name),
+      listItems: (name: string) => ipcRenderer.invoke('inspectionPack:listItems', name),
+      startRun: (input: {
+        name: string
+        planId?: import('./services/inspection-pack/inspection-items').InspectionPlanId
+      }) => ipcRenderer.invoke('inspectionPack:startRun', input),
+      getRun: (runId: string) => ipcRenderer.invoke('inspectionPack:getRun', runId),
+      resumeRun: (runId: string, itemIds: string[]) =>
+        ipcRenderer.invoke('inspectionPack:resumeRun', runId, itemIds),
+      listRunResults: (name: string) => ipcRenderer.invoke('inspectionPack:listRunResults', name),
+      getRunResult: (name: string, runId: string) =>
+        ipcRenderer.invoke('inspectionPack:getRunResult', name, runId),
+      getRunReport: (runId: string) => ipcRenderer.invoke('inspectionPack:getRunReport', runId),
+      listPendingAlerts: () => ipcRenderer.invoke('inspectionPack:listPendingAlerts'),
+      retryPendingAlerts: () => ipcRenderer.invoke('inspectionPack:retryPendingAlerts'),
+      dispatchDailyDigest: () => ipcRenderer.invoke('inspectionPack:dispatchDailyDigest'),
+      listProposals: (
+        name?: string,
+        status?: import('./services/inspection-pack/inspection-pack').PackageChangeProposal['status']
+      ) => ipcRenderer.invoke('inspectionPack:listProposals', name, status),
+      markFalseAlarm: (input: {
+        packageName: string
+        runId: string
+        itemId: string
+        markedBy: string
+        reason: string
+      }) => ipcRenderer.invoke('inspectionPack:markFalseAlarm', input),
+      detectDriftProposals: (input: { packageName: string; runId?: string }) =>
+        ipcRenderer.invoke('inspectionPack:detectDriftProposals', input),
+      detectSolidifyProposals: (input: { packageName: string }) =>
+        ipcRenderer.invoke('inspectionPack:detectSolidifyProposals', input),
+      createManualProposal: (input: {
+        packageName: string
+        summary: string
+        target?: import('./services/inspection-pack/inspection-pack').ProposalTarget
+        action: unknown
+        createdBy?: string
+      }) => ipcRenderer.invoke('inspectionPack:createManualProposal', input),
+      applyProposal: (input: { packageName: string; proposalId: string; confirmedBy: string }) =>
+        ipcRenderer.invoke('inspectionPack:applyProposal', input),
+      rejectProposal: (input: {
+        packageName: string
+        proposalId: string
+        decidedBy: string
+        reason?: string
+      }) => ipcRenderer.invoke('inspectionPack:rejectProposal', input),
+      onRunEvent: (
+        callback: (
+          event: import('./services/inspection-pack/inspection-engine').InspectionRunEvent
+        ) => void
+      ) => {
+        const handler = (_event: unknown, data: unknown) => callback(data as never)
+        ipcRenderer.on('inspectionPack:run-event', handler)
+        return () => ipcRenderer.removeListener('inspectionPack:run-event', handler)
+      }
+    },
+
     // 会话分组
     getSessionGroups: () => ipcRenderer.invoke('config:getSessionGroups') as Promise<SessionGroup[]>,
     setSessionGroups: (groups: SessionGroup[]) =>

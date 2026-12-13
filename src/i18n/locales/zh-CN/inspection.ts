@@ -2,7 +2,7 @@
 export default {
   inspection: {
     title: '巡检模板',
-    subtitle: '同一组检查在一组主机上跑一遍，跑完只看和上次不一样的地方',
+    subtitle: '模板投影编辑器：巡检包的一个视图；一键巡检主入口在智能巡检主页（选系统、选套餐、看报告）',
     templates: '模板',
     newTemplate: '新建模板',
     nlTitle: '用一句话建模板',

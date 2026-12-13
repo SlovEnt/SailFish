@@ -789,6 +789,7 @@ const {
   ttsIsSpeaking,
   ttsStop,
   compactContext,
+  relayContext,
   handleGoalSlash,
 } = useAgentMode(
   messagesRef,
@@ -3425,6 +3426,7 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
         :submit-message="handleComposerSubmit"
         :submit-empty-message="handleComposerEmptySubmit"
         :compact-context="compactContext"
+        :relay-context="relayContext"
         :on-goal-slash="handleGoalSlash"
         :follow-up-queue="followUpQueueView"
         :is-editing-follow-up="isEditingFollowUp"

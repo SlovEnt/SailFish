@@ -716,6 +716,17 @@ interface Window {
         | { ok: true; freedTokens: number; beforeTokens: number; afterTokens: number }
         | { ok: false; reason: 'running' | 'empty' | 'failed' }
       >
+      relayContext: (params: {
+        agentKey: string
+        sessionId?: string
+        sessionStartTime?: number
+        terminalType: import('@shared/types').TerminalType
+        sshHost?: string
+        hint?: string
+      }) => Promise<
+        | { ok: true; freedTokens: number; beforeTokens: number; afterTokens: number }
+        | { ok: false; reason: 'running' | 'empty' | 'failed' }
+      >
       confirm: (params: {
         ptyId: string
         toolCallId: string

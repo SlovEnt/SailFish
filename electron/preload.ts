@@ -988,6 +988,18 @@ const electronAPI = {
       | { ok: false; reason: 'running' | 'empty' | 'failed' }
     >,
 
+    relayContext: (params: {
+      agentKey: string
+      sessionId?: string
+      sessionStartTime?: number
+      terminalType: import('@shared/types').TerminalType
+      sshHost?: string
+      hint?: string
+    }) => ipcRenderer.invoke('agent:relayContext', params) as Promise<
+      | { ok: true; freedTokens: number; beforeTokens: number; afterTokens: number }
+      | { ok: false; reason: 'running' | 'empty' | 'failed' }
+    >,
+
     // 确认工具调用（使用 ptyId）
     confirm: (params: {
       ptyId: string

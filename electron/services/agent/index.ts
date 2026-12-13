@@ -1082,6 +1082,27 @@ export class AgentService {
       callbacks: params.callbacks
     })
   }
+
+  /** 用户点名的原地接力（压缩五期·第二步）：与 compactContext 同一条链。 */
+  async relayContext(params: {
+    agentKey: string
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+    hint?: string
+    callbacks?: AgentCallbacks
+  }): Promise<CompactContextResult> {
+    const agent = this.getOrCreateAgent(params.agentKey)
+    return agent.relayContext({
+      sessionId: params.sessionId,
+      sessionStartTime: params.sessionStartTime,
+      terminalType: params.terminalType,
+      sshHost: params.sshHost,
+      hint: params.hint,
+      callbacks: params.callbacks
+    })
+  }
     
   /**
    * 确认工具调用

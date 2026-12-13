@@ -130,6 +130,10 @@ const props = defineProps<{
     | { ok: true; freedTokens: number }
     | { ok: false; reason: 'running' | 'empty' | 'failed' }
   >
+  relayContext?: (hint?: string) => Promise<
+    | { ok: true; freedTokens: number }
+    | { ok: false; reason: 'running' | 'empty' | 'failed' }
+  >
   onGoalSlash?: (hint: string) => void | Promise<void>
   supportsGoal?: boolean
   goalAgentKey?: string
@@ -995,28 +999,32 @@ const completeSlash = (def: SlashCommandDef) => {
   nextTick(focusInput)
 }
 
-const applySlashResult = (result: { ok: true; freedTokens: number } | { ok: false; reason: string }) => {
+const applySlashResult = (
+  result: { ok: true; freedTokens: number } | { ok: false; reason: string },
+  kind: 'compact' | 'relay' = 'compact'
+) => {
   if (result.ok) return
-  if (result.reason === 'running') toast.warning(t('ai.slashCompactRunning', { shortcut: queueShortcut.value }))
-  else if (result.reason === 'failed') toast.error(t('ai.slashCompactFailed'))
-  else toast.info(t('ai.slashCompactEmpty'))
+  if (result.reason === 'running') toast.warning(t(kind === 'relay' ? 'ai.slashRelayRunning' : 'ai.slashCompactRunning', { shortcut: queueShortcut.value }))
+  else if (result.reason === 'failed') toast.error(t(kind === 'relay' ? 'ai.slashRelayFailed' : 'ai.slashCompactFailed'))
+  else toast.info(t(kind === 'relay' ? 'ai.slashRelayEmpty' : 'ai.slashCompactEmpty'))
 }
 
 const runSlashCommand = async (def: SlashCommandDef, hint?: string) => {
-  if (def.id !== 'compact') return
+  if (def.id !== 'compact' && def.id !== 'relay') return
   if (isCompacting.value) return
   inputText.value = ''
   void pickRandomPlaceholder()
-  if (!props.compactContext) {
-    applySlashResult({ ok: false, reason: 'empty' })
+  const action = def.id === 'relay' ? props.relayContext : props.compactContext
+  if (!action) {
+    applySlashResult({ ok: false, reason: 'empty' }, def.id)
     return
   }
   isCompacting.value = true
   nextTick(() => focusInput())
   try {
-    applySlashResult(await props.compactContext(hint))
+    applySlashResult(await action(hint), def.id)
   } catch {
-    applySlashResult({ ok: false, reason: 'failed' })
+    applySlashResult({ ok: false, reason: 'failed' }, def.id)
   } finally {
     isCompacting.value = false
   }
@@ -2090,7 +2098,7 @@ const handleSendClick = (event: MouseEvent) => {
       @mouseenter="slashSelectedIndex = index"
     >
       <span class="slash-hint-name">/{{ primarySlashName(cmd) }}</span>
-      <span class="slash-hint-desc">{{ t(cmd.id === 'goal' ? 'slash.goalDesc' : 'ai.slashCompactDesc') }}</span>
+      <span class="slash-hint-desc">{{ t(cmd.id === 'goal' ? 'slash.goalDesc' : cmd.id === 'relay' ? 'ai.slashRelayDesc' : 'ai.slashCompactDesc') }}</span>
       <span class="slash-hint-key">{{ t('ai.slashHintKey', { shortcut: decorateShortcut(sendShortcut, t('ai.hintSlashSend')) }) }}</span>
     </button>
   </div>

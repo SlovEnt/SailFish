@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useSlots, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, useSlots, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRandomPlaceholder } from '../composables/useRandomPlaceholder'
 import { X, Plus, Square, ArrowUp, Check, Mic, MicOff, Loader2, Volume2, Pencil, CornerDownLeft, GripVertical, Sparkles, RotateCcw, Search } from 'lucide-vue-next'
@@ -99,7 +99,7 @@ const props = defineProps<{
   removeImage: (id: string) => void
   selectAttachment: () => void
   /** 微信式截图（框选后图片进待发送区）；不传则加号菜单不显示截图项 */
-  captureScreenshot?: () => void
+  captureScreenshot?: (options?: { hideMainWindow?: boolean }) => void
   removeUploadedDoc: (index: number) => void
   /** 按新顺序整体换掉已上传文件的先后（让文件顺序跟着胶囊在文字里的先后走） */
   reorderUploadedDocs?: (docs: ParsedDocument[]) => void
@@ -1139,9 +1139,21 @@ function onAddMenuAttach() {
   props.selectAttachment()
 }
 
+const openAppSettings = inject<((tab?: string, section?: string) => void) | null>('openAppSettings', null)
+
 function onAddMenuScreenshot() {
   closeAddMenu()
   props.captureScreenshot?.()
+}
+
+function onAddMenuScreenshotHideWindow() {
+  closeAddMenu()
+  props.captureScreenshot?.({ hideMainWindow: true })
+}
+
+function onAddMenuScreenshotSettings() {
+  closeAddMenu()
+  openAppSettings?.('shortcuts')
 }
 
 function onAddMenuSkill() {
@@ -2486,6 +2498,8 @@ const handleSendClick = (event: MouseEvent) => {
         @close="closeAddMenu"
         @attach="onAddMenuAttach"
         @screenshot="onAddMenuScreenshot"
+        @screenshot-hide-window="onAddMenuScreenshotHideWindow"
+        @screenshot-settings="onAddMenuScreenshotSettings"
         @skill="onAddMenuSkill"
       />
 

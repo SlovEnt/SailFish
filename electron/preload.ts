@@ -827,6 +827,29 @@ const electronAPI = {
     setInspectionRuns: (runs: InspectionRun[]) =>
       ipcRenderer.invoke('config:setInspectionRuns', runs),
 
+    // 一键巡检包：发现/装载/版本校验/导入/导出/注册管理（结果为 success 信封，
+    // 失败时 code/error/issues 结构化返回，issues 为包清单校验问题全量）
+    inspectionPack: {
+      discover: (query: import('./services/inspection-pack/inspection-pack').DiscoveryQuery) =>
+        ipcRenderer.invoke('inspectionPack:discover', query),
+      loadPackage: (name: string) => ipcRenderer.invoke('inspectionPack:loadPackage', name),
+      checkVersionSync: (name: string) =>
+        ipcRenderer.invoke('inspectionPack:checkVersionSync', name),
+      importPackage: (
+        sourceDir: string,
+        options?: import('./services/inspection-pack/inspection-pack.service').ImportPackageOptions
+      ) => ipcRenderer.invoke('inspectionPack:importPackage', sourceDir, options),
+      exportPackage: (
+        name: string,
+        destDir: string,
+        options?: { format?: 'directory' | 'zip' }
+      ) => ipcRenderer.invoke('inspectionPack:exportPackage', name, destDir, options),
+      listRegistrations: () => ipcRenderer.invoke('inspectionPack:listRegistrations'),
+      setRegistrationEnabled: (name: string, enabled: boolean) =>
+        ipcRenderer.invoke('inspectionPack:setRegistrationEnabled', name, enabled),
+      unregister: (name: string) => ipcRenderer.invoke('inspectionPack:unregister', name)
+    },
+
     // 会话分组
     getSessionGroups: () => ipcRenderer.invoke('config:getSessionGroups') as Promise<SessionGroup[]>,
     setSessionGroups: (groups: SessionGroup[]) =>

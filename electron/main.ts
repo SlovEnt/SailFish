@@ -392,6 +392,8 @@ fixShellEnvAsync()
 import { AiService, resolveAiProfile } from './services/ai.service'
 import { resolveRequestBudget } from './services/ai-request-budget'
 import { ConfigService, McpServerConfig, setConfigServiceInstance, DEFAULT_KEYBOARD_SHORTCUTS, type KeyboardShortcuts } from './services/config.service'
+import { InspectionPackService, InspectionPackError } from './services/inspection-pack/inspection-pack.service'
+import type { ValidationIssue } from './services/inspection-pack/inspection-pack'
 import { initLogging, setLogLevel as setBackendLogLevel, getLogDir, createLogger } from './utils/logger'
 import { serializeAgentStepForIpc } from './utils/agent-step-ipc'
 import { toSafeErrorMessage } from './utils/safe-error-message'
@@ -599,6 +601,17 @@ let quitTerminalCountHandled = false
 
 const configService = new ConfigService()
 setConfigServiceInstance(configService)
+
+// 一键巡检包服务：注册目录与源路径经 ConfigService 配置——
+// 键 inspectionPackagesRoot（缺省 <userData>/inspection-packs/）、
+// 键 inspectionSourceRoot（缺省未配置，版本校验即 source-unreachable「未能确认最新」）。
+const inspectionPackService = new InspectionPackService({
+  packagesRoot:
+    (configService.get('inspectionPackagesRoot' as any) as string | undefined) ||
+    path.join(app.getPath('userData'), 'inspection-packs'),
+  sourceRoot:
+    (configService.get('inspectionSourceRoot' as any) as string | undefined) || undefined
+})
 
 function readUiZoomFactor(): number {
   return clampUiZoomFactor(configService.get('uiZoomFactor'))
@@ -3536,6 +3549,59 @@ ipcMain.handle('config:getSshSessions', async () => {
 
 ipcMain.handle('config:setSshSessions', async (_event, sessions) => {
   configService.setSshSessions(sessions)
+})
+
+// 一键巡检包（发现/装载/版本校验/导入/导出/注册管理）
+// 失败统一走 { success:false, code, error, issues? } 信封：InspectionPackError 的
+// 结构化校验问题（issues）必须原样到 UI 层，invoke 抛错会丢字段，故不抛。
+type InspectionPackIpcResult<T> =
+  | { success: true; data: T }
+  | { success: false; code: string; error: string; issues?: ValidationIssue[] }
+
+async function runInspectionPack<T>(fn: () => Promise<T>): Promise<InspectionPackIpcResult<T>> {
+  try {
+    return { success: true, data: await fn() }
+  } catch (err) {
+    if (err instanceof InspectionPackError)
+      return { success: false, code: err.code, error: err.message, issues: err.issues }
+    return {
+      success: false,
+      code: 'internal-error',
+      error: err instanceof Error ? err.message : String(err)
+    }
+  }
+}
+
+ipcMain.handle('inspectionPack:discover', async (_event, query) => {
+  return runInspectionPack(() => inspectionPackService.discover(query ?? {}))
+})
+
+ipcMain.handle('inspectionPack:loadPackage', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.loadPackage(name))
+})
+
+ipcMain.handle('inspectionPack:checkVersionSync', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.checkVersionSync(name))
+})
+
+ipcMain.handle('inspectionPack:importPackage', async (_event, sourceDir: string, options?) => {
+  return runInspectionPack(() => inspectionPackService.importPackage(sourceDir, options))
+})
+
+ipcMain.handle('inspectionPack:exportPackage', async (_event, name: string, destDir: string, options?) => {
+  return runInspectionPack(() => inspectionPackService.exportPackage(name, destDir, options))
+})
+
+ipcMain.handle('inspectionPack:listRegistrations', async () => {
+  return runInspectionPack(() => inspectionPackService.listRegistrations())
+})
+
+ipcMain.handle('inspectionPack:setRegistrationEnabled', async (_event, name: string, enabled: boolean) => {
+  return runInspectionPack(() => inspectionPackService.setRegistrationEnabled(name, enabled))
+})
+
+ipcMain.handle('inspectionPack:unregister', async (_event, name: string) => {
+  return runInspectionPack(() => inspectionPackService.unregister(name))
 })
 
 // 巡检模板与轮次快照

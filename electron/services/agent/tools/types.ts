@@ -147,6 +147,11 @@ export interface ToolExecutorConfig {
   // 上下文管理（context 压缩 / recall 取回归档）
   /** 和人按压缩同一套交接。hint 是要重点留下的补充，不是交接正文。 */
   compressCurrentContext?: (hint?: string) => Promise<CompressResult | null>
+  /**
+   * 原地接力排队（压缩五期·第二步，context 工具的 relay 动作）：只登记，
+   * 本回合收口落盘后、下一回合组装上下文前才真正执行。返回是否排上队。
+   */
+  requestContextRelay?: (hint?: string) => boolean
   getCompressedArchives?: () => Array<{ id: string; summary: string; messageCount: number; timestamp: number }>
   getCompressedArchive?: (archiveId: string) => import('../../ai.service').AiMessage[] | null
   // 钉死区（压缩五期，context 工具的 pin / unpin / pins 动作）

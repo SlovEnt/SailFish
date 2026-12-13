@@ -6,7 +6,7 @@ import { t } from '../i18n'
 import type { ToolExecutorConfig, ToolResult } from './types'
 import type { CompressionLevel } from '../context-builder'
 import type { AgentStep } from '@shared/types'
-import type { CompressResult } from '../context-window'
+import type { CompressResult, RelayResult } from '../context-window'
 import { MAX_PINNED_TOKENS } from '../pinned-facts'
 
 type CompactStepSink = {
@@ -30,6 +30,15 @@ function compressLineForUser(result: CompressResult): string {
 function compressLineForModel(result: CompressResult): string {
   return t('context_tool.compress_success', {
     ...compressCounts(result),
+    archiveId: result.archiveId,
+  })
+}
+
+function relayLineForUser(result: RelayResult): string {
+  return t('context_tool.relay_done', {
+    before: result.beforeTokens.toLocaleString(),
+    after: result.afterTokens.toLocaleString(),
+    freed: result.freedTokens.toLocaleString(),
     archiveId: result.archiveId,
   })
 }
@@ -167,17 +176,143 @@ export function failUserCompactTurn(
   return result
 }
 
-export function resolveContextAction(args: Record<string, unknown>): 'check' | 'compress' | 'pin' | 'unpin' | 'pins' | string {
+// ==================== 用户点名原地接力（压缩五期·第二步） ====================
+// 与点名压缩同一套回合形态（user_task + thinking + tool_call/tool_result +
+// final_result），文案与工具名换成接力自己的，让滚动记录里一眼分得清。
+
+export function userRelayRequest(hint?: string): string {
+  const title = t('agent.relay_tool_step')
+  const extra = hint?.trim()
+  return extra ? `${title}：${extra}` : title
+}
+
+export function beginUserRelayTurn(sink: CompactStepSink, hint?: string): {
+  userTaskId: string
+  userRequest: string
+  thinkingId: string
+  toolStepId: string
+} {
+  const userRequest = userRelayRequest(hint)
+  const userTask = sink.addStep({
+    type: 'user_task',
+    content: userRequest
+  })
+  const ids = beginUserRelaySteps(sink, hint)
+  return { userTaskId: userTask.id, userRequest, ...ids }
+}
+
+export function cancelUserRelayTurn(
+  sink: CompactStepSink,
+  ids: { userTaskId: string; thinkingId: string; toolStepId: string }
+): void {
+  sink.removeStep(ids.thinkingId)
+  sink.removeStep(ids.toolStepId)
+  sink.removeStep(ids.userTaskId)
+}
+
+export function beginUserRelaySteps(sink: CompactStepSink, hint?: string): {
+  thinkingId: string
+  toolStepId: string
+} {
+  const thinking = sink.addStep({
+    type: 'thinking',
+    content: t('agent.relay_in_progress'),
+    isStreaming: true
+  })
+  const toolCallId = `relay_tool_${Date.now()}`
+  const tool = sink.addStep({
+    id: toolCallId,
+    type: 'tool_call',
+    content: t('agent.relay_tool_step'),
+    toolName: 'relay_context',
+    toolCallId,
+    toolArgs: hint ? { user_hint: hint } : {},
+    riskLevel: 'safe'
+  })
+  return { thinkingId: thinking.id, toolStepId: tool.id }
+}
+
+export function finishUserRelaySteps(
+  sink: CompactStepSink,
+  ids: { thinkingId: string; toolStepId: string },
+  result: RelayResult
+): void {
+  sink.removeStep(ids.thinkingId)
+  const shown = relayLineForUser(result)
+  sink.updateStep(ids.toolStepId, {
+    success: true,
+    toolResult: shown
+  })
+  sink.addStep({
+    type: 'tool_result',
+    content: shown,
+    toolName: 'relay_context',
+    toolCallId: ids.toolStepId,
+    toolResult: shown,
+    success: true
+  })
+}
+
+export function failUserRelaySteps(
+  sink: CompactStepSink,
+  ids: { thinkingId: string; toolStepId: string },
+  message: string
+): void {
+  sink.removeStep(ids.thinkingId)
+  sink.updateStep(ids.toolStepId, {
+    success: false,
+    toolResult: message
+  })
+  sink.addStep({
+    type: 'tool_result',
+    content: message,
+    toolName: 'relay_context',
+    toolCallId: ids.toolStepId,
+    toolResult: message,
+    success: false
+  })
+}
+
+export function finishUserRelayTurn(
+  sink: CompactStepSink,
+  ids: { thinkingId: string; toolStepId: string },
+  result: RelayResult
+): string {
+  finishUserRelaySteps(sink, ids, result)
+  const shown = relayLineForUser(result)
+  sink.addStep({
+    type: 'final_result',
+    content: shown
+  })
+  return shown
+}
+
+export function failUserRelayTurn(
+  sink: CompactStepSink,
+  ids: { thinkingId: string; toolStepId: string },
+  message: string
+): string {
+  failUserRelaySteps(sink, ids, message)
+  const result = `❌ ${message}`
+  sink.addStep({
+    type: 'final_result',
+    content: result
+  })
+  return result
+}
+
+export function resolveContextAction(args: Record<string, unknown>): 'check' | 'compress' | 'relay' | 'pin' | 'unpin' | 'pins' | string {
   const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : ''
   const summary = typeof args.summary === 'string' ? args.summary.trim() : ''
   if (action === 'compress' || (action === '' && summary)) return 'compress'
   if (action === 'check' || action === '') return 'check'
+  if (action === 'relay') return 'relay'
   if (action === 'pin' || action === 'unpin' || action === 'pins') return action
   return action
 }
 
 /**
- * context：查看用量、压缩当前对话，或管理钉死区（pin / unpin / pins）。
+ * context：查看用量、压缩当前对话、排队原地接力，或管理钉死区（pin / unpin / pins）。
  * check 只报数，不附带「该压缩了」「还很宽裕」之类的判断——怎么应对由模型自己定。
  */
 export async function dispatchContext(
@@ -186,6 +321,7 @@ export async function dispatchContext(
 ): Promise<ToolResult> {
   const resolved = resolveContextAction(args)
   if (resolved === 'compress') return compressContext(args, executor)
+  if (resolved === 'relay') return queueContextRelay(args, executor)
   if (resolved === 'check') {
     return checkContext(executor)
   }
@@ -303,6 +439,48 @@ export async function compressContext(
     toolResult: shown
   })
 
+  return { success: true, output }
+}
+
+/**
+ * relay：排队原地接力（压缩五期·第二步）。只登记、不当场执行——接力要在
+ * 干净节点换上下文，正在跑的这一回合先收口落盘，下一回合组装上下文前
+ * 才换入（Agent 侧 finalizeRun 转存、executeLoop 校验换入）。工具返回把
+ * 这个时序如实告诉模型：本回合先收尾，不要再开长操作。
+ * summary 与 compress 同口径：只是交接单要重点留下的补充，不是正文。
+ */
+export function queueContextRelay(
+  args: Record<string, unknown>,
+  executor: ToolExecutorConfig
+): ToolResult {
+  const hint = typeof args.summary === 'string' ? args.summary.trim() : ''
+
+  executor.addStep({
+    type: 'tool_call',
+    content: t('context_tool.relay_step'),
+    toolName: 'context',
+    toolArgs: args,
+    riskLevel: 'safe'
+  })
+
+  if (!executor.requestContextRelay || !executor.requestContextRelay(hint || undefined)) {
+    const error = t('context_tool.relay_unavailable')
+    executor.addStep({
+      type: 'tool_result',
+      content: error,
+      toolName: 'context',
+      toolResult: error
+    })
+    return { success: false, output: '', error }
+  }
+
+  const output = t('context_tool.relay_queued')
+  executor.addStep({
+    type: 'tool_result',
+    content: output,
+    toolName: 'context',
+    toolResult: output
+  })
   return { success: true, output }
 }
 

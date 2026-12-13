@@ -46,10 +46,10 @@ import { DEFAULT_AGENT_CONFIG } from './types'
 import { TaskMemoryStore } from './task-memory'
 import { Conversation, conversationPolicy } from '../conversation'
 import { broadcastConversationTitle, generateConversationTitle, shouldRefreshConversationTitle } from '../conversation/title-generator'
-import { ContextWindowManager, peelOpenToolTurn, backgroundSnapshotMatches, type BackgroundCompactionPlan } from './context-window'
+import { ContextWindowManager, peelOpenToolTurn, backgroundSnapshotMatches, type BackgroundCompactionPlan, type RelayResult } from './context-window'
 import { slimConversationForSummary } from './summary-copy'
 import { ageToolOutputsForRequest } from './tool-output-aging'
-import { beginUserCompactTurn, cancelUserCompactTurn, failUserCompactTurn, finishUserCompactTurn } from './tools/context'
+import { beginUserCompactTurn, cancelUserCompactTurn, failUserCompactTurn, finishUserCompactTurn, beginUserRelayTurn, cancelUserRelayTurn, failUserRelayTurn, finishUserRelayTurn } from './tools/context'
 import { resolveBudgetProfileId, shouldSkipCachePathForVision } from './vision-routing'
 import { resolveCompactionProfileId } from './compaction-routing'
 import {
@@ -462,6 +462,13 @@ export abstract class Agent {
     snapshotMessages: AiMessage[]
     summary: string
   }
+
+  /**
+   * 排队中的原地接力（压缩五期·第二步）：回合内经 context 工具 relay 动作
+   * 登记，finalizeRun 在 commitRun 落盘之后连同当时的 cache 前缀快照转存
+   * 到这里；下一回合 executeLoop 组装上下文前校验换入，前缀对不上作废留痕。
+   */
+  private _pendingContextRelay?: { hint?: string; snapshotMessages: AiMessage[] }
 
   /** 用量是否已到高水位：委托给 ContextWindowManager（≥85% 后不回退）。
    *  SailFish.getAvailableTools 用它决定要不要带上按水位才出现的附属能力。 */
@@ -1455,6 +1462,124 @@ export abstract class Agent {
     }
   }
 
+  /**
+   * 用户点名的原地接力（压缩五期·第二步）：与 compactContext 同一套独立回合
+   * 形态——有回合在跑时直接拒绝（先等收口），不与正在跑的回合抢历史。
+   * 接力把当前对话整体归档、原地换成接力消息；滚动记录（transcript）不动，
+   * 用户往上翻仍能看到接力前的全部对话。
+   */
+  async relayContext(opts: {
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+    hint?: string
+    callbacks?: AgentCallbacks
+  }): Promise<CompactContextResult> {
+    if (this.isRunning()) return { ok: false, reason: 'running' }
+
+    this.ensureConversationForCompact(opts)
+    const conv = this._conversation
+    if (!conv) return { ok: false, reason: 'empty' }
+
+    const prefix = conv.getCachePrefix()
+    const source = prefix?.length ? prefix : [...conv.messages]
+    if (source.length === 0) return { ok: false, reason: 'empty' }
+
+    const hint = opts.hint?.trim()
+    const run: AgentRun = {
+      id: `relay_${Date.now()}`,
+      originalUserRequest: '',
+      messages: source.map(m => ({ ...m })),
+      steps: [],
+      isRunning: true,
+      aborted: false,
+      pendingUserMessages: [],
+      config: { ...DEFAULT_AGENT_CONFIG },
+      context: {
+        terminalOutput: [],
+        systemInfo: { os: '', shell: '' },
+        terminalType: opts.terminalType,
+        sshHost: opts.sshHost,
+        sessionId: conv.id,
+        sessionStartTime: conv.createdAt
+      },
+      realtimeOutputBuffer: [],
+      executionPhase: 'idle',
+      taskMessageLog: []
+    }
+
+    this.seedCompressedArchives(run)
+    if (!this._contextWindow.canHandoff(run)) return { ok: false, reason: 'empty' }
+
+    const previousCallbacks = this.callbacks
+    if (opts.callbacks) this.callbacks = opts.callbacks
+    this.currentRun = run
+
+    const sink = {
+      addStep: (step: Partial<AgentStep>) => this.addStep(step),
+      updateStep: (stepId: string, updates: Partial<AgentStep>) => this.updateStep(stepId, updates),
+      removeStep: (stepId: string) => this.removeStep(stepId)
+    }
+    const relayTurn = beginUserRelayTurn(sink, hint || undefined)
+    run.originalUserRequest = relayTurn.userRequest
+
+    try {
+      const result = await this._contextWindow.relayContext(run, hint ? { userHint: hint } : undefined)
+      if (!result) {
+        cancelUserRelayTurn(sink, relayTurn)
+        return { ok: false, reason: 'empty' }
+      }
+
+      const output = finishUserRelayTurn(sink, relayTurn, result)
+      conv.setWorkingContext(run.messages)
+      conv.setCachePrefix(run.messages)
+      conv.adoptCompressedArchives(run.compressedArchives)
+      conv.commitTranscriptTurn({
+        runId: run.id,
+        userRequest: relayTurn.userRequest,
+        steps: run.steps,
+        taskStatus: 'success',
+        result: output
+      })
+      this.saveSessionToHistory()
+
+      const afterTokens = this._contextWindow.estimateCurrentPromptTokens(run.messages)
+      const bar: AgentContextBar = {
+        ...this._contextBar,
+        contextTokens: afterTokens
+      }
+      this.applyProfileFieldsToContextBar(bar)
+      this.setContextBar(bar)
+
+      log.info(`User relay: freed ${result.freedTokens} tokens (${result.beforeTokens} → ${result.afterTokens})`)
+      return {
+        ok: true,
+        freedTokens: result.freedTokens,
+        beforeTokens: result.beforeTokens,
+        afterTokens: result.afterTokens
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      const output = failUserRelayTurn(sink, relayTurn, message)
+      conv.adoptCompressedArchives(run.compressedArchives)
+      conv.commitTranscriptTurn({
+        runId: run.id,
+        userRequest: relayTurn.userRequest,
+        steps: run.steps,
+        taskStatus: 'failed',
+        result: output
+      })
+      this.saveSessionToHistory()
+      log.error('User relay failed:', err)
+      return { ok: false, reason: 'failed' }
+    } finally {
+      run.isRunning = false
+      this.currentRun = undefined
+      this.callbacks = previousCallbacks
+    }
+  }
+
   private ensureConversationForCompact(opts: {
     sessionId?: string
     sessionStartTime?: number
@@ -2023,6 +2148,8 @@ export abstract class Agent {
       this._bgRollingJob = undefined
     }
     this._bgRollingSummary = undefined
+    // 排队中的原地接力随会话一起作废：会话都没了，接力没有落点
+    this._pendingContextRelay = undefined
     // 先收尾：攒着没写的快照在 cleanupRun 里 flush；先清定时器会让最后一次快照丢掉
     if (this.currentRun) {
       this.cleanupRun(this.currentRun)
@@ -2584,6 +2711,20 @@ export abstract class Agent {
         log.warn('taskSupervisor 完成回流失败:', err)
       }
     }
+    // 原地接力排队转存（压缩五期·第二步）：本回合已收口落盘，把排队请求
+    // 连同此刻的 cache 前缀快照存到实例上，下一回合组装上下文前校验换入
+    if (run.pendingContextRelay) {
+      const prefix = this._conversation?.getCachePrefix()
+      if (prefix?.length) {
+        this._pendingContextRelay = {
+          ...(run.pendingContextRelay.hint ? { hint: run.pendingContextRelay.hint } : {}),
+          snapshotMessages: JSON.parse(JSON.stringify(prefix)) as AiMessage[]
+        }
+        log.info('In-place relay queued at turn end; it will be applied before the next turn assembles context')
+      }
+      run.pendingContextRelay = undefined
+    }
+
     // 回合结束：用量过阈值就把自动压缩转去后台（快照 + 会话外写小结），
     // 不占本回合的收尾，也不阻塞下一回合开工
     this.maybeStartBackgroundCompaction(run)
@@ -3131,6 +3272,8 @@ export abstract class Agent {
     void this.flushMemory()
     this.preRunUserMessages = []
     this._suppressSessionSeed = true
+    // 排队中的原地接力属于旧对话：新对话不继承，也不必为它留作废提示
+    this._pendingContextRelay = undefined
     // 置空会话聚合根（身份/transcript/cache/token 随之全部失效），并清空 Agent 持有的工作记忆。
     // 下一次 run 会以全新 session 重建会话。
     this._conversation = undefined
@@ -3164,6 +3307,8 @@ export abstract class Agent {
   startNewSession(): void {
     void this.flushMemory()
     this._suppressSessionSeed = true
+    // 排队中的原地接力属于旧对话：新对话不继承，也不必为它留作废提示
+    this._pendingContextRelay = undefined
     // 仅置空会话聚合根（下次 run 建新 session 记录）；**不**清 taskMemory——
     // 下次 run 创建新会话时注入同一个（保留的）store，维持「跨 session 记忆」语义。
     this._conversation = undefined
@@ -3973,6 +4118,11 @@ export abstract class Agent {
       this._unrecordedReply = null
     }
 
+    // 排队原地接力换入点（压缩五期·第二步）：上一回合收口时排的队，只在这里
+    // （本回合组装上下文、发出第一个请求之前）校验换入，回合中途不动历史。
+    // 先于后台压缩换入：接力是整体换新，换完旧历史的小结就没有意义了
+    await this.applyPendingContextRelay(run)
+
     // 后台压缩换入点：上一回合在会话外写好的小结，只在这里（本回合组装上下文
     // 发出第一个请求之前）校验换入，回合中途不动历史
     this.applyPendingBackgroundCompaction(run)
@@ -4507,8 +4657,8 @@ export abstract class Agent {
       incremental?: { previousSummary: string; archiveId: string; source?: 'archive' | 'rolling' }
       /** 增量时记忆刷新仍要吃完整对话原文，不许只喂新增段把长期记忆喂瘦 */
       memoryConversation?: AiMessage[]
-      /** 结构化摘要（压缩四期）：改用固定四段的提示词 */
-      format?: 'structured'
+      /** 结构化摘要（压缩四期）：改用固定四段的提示词；原地接力（五期第二步）：'relay' 改用交接单提示词 */
+      format?: 'structured' | 'relay'
     }
   ): Promise<string | null> {
     const original = (opts.memoryConversation ?? opts.conversation).slice()
@@ -4542,7 +4692,7 @@ export abstract class Agent {
       archiveRange?: { fromIndex: number; toIndex: number }
       incremental?: { previousSummary: string; archiveId: string; source?: 'archive' | 'rolling' }
       memoryConversation?: AiMessage[]
-      format?: 'structured'
+      format?: 'structured' | 'relay'
     }
   ): Promise<string | null> {
     if (opts.conversation.length === 0) return null
@@ -4556,13 +4706,15 @@ export abstract class Agent {
       const after = sentConversation.reduce((n, m) => n + (m.content?.length ?? 0), 0)
       log.info(`Compaction summary copy slimmed: ${before} → ${after} chars`)
     }
-    const promptKey = opts.format === 'structured'
-      ? opts.incremental
-        ? 'agent.compress_summary_incremental_structured_prompt'
-        : 'agent.compress_summary_structured_prompt'
-      : opts.incremental
-        ? 'agent.compress_summary_incremental_prompt'
-        : 'agent.compress_summary_prompt'
+    const promptKey = opts.format === 'relay'
+      ? 'agent.compress_relay_prompt'
+      : opts.format === 'structured'
+        ? opts.incremental
+          ? 'agent.compress_summary_incremental_structured_prompt'
+          : 'agent.compress_summary_structured_prompt'
+        : opts.incremental
+          ? 'agent.compress_summary_incremental_prompt'
+          : 'agent.compress_summary_prompt'
     return this.askCompactionText(
       sentConversation,
       (chars) =>
@@ -4570,7 +4722,7 @@ export abstract class Agent {
           t(promptKey, { budget: chars, keepRecent: opts.keepRecent }),
           opts.userHint?.trim() ? t('agent.compress_summary_user_hint', { hint: opts.userHint.trim() }) : ''
         ].filter(Boolean).join('\n\n'),
-      'Compaction summary'
+      opts.format === 'relay' ? 'Relay handover' : 'Compaction summary'
     )
   }
 
@@ -6686,6 +6838,13 @@ export abstract class Agent {
           }
         }
       },
+      // 原地接力排队（压缩五期·第二步）：只登记，本回合收口落盘后才执行——
+      // 接力不在回合中途换历史，纪律见 finalizeRun / applyPendingContextRelay
+      requestContextRelay: (hint?: string) => {
+        const trimmed = hint?.trim()
+        run.pendingContextRelay = trimmed ? { hint: trimmed } : {}
+        return true
+      },
       getCompressedArchives: () => {
         const archives = run.compressedArchives?.length
           ? run.compressedArchives
@@ -7563,6 +7722,11 @@ export abstract class Agent {
       log.info('Background compaction skipped: a job is already in flight for this session')
       return
     }
+    if (this._pendingContextRelay) {
+      // 下一回合开工前要整体换新上下文，给即将被替换的历史写小结是白费
+      log.info('Background compaction skipped: an in-place relay is queued for the next turn')
+      return
+    }
     const prefix = this._conversation?.getCachePrefix()
     if (!prefix?.length) return
     // 触发判定与计划都对着 cache 前缀算：它就是下一回合的实际历史
@@ -7604,6 +7768,49 @@ export abstract class Agent {
         log.warn(`Background compaction failed: ${err instanceof Error ? err.message : err}`)
       }
     })()
+  }
+
+  /**
+   * 排队原地接力的换入（压缩五期·第二步）：下一回合组装上下文之前调用。
+   * 先校验当前历史仍以排队时的快照为前缀——对不上说明历史被别的路径改过，
+   * 基于旧历史的接力作废并留一条可见痕，绝不拿旧交接单盖新历史。
+   * 换入成功后同样留一条可见标记（接力点在滚动记录里找得到），并按检查点
+   * 路径落盘，重开的会话直接从接力后的上下文接着。
+   */
+  private async applyPendingContextRelay(run: AgentRun): Promise<void> {
+    const pending = this._pendingContextRelay
+    if (!pending) return
+    this._pendingContextRelay = undefined
+    if (!backgroundSnapshotMatches(run.messages, pending.snapshotMessages)) {
+      log.info(
+        `Queued in-place relay discarded: history prefix changed since it was queued ` +
+        `(snapshot ${pending.snapshotMessages.length} messages, current ${run.messages.length})`
+      )
+      this.appendGoalNotice(t('agent.relay_discarded_notice'))
+      return
+    }
+    let result: RelayResult | null = null
+    try {
+      result = await this._contextWindow.relayContext(run, {
+        coverToIndex: pending.snapshotMessages.length,
+        ...(pending.hint ? { userHint: pending.hint } : {})
+      })
+    } catch (err) {
+      log.warn(`Queued in-place relay failed: ${err instanceof Error ? err.message : err}`)
+      return
+    }
+    if (!result) return
+    // 历史已整体换新：后台压缩/滚动预摘要攒的都是旧历史的产物，一并作废
+    if (this._bgCompactionJob) this._bgCompactionJob.cancelled = true
+    this._bgCompactionJob = undefined
+    this._bgRollingSummary = undefined
+    this._conversation?.setWorkingContext(run.messages)
+    this._conversation?.adoptCompressedArchives(run.compressedArchives)
+    this.saveCheckpoint(run)
+    this.appendGoalNotice(t('agent.relay_applied_notice', {
+      archiveId: result.archiveId,
+      pins: String((run.pinnedFacts ?? []).length)
+    }))
   }
 
   /**

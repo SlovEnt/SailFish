@@ -224,6 +224,8 @@ const translations = {
 ## 关键原文
 数字、IP、路径、命令、金额、日期、人名与决定原文等容易记错的信息，逐字抄录原文，不改写、不换算、不简写。
 
+另有一段可选段，标题「## 历史大意」：只有当内容明显是较早的事情、细节已经不重要时才用，一件事一句话，只留发生过什么；不用时整段省略、不要写「无」。
+
 这份小结一次最多输出 {budget} 字，到上限处输出会停下。这一步只写小结，不执行任何操作，因此直接输出正文即可。`,
     'agent.compress_summary_incremental_structured_prompt': `这段对话之前已经处理过一次：对话开头是上次留下的交接小结，后面是那次小结之后新增的对话过程。现在这批新增过程也要归档，由你写的一份合并小结替代。
 
@@ -235,7 +237,7 @@ const translations = {
 
 原文不会丢失，可用 recall(archive_id) 取回，但每次取回要花一次工具调用。
 
-把上次小结与新增过程合并成一份完整小结：上次小结中仍然有效的内容沿用，已被新增进展取代的过时内容以新增过程为准。上次小结若是旧格式（没有分段），按内容归入下面四段。
+把上次小结与新增过程合并成一份完整小结：上次小结中仍然有效的内容沿用，已被新增进展取代的过时内容以新增过程为准。上次小结若是旧格式（没有分段），按内容归入下面四段。上次小结里较早的内容，若细节已经不重要，精简成一句话移入「历史大意」段，不要在细段里逐字沿用；上次小结已有的「历史大意」沿用，可继续合并精简。
 
 合并小结按下面四段写，段标题原样使用，每段没有内容时写「无」：
 ## 已定事项
@@ -246,6 +248,8 @@ const translations = {
 还没做完、还没结论、答应了要跟进的事，逐条列出。
 ## 关键原文
 数字、IP、路径、命令、金额、日期、人名与决定原文等容易记错的信息，逐字抄录原文，不改写、不换算、不简写。
+
+另有一段可选段，标题「## 历史大意」：较早事情的一句话大意，一件事一行；没有可降精的旧内容时整段省略、不要写「无」。
 
 这份小结一次最多输出 {budget} 字，到上限处输出会停下。这一步只写小结，不执行任何操作，因此直接输出正文即可。`,
     'agent.compress_summary_previous_rolling': `[此前已在后台预先整理的小结（尚未正式归档）]\n\n{summary}`,
@@ -274,7 +278,7 @@ const translations = {
 
 原文不会丢失，可用 recall(archive_id) 取回，但每次取回要花一次工具调用。
 
-合并小结按下面四段写，段标题原样使用，每段没有内容时写「无」；同一件事在多块里出现的，以时间靠后的说法为准：
+合并小结按下面四段写，段标题原样使用，每段没有内容时写「无」；同一件事在多块里出现的，以时间靠后的说法为准；较早分块的内容若细节已经不重要，精简成一句话放入「历史大意」段（一件事一行，没有时整段省略、不要写「无」）：
 ## 已定事项
 已经确定下来的决定、约定与口径。
 ## 关键事实
@@ -290,7 +294,7 @@ const translations = {
 请把小结与原文对照，只输出补丁，不输出其他内容。补丁分两部分：
 
 ## 补漏项
-原文里有、小结里缺失的内容，按它该归入的段分组列出（段名用小结里的段标题：已定事项 / 关键事实 / 未完成事项 / 关键原文），每条一行、以「- 」开头。重点看三处：已定下来的事有没有漏、还没做完的事有没有漏、数字/IP/路径/命令/金额/日期这类信息有没有漏。
+原文里有、小结里缺失的内容，按它该归入的段分组列出（段名用小结里的段标题：已定事项 / 关键事实 / 未完成事项 / 关键原文 / 历史大意），每条一行、以「- 」开头。重点看三处：已定下来的事有没有漏、还没做完的事有没有漏、数字/IP/路径/命令/金额/日期这类信息有没有漏。「历史大意」段是刻意精简过的早期内容：它里面出现过的信息算已经在小结里，不要把其中已精简掉的细节再按原文补回其他段。
 ## 纠正
 小结里与原文对不上的数值或事实，每条一行、以「- 」开头，按这个格式写：「原文里的写法」→「小结里的写法」。
 
@@ -303,10 +307,25 @@ const translations = {
     'agent.compress_catalog_heading': '【压缩归档目录——更早的原文按编号取回：recall(archive_id)】',
     'agent.compress_catalog_messages': '{count} 条原文',
     'agent.compress_catalog_older': '另有 {count} 份更早归档，仅列编号：{ids}',
-    'agent.context_compress_stalled_notice': '自动压缩已停止：刚才一次压缩几乎没有释放出空间，系统已停手、不再自动压缩。继续对话可能在后续某一步因上下文超限而中断。如果这场对话还要继续很久，建议开一场新对话接着做——重要的结论先让我写进小结或钉死。',
+    'agent.context_compress_stalled_notice': '自动压缩已停止：刚才一次压缩几乎没有释放出空间，系统已停手、不再自动压缩。继续对话可能在后续某一步因上下文超限而中断。如果这场对话还要继续很久，可以让我在原地接力（同一个窗口里把上下文换成一份交接单，滚动记录不丢），或者开一场新对话接着做——重要的结论先让我写进小结或钉死。',
     'agent.compress_previous_summary_label': '[上次小结]',
     'agent.compress_chunk_label': '[第 {index} 块]',
     'agent.compress_summary_label': '[小结]',
+    'agent.compress_relay_prompt': `这场对话的上下文即将整体换新：同一个窗口里，旧上下文会被归档，换成你写的这份交接单，再加上系统钉死的事实与归档目录。接手者还是你，但之后只看得到这份交接单、钉死事实和归档目录，细节要按归档编号用 recall 取回。
+
+交接单按下面四段写，段标题原样使用，每段没有内容时写「无」：
+## 当前任务目标
+用户要达成的事、做到什么程度算完成、明确的边界与禁区。
+## 已完成
+已经做完并确认无误的步骤与结论，写到不用重做的粒度。
+## 未完成步骤
+还没做的事，逐条列出、写到能照着直接执行的粒度：对象、位置、关键参数、下一步动作。进行到一半的，写清停在哪一步。
+## 关键现场值
+继续干活必须知道的现场值：编号、地址、路径、命令、数量、状态、时间点等，逐字抄录原文，不改写、不换算、不简写。
+
+这份交接单一次最多输出 {budget} 字，到上限处输出会停下。这一步只写交接单，不执行任何操作，因此直接输出正文即可。`,
+    'agent.relay_applied_notice': '已按排队请求完成原地接力：接力前的对话已归档为 {archiveId}，新上下文以交接单起步（钉死事实 {pins} 条，归档目录随接力消息附带，老原文可用 recall(archive_id) 取回）。',
+    'agent.relay_discarded_notice': '先前排队的原地接力已作废，没有执行：排队之后对话历史又发生了变化，基于旧历史的交接单与当前历史对不上。',
     'agent.companion_pick_prompt': `用户在联络对话里点了某一段的「从这里创建任务」，要把它开成一个新任务。
 新任务是一场全新的对话：它只知道被选中带进去的各段（每段含完整过程），其余聊过的事它都不知道。漏选相关的段，它就缺少做这件事需要的前文；多选无关的段，它就背着用不上的内容。第 {anchor} 段一定会带上，它之后的对话不会带进去。
 侧栏用一个短标题认出这场新任务（不超过 20 个汉字或等价长度）。这个标题只根据将被带进去的各段来起。
@@ -321,6 +340,8 @@ const translations = {
     'agent.companion_pick_line_result': '{n}. [{time}] 用户：{user} → 结果：{result}',
     'agent.compact_in_progress': '正在压缩上下文',
     'agent.compact_tool_step': '压缩上下文',
+    'agent.relay_in_progress': '正在原地接力',
+    'agent.relay_tool_step': '原地接力',
     'agent.images_attached': '[系统：用户在本消息中附带了 {count} 张图片，图片已通过多模态格式发送给视觉模型，无需使用 read_file 读取。{paths}如果你确实看到了图像内容，请直接分析；如果你看到的是空白/无法理解的内容，请如实告知用户图片未送达，不要凭上下文猜测图片内容。]',
     'agent.images_attached_paths': '\n磁盘路径：{paths}\n要把图写入文档、另存或继续处理时，直接使用这些路径。\n',
     'agent.images_path_only': '[系统：用户附带了 {count} 张图片，未随消息送入。\n磁盘路径：{paths}]',
@@ -333,6 +354,10 @@ const translations = {
     // 上下文管理工具
     'context_tool.compress_success': '上下文已压缩。压缩前: ~{before} tokens, 压缩后: ~{after} tokens, 释放: ~{freed} tokens。归档 ID: {archiveId}（可通过 recall(archive_id) 找回原始内容）',
     'context_tool.compress_done': '上下文已压缩。压缩前: ~{before} tokens, 压缩后: ~{after} tokens, 释放: ~{freed} tokens。',
+    'context_tool.relay_step': '原地接力',
+    'context_tool.relay_done': '已原地接力。接力前: ~{before} tokens, 接力后: ~{after} tokens, 释放: ~{freed} tokens。接力前的对话已归档为 {archiveId}。',
+    'context_tool.relay_queued': '原地接力已排队，将在本回合收口落盘后、下一回合开始前执行：接力前的对话整体归档（编号续走），新上下文以交接单 + 钉死事实 + 归档目录起步，界面滚动记录不丢。本回合先把手头这步收尾，不要再开启新的长操作。',
+    'context_tool.relay_unavailable': '当前会话没有接通原地接力入口，这次没有排上队。',
     'context_tool.compress_nothing': '没有可压缩的内容（更早的对话和当前这一轮都已经很短）',
     'context_tool.pin_step': '钉死事实',
     'context_tool.unpin_step': '取消钉死',
@@ -348,7 +373,7 @@ const translations = {
     'context_tool.pins_empty': '当前钉死区是空的，没有任何事实被钉死。',
     'context_tool.pins_heading': '当前钉死事实（由系统逐字保留，穿过每次压缩）：',
     'context_tool.pins_item': '- [{id}] {text}',
-    'context_tool.unknown_action': '未知操作：{action}。可用 check（查看用量）、compress（压缩）、pin（钉死事实）、unpin（取消钉死）或 pins（查看钉死清单）。',
+    'context_tool.unknown_action': '未知操作：{action}。可用 check（查看用量）、compress（压缩）、relay（原地接力）、pin（钉死事实）、unpin（取消钉死）或 pins（查看钉死清单）。',
     'context_tool.unknown_step': '上下文',
     'context_tool.compress_step': '压缩上下文',
     'context_tool.check_step': '查询上下文用量',
@@ -2508,6 +2533,8 @@ Things not yet finished, not yet concluded, or promised for follow-up, one per l
 ## Verbatim facts
 Numbers, IPs, paths, commands, amounts, dates, names, and the exact wording of decisions — anything easy to get wrong — copied character for character, never paraphrased, converted, or shortened.
 
+One more optional section, headed "## Earlier history": use it only for clearly older material whose details no longer matter, one sentence per item, keeping only what happened. When you do not use it, omit the section entirely; do not write "None".
+
 This summary can be at most {budget} characters in one output; the output stops at that limit. This step only writes the summary and performs no action, so just output the text.`,
     'agent.compress_summary_incremental_structured_prompt': `This conversation has been compacted once before: it opens with the handoff summary left by that compaction, followed by the conversation that accumulated after it. That newer part is now being archived too, replaced by one merged summary that you write.
 
@@ -2519,7 +2546,7 @@ After archiving you will have:
 
 The originals are not lost: they can be retrieved with recall(archive_id), though each retrieval costs a tool call.
 
-Merge the previous summary and the new material into one complete summary: carry over what is still valid from the previous summary, and where the new material supersedes it, the new material wins. If the previous summary uses an older format (no sections), sort its content into the four sections below.
+Merge the previous summary and the new material into one complete summary: carry over what is still valid from the previous summary, and where the new material supersedes it, the new material wins. If the previous summary uses an older format (no sections), sort its content into the four sections below. Older content from the previous summary whose details no longer matter goes into the "Earlier history" section as one sentence per item instead of being carried over verbatim in the detailed sections; an existing "Earlier history" section carries over and may be merged down further.
 
 Write the merged summary in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it:
 ## Decided
@@ -2530,6 +2557,8 @@ Facts and conclusions you will need later and cannot infer from what is preserve
 Things not yet finished, not yet concluded, or promised for follow-up, one per line.
 ## Verbatim facts
 Numbers, IPs, paths, commands, amounts, dates, names, and the exact wording of decisions — anything easy to get wrong — copied character for character, never paraphrased, converted, or shortened.
+
+One more optional section, headed "## Earlier history": one-sentence gist lines for older material, one per line. When there is nothing to age down, omit the section entirely; do not write "None".
 
 This summary can be at most {budget} characters in one output; the output stops at that limit. This step only writes the summary and performs no action, so just output the text.`,
     'agent.compress_summary_previous_rolling': `[Summary prepared in the background earlier (not yet formally archived)]\n\n{summary}`,
@@ -2558,7 +2587,7 @@ After archiving, what you will still have:
 
 The originals are not lost: they can be retrieved with recall(archive_id), though each retrieval costs a tool call.
 
-Write the merged summary in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it. Where several blocks mention the same thing, the later block wins:
+Write the merged summary in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it. Where several blocks mention the same thing, the later block wins. Content from the earliest blocks whose details no longer matter goes into an "## Earlier history" section as one sentence per item (omit that section entirely when there is none):
 ## Decided
 Decisions, agreements, and conventions that have been settled.
 ## Key facts
@@ -2574,7 +2603,7 @@ This summary can be at most {budget} characters in one output; the output stops 
 Compare the summary against the source and output only a patch, nothing else. The patch has two parts:
 
 ## Additions
-Content present in the source but missing from the summary, grouped by the section it belongs to (use the summary's section headings: Decided / Key facts / Open items / Verbatim facts), one item per line starting with "- ". Check three places in particular: settled decisions that were dropped, unfinished items that were dropped, and values such as numbers, IPs, paths, commands, amounts, and dates that were dropped.
+Content present in the source but missing from the summary, grouped by the section it belongs to (use the summary's section headings: Decided / Key facts / Open items / Verbatim facts / Earlier history), one item per line starting with "- ". Check three places in particular: settled decisions that were dropped, unfinished items that were dropped, and values such as numbers, IPs, paths, commands, amounts, and dates that were dropped. The "Earlier history" section is deliberately condensed older material: anything that appears there counts as present in the summary — do not re-add its condensed-away details to other sections.
 ## Corrections
 Values or facts in the summary that do not match the source, one per line starting with "- ", in this format: "the source wording" → "the summary wording".
 
@@ -2587,10 +2616,25 @@ This step only outputs the patch and performs no action.`,
     'agent.compress_catalog_heading': '[Compressed archive catalog — retrieve earlier originals by ID: recall(archive_id)]',
     'agent.compress_catalog_messages': '{count} messages',
     'agent.compress_catalog_older': '{count} earlier archives, IDs only: {ids}',
-    'agent.context_compress_stalled_notice': 'Automatic compaction has stopped: the last compaction freed almost no space, so the system will not retry on its own. Continuing this conversation may hit a context-length error in a later step. If this conversation still has a long way to go, consider starting a new one — ask me to write the key conclusions into a summary or pin them first.',
+    'agent.context_compress_stalled_notice': 'Automatic compaction has stopped: the last compaction freed almost no space, so the system will not retry on its own. Continuing this conversation may hit a context-length error in a later step. If this conversation still has a long way to go, you can ask me to relay in place (swap the context for a handover note inside this same conversation — the scrollback stays), or start a new one — ask me to write the key conclusions into a summary or pin them first.',
     'agent.compress_previous_summary_label': '[Previous summary]',
     'agent.compress_chunk_label': '[Block {index}]',
     'agent.compress_summary_label': '[Summary]',
+    'agent.compress_relay_prompt': `This conversation's context is about to be replaced wholesale, inside the same window: the old context will be archived and swapped for the handover note you write here, plus the facts the system has pinned and the archive catalog. Whoever takes over is still you, but from then on you will only see this handover note, the pinned facts and the archive catalog; details come back through recall(archive_id).
+
+Write the handover note in the four sections below, using the section headings exactly as given; write "None" for a section with nothing in it:
+## Current goal
+What the user wants achieved, what counts as done, and the explicit boundaries and no-go areas.
+## Done
+Steps and conclusions already finished and verified, at a granularity that does not need redoing.
+## Pending steps
+What is not done yet, one item per line, at a granularity that can be executed as written: target, location, key parameters, next action. For anything stopped halfway, say exactly where it stopped.
+## Key values
+On-site values needed to continue: IDs, addresses, paths, commands, counts, states, timestamps — copied character for character, never paraphrased, converted, or shortened.
+
+The handover note can be at most {budget} characters in one output; the output stops at that limit. This step only writes the handover note and performs no action, so just output the text.`,
+    'agent.relay_applied_notice': 'Queued in-place relay completed: the pre-relay conversation is archived as {archiveId}, and the new context starts from the handover note (pinned facts: {pins}; the archive catalog rides along with the relay message; originals are retrievable via recall(archive_id)).',
+    'agent.relay_discarded_notice': 'The previously queued in-place relay was discarded and not executed: the conversation history changed after it was queued, so a handover note based on the old history no longer matches.',
     'agent.companion_pick_prompt': `The user clicked "Create task from here" on one segment of the companion conversation and wants to turn it into a new task.
 The new task is a brand-new conversation: it only knows the selected segments carried into it (each with its full process) and nothing else that was discussed. Leaving out a relevant segment means it lacks background it needs for this job; carrying an unrelated segment means it lugs around content it has no use for. Segment {anchor} is always carried, and nothing after it is.
 The sidebar recognizes this new task by a short title (about 8–10 words, under 40 characters). The title is based only on the segments that will be carried in.
@@ -2605,6 +2649,8 @@ Line 2: only the title itself`,
     'agent.companion_pick_line_result': '{n}. [{time}] User: {user} -> Result: {result}',
     'agent.compact_in_progress': 'Compressing context',
     'agent.compact_tool_step': 'Compress context',
+    'agent.relay_in_progress': 'Relaying context in place',
+    'agent.relay_tool_step': 'Relay context in place',
     'agent.images_attached': '[System: User attached {count} image(s) in this message. The images have been sent to the vision model in multimodal format — no need to use read_file. {paths}If you can actually see the image content, analyze it directly. If you see only blank/unintelligible content, tell the user honestly that the image did not reach you. Do NOT guess the image content from context.]',
     'agent.images_attached_paths': '\nDisk path: {paths}\nTo write the image into a document, save it, or process it further, use these paths directly.\n',
     'agent.images_path_only': '[System: The user attached {count} image(s); not included in this message.\nDisk path: {paths}]',
@@ -2617,6 +2663,10 @@ Line 2: only the title itself`,
     // Context management tools
     'context_tool.compress_success': 'Context compressed. Before: ~{before} tokens, After: ~{after} tokens, Freed: ~{freed} tokens. Archive ID: {archiveId} (use recall(archive_id) to retrieve original content)',
     'context_tool.compress_done': 'Context compressed. Before: ~{before} tokens, After: ~{after} tokens, Freed: ~{freed} tokens.',
+    'context_tool.relay_step': 'Relay context in place',
+    'context_tool.relay_done': 'Context relayed in place. Before: ~{before} tokens, After: ~{after} tokens, Freed: ~{freed} tokens. The pre-relay conversation is archived as {archiveId}.',
+    'context_tool.relay_queued': 'In-place relay queued. It runs after this turn is wrapped up and persisted, before the next turn starts: the pre-relay conversation is archived as a whole (IDs continue), and the new context starts from the handover note + pinned facts + archive catalog; the on-screen scrollback is kept. Wrap up the step at hand in this turn; do not start new long operations.',
+    'context_tool.relay_unavailable': 'This session has no in-place relay entry wired up; nothing was queued.',
     'context_tool.compress_nothing': 'Nothing to compress (earlier turns and the current one are already short)',
     'context_tool.pin_step': 'Pin fact',
     'context_tool.unpin_step': 'Unpin fact',
@@ -2632,7 +2682,7 @@ Line 2: only the title itself`,
     'context_tool.pins_empty': 'The pinned zone is empty; no facts are pinned.',
     'context_tool.pins_heading': 'Currently pinned facts (kept verbatim by the system across every compaction):',
     'context_tool.pins_item': '- [{id}] {text}',
-    'context_tool.unknown_action': 'Unknown action: {action}. Available: check (usage), compress, pin (pin a fact), unpin, or pins (list pinned facts).',
+    'context_tool.unknown_action': 'Unknown action: {action}. Available: check (usage), compress, relay (in-place relay), pin (pin a fact), unpin, or pins (list pinned facts).',
     'context_tool.unknown_step': 'Context',
     'context_tool.compress_step': 'Compress context',
     'context_tool.check_step': 'Check context usage',

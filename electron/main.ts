@@ -8,6 +8,7 @@ import type { GenericServerOptions, GithubOptions } from 'builder-util-runtime'
 import path, { join } from 'path'
 import * as fs from 'fs'
 import * as os from 'os'
+import { pathToFileURL } from 'url'
 import { getDefaultShell } from './utils/platform'
 import { requestLocalNetworkAccess } from './utils/local-network-permission'
 import { isAbortError } from './utils/abort'
@@ -20,9 +21,11 @@ import { oemResolved } from '@shared/oem-resolve'
 import { isOemFeatureEnabled } from '@shared/oem-features'
 import { startCrashReporter, initCrashDiagnostics, recordMainProcessError, getCrashRecorder, markCleanExit } from './services/diagnostics/collector'
 import { getDiagnosticsService } from './services/diagnostics/diagnostics.service'
+import { FeedbackService } from './services/feedback/feedback.service'
 import { CrashNotifier } from './services/diagnostics/notifier'
 import { trustSystemCertificates } from './utils/system-ca'
 import { shouldStayInApp } from './utils/in-app-navigation'
+import { QuitCoordinator } from './utils/quit-coordinator'
 
 const systemCaNote = trustSystemCertificates()
 
@@ -408,6 +411,8 @@ import type { SftpConfig } from './services/sftp.service'
 import { LocalFsService } from './services/local-fs.service'
 import { registerArtifactPreviewScheme, initArtifactPreviewService } from './services/artifact-preview.service'
 import { McpService } from './services/mcp.service'
+import { McpAutoReconnectCoordinator } from './services/mcp-auto-reconnect'
+import { classifyMcpConnectError } from './services/mcp-connect-error'
 import { getUserSkillService, UserSkill } from './services/user-skill.service'
 import { BuiltinSkillEnablement } from './services/agent/skills/enablement'
 import { getSkillMarketService, type MarketSkill, type MarketSkillItem, type SkillOperationResult, type SkillRegistry, type SkillPreviewResult, type SkillSource } from './services/skill-market.service'
@@ -426,6 +431,17 @@ import {
   updateScreenshotGlobalShortcut,
 } from './services/screenshot-capture.service'
 import { initBrowserBridgeService, getBrowserBridgeService } from './services/browser-bridge/browser-bridge.service'
+import {
+  COMPUTER_USE_SKILL_ID,
+  getCuaOverviewStatus,
+  setCuaWorkMode,
+  installCuaDriver,
+  installFromArchive as installCuaDriverFromArchive,
+  uninstallCuaDriverAndStop,
+  checkCuaPermissions,
+  openCuaPermissionSettings,
+  cuaMcpClient,
+} from './services/cua'
 import type { BrowserBridgeBrowser } from '@shared/types/browser-bridge'
 import { menuService } from './services/menu.service'
 import { t, errMsg, setConfigService as setMainI18nConfig, updateLocale as updateMainI18nLocale } from './i18n/main-i18n'
@@ -449,6 +465,8 @@ import { runMcpWhenToUseNoticeIfNeeded } from './services/agent/mcp-when-to-use-
 import {
   addTodoSource,
   appendTodoJournal,
+  updateTodoJournal,
+  removeTodoJournal,
   completeTodo,
   countOverdueTodos,
   createTodo,
@@ -495,10 +513,44 @@ import {
   setSkillEnv, deleteSkillEnv, listSkillEnvNames,
   getDefaultCredentialService
 } from './services/credential.service'
-import { getServerConfig } from './services/agent/skills/email/session'
+import { getServerConfig, closeSession as closeEmailSession } from './services/agent/skills/email/session'
 import { setEmailAccounts } from './services/agent/skills/email/executor'
+import { closeSession as closeCalendarSession } from './services/agent/skills/calendar/session'
 import { setCalendarAccounts } from './services/agent/skills/calendar/executor'
-import { readIdentityFile, readSoulFile, readHeartbeatFile } from './services/agent/prompt-builder'
+import { getCalendarService } from './services/agent/skills/calendar/service'
+import type {
+  CalendarCreateEventInput,
+  CalendarDeleteEventInput,
+  CalendarListEventsParams,
+  CalendarUpdateEventInput,
+  TodoScheduledJournalPatch,
+} from '@sailfish/shared-types'
+import { buildPersonaSystemPrompt, readIdentityFile, readSoulFile, readHeartbeatFile, getMbtiStylePrompt } from './services/agent/prompt-builder'
+import { getEventBus } from './services/sensor/event-bus'
+import { randomUUID } from 'crypto'
+import { COMPANION_AGENT_KEY } from '@shared/types'
+import { appendProactiveContext } from './services/agent/proactive-store'
+import {
+  buildMascotCueCandidates,
+  formatAppUpdateForMascot,
+  formatSensorEventForMascot,
+  formatTimeLabel,
+  formatTrustLabel,
+  generateWelcomeMascotLine,
+  getTimePeriod,
+  makeSensorEventKey,
+  markSpotlightTipShown,
+  pickActiveVersionSpotlightTips,
+  pickRecentSensorEventItemForMascot,
+  pickRecentWatchFailures,
+  pickWeightedMascotCue,
+  reconcileMascotVersionState,
+  type ClickCategory,
+  type MascotCueItem,
+  type MascotVersionState,
+  type MascotWatchFailure,
+  type WelcomeMascotTrigger,
+} from './services/welcome-mascot-bubble'
 import { startFeishuOAuth, revokeFeishuOAuth, getFeishuOAuthStatus } from './services/agent/skills/feishu/oauth'
 
 // 禁用 GPU 加速可能导致的问题（可选）
@@ -535,6 +587,8 @@ const log = createLogger('Main')
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let fileManagerWindow: BrowserWindow | null = null  // 文件管理器独立窗口
+let calendarWindow: BrowserWindow | null = null  // 日程与待办独立窗口
+let calendarWindowInitialView: 'schedule' | 'todos' | null = null
 let fileManagerParams: {  // 文件管理器窗口初始化参数
   sessionId?: string
   sftpConfig?: SftpConfig
@@ -716,6 +770,16 @@ getMigrationRunner().run('early', {
 const xshellImportService = new XshellImportService()
 const hostProfileService = new HostProfileService()
 const mcpService = new McpService()
+const mcpAutoReconnect = new McpAutoReconnectCoordinator({
+  getEnabledServers: () => configService.getEnabledMcpServers(),
+  getServerStatuses: () => mcpService.getServerStatuses(),
+  isConnected: (serverId) => mcpService.isConnected(serverId),
+  connectSilent: (server) => mcpService.ensureConnected(server, { interactiveAuth: false }),
+  isOnline: () => net.isOnline(),
+  onRecovered: (recovered) => {
+    mainWindow?.webContents.send('mcp:autoRecovered', recovered)
+  },
+})
 const historyService = new HistoryService()
 const localFsService = new LocalFsService()
 
@@ -876,13 +940,14 @@ async function ensureRemoteSessionStack(): Promise<{
   gateway: GatewayService
   im: IMService
 }> {
-  const { agentService } = await rt()
+  const { agentService, sftpService } = await rt()
   if (!webChatService) {
     const { getWebChatService } = await import('./services/web-chat.service')
     webChatService = getWebChatService()
     webChatService.setDependencies({
       agentService,
       configService,
+      sftpService,
       mainWindow: mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
     })
   }
@@ -1193,16 +1258,103 @@ async function backfillConversationIndexAsync(ks: KnowledgeService): Promise<voi
 
 // MCP 服务事件转发
 mcpService.on('connected', (serverId: string) => {
+  mcpAutoReconnect.syncPendingState()
+  try {
+    sensorService?.appLifecycle.clearConnectionFailureState('mcp', serverId)
+  } catch { /* ignore */ }
   mainWindow?.webContents.send('mcp:connected', serverId)
 })
 mcpService.on('disconnected', (serverId: string) => {
   mainWindow?.webContents.send('mcp:disconnected', serverId)
 })
 mcpService.on('error', (data: { serverId: string; error?: string }) => {
+  mcpAutoReconnect.scheduleIfNeeded()
+  try {
+    const server = configService.getMcpServers().find(s => s.id === data.serverId)
+    sensorService?.appLifecycle.notifyConnectionFailed({
+      channel: 'mcp',
+      id: data.serverId,
+      name: server?.name?.trim() || data.serverId,
+      reason: data.error,
+    })
+  } catch { /* ignore */ }
   mainWindow?.webContents.send('mcp:error', data)
 })
 mcpService.on('refreshed', (serverId: string) => {
   mainWindow?.webContents.send('mcp:refreshed', serverId)
+})
+
+// 系统从休眠唤醒后触发 MCP 网络恢复重连检查
+app.whenReady().then(() => {
+  powerMonitor.on('resume', () => {
+    mcpAutoReconnect.notifyNetworkOnline()
+  })
+
+  // 订阅传感器实时事件：已觉醒时转发给首页旗鱼气泡
+  getEventBus().on((event) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    if (!configService.get('agentAwakened')) return
+    const language = configService.getLanguage() || 'zh-CN'
+    const formatted = formatSensorEventForMascot(event, language)
+    if (!formatted) return
+    mainWindow.webContents.send('welcome:mascotEvent', formatted)
+  })
+})
+
+// MCP Roots：向支持的 MCP Server 声明当前用户主目录
+mcpService.setRootsProvider(() => {
+  try {
+    const home = os.homedir()
+    if (!home) return []
+    return [{ uri: pathToFileURL(home).toString(), name: 'Home' }]
+  } catch {
+    return []
+  }
+})
+
+// MCP OAuth 2.1：复用 CredentialService 加密保存 Token，系统浏览器完成登录
+mcpService.configureOAuth({
+  store: getDefaultCredentialService(),
+  openExternal: (url: string) => shell.openExternal(url)
+})
+
+// MCP Elicitation：将 Server 的授权/表单询问路由到桌面端全局弹窗
+const pendingMcpElicitations = new Map<
+  string,
+  {
+    resolve: (res: import('@shared/types').McpElicitationResponse) => void
+    url?: string
+    mode: 'form' | 'url'
+  }
+>()
+
+mcpService.setElicitationHandler((request, signal) => {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return Promise.resolve({ action: 'decline' })
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      if (pendingMcpElicitations.delete(request.requestId)) {
+        mainWindow?.webContents.send('mcp:elicitationCancel', request.requestId)
+        resolve({ action: 'cancel' })
+      }
+    }
+    if (signal?.aborted) {
+      resolve({ action: 'cancel' })
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    pendingMcpElicitations.set(request.requestId, {
+      mode: request.mode,
+      url: request.url,
+      resolve: (res) => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve(res)
+      }
+    })
+    mainWindow?.webContents.send('mcp:elicitationRequest', request)
+  })
 })
 
 // ==================== 系统托盘 ====================
@@ -1289,6 +1441,11 @@ function setupWindowServices() {
   menuService.setMainWindow(mainWindow)
   menuService.setZoomHandler(handleUiZoomAction)
   menuService.setCloseTabInterceptor(() => {
+    const focused = BrowserWindow.getFocusedWindow()
+    if (calendarWindow && !calendarWindow.isDestroyed() && focused === calendarWindow) {
+      calendarWindow.close()
+      return true
+    }
     if (fileManagerWindow && !fileManagerWindow.isDestroyed()) {
       fileManagerWindow.close()
       return true
@@ -1329,48 +1486,77 @@ let cleanupPromise: Promise<void> | null = null
 async function cleanupAllServices(): Promise<void> {
   if (cleanupPromise) return cleanupPromise
   cleanupPromise = (async () => {
-  // 插件收尾：先停 IM adapter（阻断新消息进入），再触发各插件 onUnload
-  // （enabled 与 disabled 的插件都要调，register() 在加载时已执行过，资源需要对称释放）
-  try {
-    await pluginRuntimeSync.dispose()
-  } catch (e) {
-    log.warn('插件 IM adapter 收尾失败:', e)
-  }
-  try {
-    await pluginRegistry.shutdown()
-  } catch (e) {
-    log.warn('插件 onUnload 收尾失败:', e)
-  }
-  if (watchService) watchService.stop()
-  if (sensorService) await sensorService.stop().catch(() => {})
-  if (schedulerService) schedulerService.stop()
-  if (gatewayService) await gatewayService.stop().catch(() => {})
-  if (imService) await imService.stopAll().catch(() => {})
-  if (webChatService) await webChatService.dispose().catch(() => {})
-  disposeAgentRuntimeIfLoaded()
-  mcpService.disconnectAll()
-  // 杀掉 assistant 模式 exec 工具留下的后台子进程。
-  // beforeExit 在 Electron app.quit() 时不会触发，必须在这里显式调用，
-  // 否则用户退出 SailFish 后，npm install / 长 build / 服务进程 仍挂着。
-  try {
-    const { getExecManager } = await import('./services/agent/tools/exec-manager')
-    getExecManager().killAllOnShutdown()
-  } catch (e) {
-    log.warn('exec-manager shutdown 失败:', e)
-  }
-  // 主动释放知识库资源：让 embedding worker 收到 dispose 后干净退出，
-  // 避免被 OS SIGTERM 收尸时正好打断 LanceDB transaction / ORT session
-  // 释放，留下 "manifest 已落盘但 .lance 数据文件未落盘" 的损坏状态
-  // （曾导致 hybridSearch 整天反复报 LanceError(IO): Not found: …lance）。
-  // 给 worker 最多 3s 优雅退出预算（含 LanceDB compact + embedding dispose）。
-  try {
-    await knowledgeService?.disposeAsync(3000)
-  } catch (e) {
-    log.warn('Knowledge dispose 失败:', e)
-  }
+    // 先同步阻断新任务/定时触发，再并行停止各网络与插件服务，避免某个慢服务
+    // 串联耗时把知识库 disposeAsync 挤出退出超时预算。
+    if (watchService) watchService.stop()
+    if (schedulerService) schedulerService.stop()
+    disposeAgentRuntimeIfLoaded()
+    mcpAutoReconnect.dispose()
+    mcpService.disconnectAll()
+    // 杀掉 assistant 模式 exec 工具留下的后台子进程。
+    // beforeExit 在 Electron app.quit() 时不会触发，必须在这里显式调用，
+    // 否则用户退出 SailFish 后，npm install / 长 build / 服务进程 仍挂着。
+    try {
+      const { getExecManager } = await import('./services/agent/tools/exec-manager')
+      getExecManager().killAllOnShutdown()
+    } catch (e) {
+      log.warn('exec-manager shutdown 失败:', e)
+    }
+
+    // 并行收尾插件与网络服务（先停 IM adapter 阻断新消息，再触发插件 onUnload）
+    await Promise.allSettled([
+      (async () => {
+        try {
+          await pluginRuntimeSync.dispose()
+        } catch (e) {
+          log.warn('插件 IM adapter 收尾失败:', e)
+        }
+        try {
+          await pluginRegistry.shutdown()
+        } catch (e) {
+          log.warn('插件 onUnload 收尾失败:', e)
+        }
+      })(),
+      sensorService ? sensorService.stop().catch(() => {}) : Promise.resolve(),
+      gatewayService ? gatewayService.stop().catch(() => {}) : Promise.resolve(),
+      imService ? imService.stopAll().catch(() => {}) : Promise.resolve(),
+      webChatService ? webChatService.dispose().catch(() => {}) : Promise.resolve(),
+    ])
+
+    // 主动释放知识库资源：让 embedding / LanceDB worker 收到 dispose 后干净退出，
+    // 避免被 OS SIGTERM 或 Windows NSIS 安装器强杀时正好打断 LanceDB transaction /
+    // ORT session 释放，留下 "manifest 已落盘但 .lance 数据文件未落盘" 的损坏状态
+    // （曾导致 hybridSearch 整天反复报 LanceError(IO): Not found: …lance）。
+    // 给 worker 最多 3s 优雅退出预算（含 LanceDB compact + embedding dispose）。
+    try {
+      await knowledgeService?.disposeAsync(3000)
+    } catch (e) {
+      log.warn('Knowledge dispose 失败:', e)
+    }
   })()
   return cleanupPromise
 }
+
+const quitCoordinator = new QuitCoordinator({
+  onBeforeCleanup: () => {
+    // 确认退出后立刻隐藏所有窗口，让界面零延迟消失；后端在后台安静排干收尾再退进程
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.hide()
+      }
+    }
+    if (process.platform === 'darwin') {
+      app.dock?.hide()
+    }
+  },
+  cleanup: () => cleanupAllServices(),
+  tryInstallPendingUpdate: () => installPendingUpdateOnQuitVisible(),
+  quit: () => app.quit(),
+  timeoutMs: 6000,
+  onTimeout: (ms) => {
+    log.warn(`退出收尾超过 ${ms}ms 仍未完成，强制放行退出以免卡死`)
+  },
+})
 
 /** dev Ctrl+C / 系统 SIGTERM 时尽量优雅收尾，避免 LanceDB transaction 半截退出 */
 function registerGracefulShutdownSignals(): void {
@@ -1380,7 +1566,7 @@ function registerGracefulShutdownSignals(): void {
     log.info(`收到 ${signal}，正在优雅关闭后端服务...`)
     forceQuit = true
     isQuitting = true
-    cleanupAllServices()
+    quitCoordinator.waitForCleanup()
       .catch(err => log.warn('优雅关闭失败:', err))
       .finally(() => {
         if (app.isReady()) {
@@ -1411,7 +1597,7 @@ function registerDevHotReloadGracefulShutdown(): void {
     shuttingDown = true
     forceQuit = true
     log.info('dev 热重载：收到 graceful-shutdown，正在释放知识库 worker...')
-    cleanupAllServices()
+    quitCoordinator.waitForCleanup()
       .catch(err => log.warn('dev graceful-shutdown 失败:', err))
       .finally(() => {
         markCleanExit()
@@ -1670,6 +1856,89 @@ function createFileManagerWindow(params?: {
   })
 }
 
+/**
+ * 创建日程与待办独立窗口（单实例：已存在则前置聚焦并切换目标视图）
+ */
+function createCalendarWindow(initialView?: 'schedule' | 'todos'): void {
+  if (calendarWindow && !calendarWindow.isDestroyed()) {
+    if (calendarWindow.isMinimized()) calendarWindow.restore()
+    calendarWindow.show()
+    calendarWindow.focus()
+    if (initialView) {
+      calendarWindowInitialView = initialView
+      calendarWindow.webContents.send('calendarWindow:viewChange', initialView)
+    }
+    return
+  }
+
+  calendarWindowInitialView = initialView ?? 'schedule'
+  const iconPath = platformWindowIcon()
+
+  calendarWindow = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    minWidth: 860,
+    minHeight: 560,
+    center: true,
+    title: getAppTitle(),
+    icon: iconPath,
+    frame: true,
+    ...(process.platform === 'darwin' ? {
+      titleBarStyle: 'hiddenInset' as const,
+      trafficLightPosition: { x: 8, y: 11 }
+    } : {}),
+    show: false,
+    backgroundColor: '#181818',
+    webPreferences: {
+      preload: join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      zoomFactor: readUiZoomFactor()
+    }
+  })
+  attachUiZoom(calendarWindow)
+
+  calendarWindow.on('enter-full-screen', () => {
+    calendarWindow?.webContents.send('window:fullscreenChange', true)
+  })
+  calendarWindow.on('leave-full-screen', () => {
+    calendarWindow?.webContents.send('window:fullscreenChange', false)
+  })
+
+  calendarWindow.once('ready-to-show', () => {
+    calendarWindow?.show()
+  })
+
+  if (process.env.VITE_DEV_SERVER_URL) {
+    calendarWindow.loadURL(`${process.env.VITE_DEV_SERVER_URL}calendar.html`)
+  } else {
+    calendarWindow.loadFile(join(__dirname, '../dist/calendar.html'))
+  }
+
+  calendarWindow.webContents.setWindowOpenHandler(({ url }) => {
+    shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  keepNavigationInApp(calendarWindow.webContents)
+
+  calendarWindow.on('closed', () => {
+    calendarWindow = null
+    calendarWindowInitialView = null
+  })
+}
+
+function focusMainWindowForHandoff(): BrowserWindow | null {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return null
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+  return mainWindow
+}
+
 // AI Debug 窗口
 let aiDebugWindow: BrowserWindow | null = null
 
@@ -1897,6 +2166,7 @@ app.whenReady().then(async () => {
   )
   app.once('will-quit', () => {
     unregisterScreenshotGlobalShortcut()
+    void cuaMcpClient.dispose()
   })
 
   // 浏览器助手：只 start gateway（轻量）；install 延后到 runBackendInit，避免同步拷贝/reg 堵主进程
@@ -2224,6 +2494,10 @@ app.whenReady().then(async () => {
       }
 
       try {
+        const savedSyncInterval = configService.get('calendarSyncIntervalMinutes' as any)
+        if (typeof savedSyncInterval === 'number' && Number.isFinite(savedSyncInterval) && savedSyncInterval >= 0) {
+          sensorService.calendar.setSyncIntervalMinutes(savedSyncInterval)
+        }
         const calendarAccounts = (configService.get('calendarAccounts' as any) || []) as Array<{
           id: string; name: string; provider: string; username: string; serverUrl?: string
         }>
@@ -2421,6 +2695,9 @@ app.whenReady().then(async () => {
 // 处理托盘/Dock 退出
 app.on('before-quit', (event) => {
   if (forceQuit) {
+    // 确认退出后先同步拦截一次，等知识库（LanceDB compact + 停 worker）与后端服务
+    // 优雅收尾完成，再由 quitCoordinator 拉起待装更新或再次 app.quit() 放行退出。
+    quitCoordinator.handleBeforeQuitWhenForced(event)
     return
   }
 
@@ -2445,9 +2722,8 @@ app.on('before-quit', (event) => {
 })
 
 // 所有窗口关闭时的处理
-// macOS 上 Cmd+W 只隐藏窗口不触发此事件；真正退出时由 before-quit 驱动
-app.on('window-all-closed', async () => {
-  await cleanupAllServices()
+// macOS 上 Cmd+W 只隐藏窗口不触发此事件；真正退出时由 before-quit 驱动（含统一异步收尾）
+app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit()
   }
@@ -3146,25 +3422,21 @@ function resetPendingInstallOnQuit(): void {
   syncAutoInstallOnAppQuit()
 }
 
-/** 退出流程中若已安排「退出时安装」，拉起带进度的 NSIS（非 /S） */
-function installPendingUpdateOnQuitVisible(): void {
+/** 退出流程中若已安排「退出时安装」，拉起带进度的 NSIS（非 /S）；实际已拉起返回 true */
+function installPendingUpdateOnQuitVisible(): boolean {
   const installOnQuitEnabled = configService?.get('installUpdateOnQuit') ?? true
-  if (!pendingInstallOnQuit || !installOnQuitEnabled) return
-  if (updateStatus.status !== 'downloaded') return
+  if (!pendingInstallOnQuit || !installOnQuitEnabled) return false
+  if (updateStatus.status !== 'downloaded') return false
   pendingInstallOnQuit = false
   try {
     // 非静默：展示 NSIS 进度；安装后是否拉起由 autoRunAppAfterInstall（默认 true）决定
     autoUpdater.quitAndInstall(false)
+    return true
   } catch (e) {
     log.warn('AutoUpdater: 退出时安装失败:', e)
+    return false
   }
 }
-
-// forceQuit 已确认退出时：若用户选了「退出时安装」，展示 NSIS 进度而非静默 /S
-app.on('before-quit', () => {
-  if (!forceQuit) return
-  installPendingUpdateOnQuitVisible()
-})
 
 // 更新状态
 let updateStatus: {
@@ -3245,6 +3517,8 @@ autoUpdater.on('update-available', (info) => {
     autoUpdater.downloadUpdate().catch(err => {
       log.warn('AutoUpdater: 自动下载失败:', err)
     })
+  } else {
+    emitUpdateMascotEvent('available', updateStatus.info)
   }
 })
 
@@ -3286,6 +3560,7 @@ autoUpdater.on('update-downloaded', (info) => {
   }
   mainWindow?.webContents.send('updater:status-changed', updateStatus)
   menuService.setUpdateStatus('downloaded')
+  emitUpdateMascotEvent('downloaded', updateStatus.info)
 })
 
 autoUpdater.on('error', (error) => {
@@ -3445,9 +3720,13 @@ ipcMain.handle('updater:quitAndInstall', async () => {
     // 跳过托盘退出确认，直接进入安装
     forceQuit = true
     isQuitting = true
-    // 非静默：展示 NSIS 安装进度（不带 /S）。isForceRunAfter 在非静默时被忽略，
-    // 安装结束后是否拉起应用由 autoRunAppAfterInstall（默认 true）决定。
-    autoUpdater.quitAndInstall(false)
+    // 先优雅释放知识库（LanceDB compact + 停 worker）及所有后端服务，再拉起 NSIS 安装器，
+    // 避免安装器或 OS 在写入/压实半截强杀 worker 导致下次启动向量库损坏。
+    await quitCoordinator.prepareQuitAndInstall(() => {
+      // 非静默：展示 NSIS 安装进度（不带 /S）。isForceRunAfter 在非静默时被忽略，
+      // 安装结束后是否拉起应用由 autoRunAppAfterInstall（默认 true）决定。
+      autoUpdater.quitAndInstall(false)
+    })
     return { success: true }
   } catch (error) {
     log.error('AutoUpdater: 安装更新失败:', error)
@@ -4070,6 +4349,42 @@ ipcMain.handle('diagnostics:setNotifyEnabled', async (_event, enabled: boolean) 
   configService.setCrashNotifyEnabled(enabled)
 })
 
+// ==================== 应用内问题反馈 ====================
+
+let feedbackServiceInstance: FeedbackService | null = null
+function getFeedbackService(): FeedbackService {
+  if (!feedbackServiceInstance) {
+    feedbackServiceInstance = new FeedbackService({
+      diagnostics: getDiagnosticsService(),
+    })
+  }
+  return feedbackServiceInstance
+}
+
+ipcMain.handle('feedback:getDiagnosticsPreview', async () => {
+  return getFeedbackService().getDiagnosticsPreview()
+})
+
+ipcMain.handle('feedback:submit', async (_event, request: import('@sailfish/shared-types').FeedbackSubmitRequest) => {
+  return getFeedbackService().submit(request)
+})
+
+ipcMain.handle('feedback:exportOfflinePackage', async (_event, request: import('@sailfish/shared-types').FeedbackSubmitRequest) => {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  const result = await dialog.showSaveDialog({
+    defaultPath: `sailfish-feedback-${stamp}.zip`,
+    filters: [{ name: 'Zip', extensions: ['zip'] }],
+  })
+  if (result.canceled || !result.filePath) {
+    return { success: false, canceled: true }
+  }
+  return getFeedbackService().exportOfflinePackage(request, result.filePath)
+})
+
+ipcMain.handle('feedback:revealFile', async (_event, filePath: string) => {
+  if (filePath) shell.showItemInFolder(filePath)
+})
+
 // ==================== 定时任务调度相关 ====================
 
 ipcMain.handle('scheduler:getTasks', async () => {
@@ -4162,6 +4477,14 @@ ipcMain.handle('todo:countOverdue', async () => {
 
 ipcMain.handle('todo:appendJournal', async (_event, id: string, entry: TodoJournalInput) => {
   return appendTodoJournal(id, entry)
+})
+
+ipcMain.handle('todo:updateJournal', async (_event, id: string, entryId: string, patch: TodoScheduledJournalPatch) => {
+  return updateTodoJournal(id, entryId, patch)
+})
+
+ipcMain.handle('todo:removeJournal', async (_event, id: string, entryId: string) => {
+  return removeTodoJournal(id, entryId)
 })
 
 ipcMain.handle('todo:addSource', async (_event, id: string, source: TodoSourceInput) => {
@@ -4420,6 +4743,344 @@ ipcMain.handle('bond:getMilestones', async () => {
   return bondService.getAllMilestones()
 })
 
+// 首页旗鱼头像对话气泡：三层内容源 + 连点递进 + 版本新功能优先曝光
+const recentWelcomeMascotLines: string[] = []
+const MAX_RECENT_MASCOT_LINES = 16
+const recentWelcomeClickCategories: ClickCategory[] = []
+const MAX_RECENT_CLICK_CATEGORIES = 4
+/** 已在首页主动冒泡（open）提醒过的线索键集合（关切异常 / 待办 / 提示）：每条只主动说一次，不反复打扰 */
+const surfacedWelcomeOpenCueKeys = new Set<string>()
+/** 首页主动点击头像（click）当前轮换周期内已提过的线索键集合（含 open 刚提过的）：全轮完一圈后再回绕 */
+const surfacedWelcomeClickCueKeys = new Set<string>()
+/** 最近一次通过首页气泡说出的线索键，用于在 click 回绕开启新一轮时避开刚说过的那条 */
+let lastSurfacedWelcomeCueKey: string | undefined
+/** 本次会话是否已完成首次进入首页的开场气泡（首次必迎一句，之后切回首页启用分层发言克制概率） */
+let hasCompletedWelcomeOpen = false
+/** 已在首页气泡主动说过的传感器事件（key = event.id），跨场景永久去重，避免 30 分钟缓冲内重复念同一条 */
+const surfacedWelcomeSensorEventKeys = new Set<string>()
+const MAX_SURFACED_SENSOR_EVENT_KEYS = 200
+
+function markSensorEventSurfaced(key: string): void {
+  if (!key) return
+  surfacedWelcomeSensorEventKeys.add(key)
+  if (surfacedWelcomeSensorEventKeys.size > MAX_SURFACED_SENSOR_EVENT_KEYS) {
+    const oldest = surfacedWelcomeSensorEventKeys.values().next().value
+    if (oldest !== undefined) surfacedWelcomeSensorEventKeys.delete(oldest)
+  }
+}
+/** 本次进程内已通过首页气泡轻提过的新版本更新（key = `${stage}:${version}`），同版本不重复提 */
+const announcedUpdateMascotKeys = new Set<string>()
+const BUILTIN_WATCH_IDS = new Set(['__wakeup__', '__daily_patrol__'])
+
+let cachedMascotVersionState: MascotVersionState | null = null
+
+function getMascotVersionStatePath(): string {
+  return join(app.getPath('userData'), 'welcome-mascot-state.json')
+}
+
+function loadAndReconcileMascotVersionState(nowMs: number): MascotVersionState {
+  if (!cachedMascotVersionState) {
+    try {
+      const filePath = getMascotVersionStatePath()
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as MascotVersionState
+        if (parsed && typeof parsed.lastSeenVersion === 'string') {
+          cachedMascotVersionState = parsed
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  const next = reconcileMascotVersionState(cachedMascotVersionState, APP_VERSION, nowMs)
+  if (next !== cachedMascotVersionState) {
+    cachedMascotVersionState = next
+    saveMascotVersionState(next)
+  }
+  return next
+}
+
+function saveMascotVersionState(state: MascotVersionState): void {
+  try {
+    fs.writeFileSync(getMascotVersionStatePath(), JSON.stringify(state, null, 2), 'utf-8')
+  } catch { /* ignore */ }
+}
+
+function emitUpdateMascotEvent(
+  stage: 'available' | 'downloaded',
+  info?: { version?: string; releaseNotes?: string }
+): void {
+  try {
+    if (!configService?.get('agentAwakened')) return
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    const version = (info?.version || '').trim()
+    if (!version) return
+    const key = `${stage}:${version}`
+    if (announcedUpdateMascotKeys.has(key)) return
+    const language = configService.getLanguage() || 'zh-CN'
+    const formatted = formatAppUpdateForMascot(stage, info ?? {}, language)
+    if (!formatted) return
+    announcedUpdateMascotKeys.add(key)
+    mainWindow.webContents.send('welcome:mascotEvent', formatted)
+  } catch { /* ignore */ }
+}
+
+ipcMain.handle(
+  'welcome:generateMascotLine',
+  async (
+    _event,
+    params?: {
+      trigger?: WelcomeMascotTrigger
+      eventSummary?: string
+      tipHint?: string
+      clickStreak?: number
+    }
+  ) => {
+    if (!configService.get('agentAwakened')) {
+      return { success: false, skipped: true }
+    }
+    if (!net.isOnline()) {
+      return { success: false, skipped: true }
+    }
+    if (configService.getAiProfiles().length === 0) {
+      return { success: false, skipped: true }
+    }
+
+    const language = configService.getLanguage() || 'zh-CN'
+    const trigger: WelcomeMascotTrigger =
+      params?.trigger === 'click' || params?.trigger === 'event' ? params.trigger : 'open'
+    const mbti = configService.getAgentMbti() || null
+    const bond = bondService.calculate()
+
+    const now = new Date()
+    let activeWatchCount = 0
+    let watchAnomalyCount = 0
+    let watchFailures: MascotWatchFailure[] = []
+    try {
+      const watches = watchService ? watchService.getAll() : []
+      const enabledUserWatches = watches.filter(
+        w => !BUILTIN_WATCH_IDS.has(w.id) && w.enabled
+      )
+      activeWatchCount = enabledUserWatches.length
+      watchAnomalyCount = enabledUserWatches.filter(
+        w => w.lastRun?.status === 'failed' || w.lastRun?.status === 'timeout'
+      ).length
+      watchFailures = pickRecentWatchFailures(
+        enabledUserWatches,
+        now.getTime(),
+        undefined,
+        undefined,
+        6
+      )
+    } catch { /* ignore */ }
+
+    let connectedMcpCount = 0
+    try {
+      connectedMcpCount = mcpService.getServerStatuses().filter(s => s.connected).length
+    } catch { /* ignore */ }
+
+    const sessionHours = Math.floor(process.uptime() / 3600)
+
+    const recentBusEvents = (() => {
+      try {
+        return getEventBus().recentEvents(12)
+      } catch {
+        return []
+      }
+    })()
+
+    const explicitTip = typeof params?.tipHint === 'string' ? params.tipHint.trim().slice(0, 100) : ''
+    const liveEventSummary = typeof params?.eventSummary === 'string' ? params.eventSummary.trim().slice(0, 200) : ''
+    const clickStreak =
+      typeof params?.clickStreak === 'number' && Number.isFinite(params.clickStreak) && params.clickStreak >= 1
+        ? Math.floor(params.clickStreak)
+        : undefined
+
+    let pickedRecentEvent: { key: string; summary: string } | undefined
+    let selectedCue: MascotCueItem | undefined
+    let cueWrappedAround = false
+
+    if (trigger === 'event') {
+      if (liveEventSummary) {
+        const isEn = language.toLowerCase().startsWith('en')
+        selectedCue = {
+          kind: 'live_event',
+          key: `live:${liveEventSummary}`,
+          weight: 1,
+          promptLine: isEn ? `Live event: ${liveEventSummary}` : `刚发生的动态：${liveEventSummary}`,
+          contextHint: liveEventSummary,
+        }
+      }
+    } else {
+      try {
+        pickedRecentEvent = pickRecentSensorEventItemForMascot(
+          recentBusEvents,
+          language,
+          now.getTime(),
+          undefined,
+          surfacedWelcomeSensorEventKeys
+        )
+      } catch { /* ignore */ }
+
+      const openTodos = (() => {
+        try {
+          return listTodos()
+        } catch {
+          return []
+        }
+      })()
+
+      const cueCandidates = buildMascotCueCandidates({
+        language,
+        now,
+        recentEvent: pickedRecentEvent,
+        watchFailures,
+        todos: openTodos,
+        tipHint: explicitTip || undefined,
+      })
+
+      const cueSelection = pickWeightedMascotCue(cueCandidates, {
+        excludeKeys: trigger === 'open' ? surfacedWelcomeOpenCueKeys : surfacedWelcomeClickCueKeys,
+        lastKey: lastSurfacedWelcomeCueKey,
+        allowWrapAround: trigger === 'click',
+      })
+      selectedCue = cueSelection.picked
+      cueWrappedAround = cueSelection.wrappedAround
+    }
+
+    const agentName = configService.getAgentName() || ''
+    const personaSystemPrompt = buildPersonaSystemPrompt({
+      agentName,
+      mbtiType: mbti,
+      bondContext: bondService.getBondContext(),
+      aiRules: configService.getAiRules(),
+    })
+
+    const versionState = loadAndReconcileMascotVersionState(now.getTime())
+    const versionSpotlightTips = pickActiveVersionSpotlightTips(language, versionState, now.getTime())
+
+    const result = await generateWelcomeMascotLine(
+      (messages) => aiService.chat(messages),
+      {
+        trigger,
+        language,
+        agentName,
+        personaSystemPrompt,
+        mbti,
+        timeLabel: formatTimeLabel(now, language),
+        timePeriod: getTimePeriod(now),
+        daysTogether: bond.daysTogether,
+        trustLabel: formatTrustLabel(bond.trustLevel, language),
+        activeWatchCount,
+        watchAnomalyCount,
+        connectedMcpCount,
+        sessionHours,
+        selectedCue,
+        recentLines: [...recentWelcomeMascotLines],
+        clickStreak,
+        recentClickCategories: [...recentWelcomeClickCategories],
+        versionSpotlightTips,
+        isFirstOpen: trigger === 'open' ? !hasCompletedWelcomeOpen : undefined,
+      }
+    )
+
+    if (result.success && result.text) {
+      if (trigger === 'open') {
+        hasCompletedWelcomeOpen = true
+      }
+      recentWelcomeMascotLines.push(result.text)
+      if (recentWelcomeMascotLines.length > MAX_RECENT_MASCOT_LINES) {
+        recentWelcomeMascotLines.shift()
+      }
+      if (result.category === 'version_spotlight') {
+        const updated = markSpotlightTipShown(versionState, result.spotlightTipText || result.text)
+        if (updated !== versionState) {
+          cachedMascotVersionState = updated
+          saveMascotVersionState(updated)
+        }
+      }
+      if (trigger === 'event') {
+        if (liveEventSummary) {
+          for (let i = recentBusEvents.length - 1; i >= 0; i--) {
+            const evt = recentBusEvents[i]
+            if (!evt) continue
+            const formatted = formatSensorEventForMascot(evt, language)
+            if (formatted?.summary === liveEventSummary) {
+              markSensorEventSurfaced(makeSensorEventKey(evt))
+              break
+            }
+          }
+        }
+      } else if (result.category === 'cues' && selectedCue) {
+        if (selectedCue.kind === 'recent_event' && pickedRecentEvent) {
+          markSensorEventSurfaced(pickedRecentEvent.key)
+        } else {
+          surfacedWelcomeOpenCueKeys.add(selectedCue.key)
+          if (trigger === 'click' && cueWrappedAround) {
+            surfacedWelcomeClickCueKeys.clear()
+          }
+          surfacedWelcomeClickCueKeys.add(selectedCue.key)
+        }
+        lastSurfacedWelcomeCueKey = selectedCue.key
+      }
+      if (
+        trigger === 'click' &&
+        (result.category === 'cues' ||
+          result.category === 'status' ||
+          result.category === 'tip' ||
+          result.category === 'banter')
+      ) {
+        recentWelcomeClickCategories.push(result.category)
+        if (recentWelcomeClickCategories.length > MAX_RECENT_CLICK_CATEGORIES) {
+          recentWelcomeClickCategories.shift()
+        }
+      }
+    }
+    return result
+  }
+)
+
+// 首页旗鱼气泡被用户点击回复进入「联络」时：
+// 1. 往联络历史落一条原生 proactive_notice（左侧旗鱼消息，重启后可见）
+// 2. 把内部出处（contextHint）写入 proactive-store，供紧接着发出的用户消息隐形注入给模型
+ipcMain.handle(
+  'welcome:recordMascotReply',
+  async (
+    _event,
+    params?: { quoteText?: string; contextHint?: string }
+  ) => {
+    const quoteText = typeof params?.quoteText === 'string' ? params.quoteText.trim().slice(0, 200) : ''
+    if (!quoteText) return { success: false }
+    const contextHint = typeof params?.contextHint === 'string' ? params.contextHint.trim().slice(0, 300) : ''
+    const ts = Date.now()
+    const uid = `mascot-${ts}-${randomUUID()}`
+
+    try {
+      historyService.saveAgentRecord({
+        id: `${uid}-session`,
+        timestamp: ts,
+        terminalId: '',
+        agentKey: COMPANION_AGENT_KEY,
+        terminalType: 'assistant',
+        userTask: '__proactive__',
+        steps: [
+          { id: `${uid}-notice`, type: 'proactive_notice', content: quoteText, timestamp: ts },
+        ],
+        finalResult: quoteText,
+        duration: 0,
+        status: 'completed',
+      })
+    } catch (e) {
+      log.debug('welcome:recordMascotReply 保存历史失败:', e)
+    }
+
+    const contextLines = contextHint
+      ? `你在首页对用户说过：「${quoteText}」\n当时依据的背景信息：${contextHint}`
+      : `你在首页对用户说过：「${quoteText}」`
+    appendProactiveContext(COMPANION_AGENT_KEY, contextLines)
+
+    return { success: true, noticeId: `${uid}-notice`, timestamp: ts }
+  }
+)
+
 ipcMain.handle('bond:recalculate', async () => {
   const newMilestones = bondService.recalculate()
   return { metrics: bondService.calculate(), newMilestones }
@@ -4590,24 +5251,29 @@ function createRendererAgentCallbacks(
         body: t('notification.skillEnvBody', { envName: request.envName })
       })
     },
-    onComplete: (_runId: string, result: string, pendingUserMessages?: Array<string | PendingUserHandoff>, extra?: { aborted?: boolean }) => {
+    onComplete: (_runId: string, result: string, pendingUserMessages?: Array<string | PendingUserHandoff>, extra?: { aborted?: boolean; ledBy?: import('@shared/types').AssignedBy }) => {
       const newBondMilestones = sensorService?.appLifecycle.notifyConversationCompleted()
       send('agent:complete', {
         result,
         pendingUserMessages,
         aborted: extra?.aborted === true,
+        ...(extra?.ledBy ? { ledBy: extra.ledBy } : {}),
         newBondMilestones,
         bondMetrics: bondService.calculate(),
       })
       mirror?.onAgentComplete(result)
-      // 远程会话由 Web 端用户在用，桌面用户没参与，不应打扰
-      if (!mirror) attentionService.request()
+      // 远程会话由 Web 端用户在用，联络派出的轮次走回执送回联络，均不应打扰任务侧提醒
+      if (!mirror && extra?.ledBy !== 'companion') attentionService.request()
     },
-    onError: (_runId: string, error: string, extra?: { aborted?: boolean }) => {
+    onError: (_runId: string, error: string, extra?: { aborted?: boolean; ledBy?: import('@shared/types').AssignedBy }) => {
       const safe = toSafeErrorMessage(error)
-      send('agent:error', { error: safe, aborted: extra?.aborted === true })
+      send('agent:error', {
+        error: safe,
+        aborted: extra?.aborted === true,
+        ...(extra?.ledBy ? { ledBy: extra.ledBy } : {}),
+      })
       mirror?.onAgentError(safe)
-      if (!mirror) attentionService.request()
+      if (!mirror && extra?.ledBy !== 'companion') attentionService.request()
     }
   }
 }
@@ -4627,7 +5293,47 @@ async function rendererRunCallbacks(
 }
 
 // 往一场对话里说一句：正在跑就补进这一轮，否则开新一轮——由那场对话自己决定，界面按返回结果显示
-ipcMain.handle('agent:say', async (event, { agentKey, surface, message, context, config, profileId }: {
+/**
+ * 将 context.images 中已外化为 sft-local://history-image/... 的历史截图在主进程直接读回 data URL，
+ * 供模型视觉 API 使用（绕开渲染进程 CSP/CORS 限制，零网络开销）。
+ */
+async function resolveLocalHistoryImageDataUrls(images?: string[]): Promise<string[] | undefined> {
+  if (!images || images.length === 0) return images
+  if (!images.some(u => typeof u === 'string' && u.startsWith('sft-local://history-image/'))) {
+    return images
+  }
+  const imagesBase = path.join(app.getPath('userData'), 'history', 'images')
+  const mimeByExt: Record<string, string> = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+  }
+  const resolved: string[] = []
+  for (const img of images) {
+    if (!img) continue
+    if (!img.startsWith('sft-local://history-image/')) {
+      resolved.push(img)
+      continue
+    }
+    try {
+      const url = new URL(img)
+      const segments = url.pathname.split('/').filter(Boolean)
+      const filePath = path.join(imagesBase, ...segments)
+      if (!filePath.startsWith(imagesBase + path.sep) && filePath !== imagesBase) continue
+      const buf = await fs.promises.readFile(filePath)
+      const ext = path.extname(filePath).slice(1).toLowerCase()
+      const mime = mimeByExt[ext] || 'image/png'
+      resolved.push(`data:${mime};base64,${buf.toString('base64')}`)
+    } catch (err) {
+      log.warn('主进程读取历史图片失败，已跳过:', img, err)
+    }
+  }
+  return resolved
+}
+
+ipcMain.handle('agent:say', async (event, { agentKey, surface, message, context, config, profileId, thinkingMode }: {
   /** 终端形态 = tabId；助手形态 = 前端的 agentId */
   agentKey: string
   surface: 'assistant' | 'terminal'
@@ -4635,6 +5341,7 @@ ipcMain.handle('agent:say', async (event, { agentKey, surface, message, context,
   context: AgentContext
   config?: Partial<import('./services/agent/types').AgentConfig>
   profileId?: string
+  thinkingMode?: import('@shared/types').ThinkingMode | null
 }): Promise<SayResult> => {
   await ensureSkillsChangedBridge()
   const fullConfig = { ...config, debugMode: configService.getAgentDebugMode() }
@@ -4642,7 +5349,17 @@ ipcMain.handle('agent:say', async (event, { agentKey, surface, message, context,
   const { callbacks, mirror } = await rendererRunCallbacks(event.sender, agentKey, surface)
 
   try {
-    const said = await agentService.say(agentKey, message, context, { surface, config: fullConfig, profileId, callbacks })
+    const resolvedImages = await resolveLocalHistoryImageDataUrls(context?.images)
+    const effectiveContext = resolvedImages !== context?.images
+      ? { ...context, images: resolvedImages }
+      : context
+    const said = await agentService.say(agentKey, message, effectiveContext, {
+      surface,
+      config: fullConfig,
+      profileId,
+      ...(thinkingMode !== undefined ? { thinkingMode } : {}),
+      callbacks,
+    })
     return said.outcome === 'supplemented'
       ? { success: true, outcome: 'supplemented' }
       : { success: true, outcome: 'ran', result: said.result }
@@ -4959,6 +5676,25 @@ ipcMain.handle('agent:forkTask', async (_event, opts: {
   return await agentService.forkTask(opts)
 })
 
+ipcMain.handle('agent:truncateBeforeStep', async (_event, opts: {
+  agentKey: string
+  stepId: string
+  sessionId?: string
+  surface: 'assistant' | 'terminal'
+}) => {
+  const { agentService } = await rt()
+  const res = await agentService.truncateBeforeStep(opts)
+  if (!res.success) return res
+  const steps = res.steps
+    .map(step => serializeAgentStepForIpc(step))
+    .filter((step): step is NonNullable<typeof step> => step !== null)
+  return {
+    success: true as const,
+    sessionId: res.sessionId,
+    steps
+  }
+})
+
 ipcMain.handle('agent:extractTaskFromCompanion', async (event, opts: {
   newAgentId: string
   anchorTaskIndex?: number
@@ -4976,7 +5712,7 @@ ipcMain.handle('agent:extractTaskFromCompanion', async (event, opts: {
   })
 })
 
-ipcMain.handle('agent:updateConfig', async (_event, ptyId: string, config: { executionMode?: ExecutionMode; autoApprovalReview?: boolean; commandTimeout?: number; profileId?: string }) => {
+ipcMain.handle('agent:updateConfig', async (_event, ptyId: string, config: { executionMode?: ExecutionMode; autoApprovalReview?: boolean; commandTimeout?: number; profileId?: string; thinkingMode?: import('@shared/types').ThinkingMode | null }) => {
   const { agentService } = await rt()
   return agentService.updateConfig(ptyId, config)
 })
@@ -5563,12 +6299,19 @@ const conv = async () => {
   return manager
 }
 
+/** 前端渲染/列表读取历史时跳过后端模型上下文专用大字段，避免无谓读盘和跨 IPC 拷贝。 */
+const UI_HISTORY_READ_OPTIONS = {
+  omitMessages: true,
+  omitArchives: true,
+  omitWorkingContext: true,
+} as const
+
 ipcMain.handle('history:getAgentRecords', async (_event, startDate?: string, endDate?: string) => {
-  return (await conv()).byDateRange(startDate, endDate)
+  return (await conv()).byDateRange(startDate, endDate, UI_HISTORY_READ_OPTIONS)
 })
 
 ipcMain.handle('history:getRecentAgentRecords', async (_event, limit?: number, excludeWakeup?: boolean) => {
-  return (await conv()).recentRecords(limit ?? 5, excludeWakeup ?? false)
+  return (await conv()).recentRecords(limit ?? 5, excludeWakeup ?? false, UI_HISTORY_READ_OPTIONS)
 })
 
 ipcMain.handle('history:listAgentSummaries', async (_event, excludeWakeup?: boolean) => {
@@ -5700,19 +6443,26 @@ ipcMain.handle('history:abortSearchAgentRecords', (event) => {
   abortHistorySearchForSender(event.sender.id)
 })
 
-ipcMain.handle('history:getAgentRecordById', async (_event, id: string) => {
-  return (await conv()).getRecord(id)
+ipcMain.handle('history:getAgentRecordById', async (_event, id: string, options?: { omitSteps?: boolean }) => {
+  const readOptions = options?.omitSteps
+    ? { ...UI_HISTORY_READ_OPTIONS, omitSteps: true }
+    : UI_HISTORY_READ_OPTIONS
+  return (await conv()).getRecordAsync(id, readOptions)
 })
 
 ipcMain.handle('history:getRecentByAgentKey', async (_event, agentKey: string, limit?: number) => {
-  return (await conv()).recentByAgentKey(agentKey, limit ?? 10)
+  return (await conv()).recentByAgentKey(agentKey, limit ?? 10, UI_HISTORY_READ_OPTIONS)
 })
 
 // 联络（companion）tab 重启后恢复历史展示：返回最近 N 条 companion record 的合并视图。
 // 合并逻辑的真相源在后端 `Companion.getMergedViewRecord`，前端不再复制一份等价实现。
 ipcMain.handle('history:getCompanionMergedView', async () => {
   const { agentService } = await rt()
-  return agentService.getCompanionMergedViewRecord()
+  const merged = agentService.getCompanionMergedViewRecord()
+  if (!merged) return undefined
+  // 剥离前端用不到的模型原始上下文与压缩归档，减小跨 IPC Structured Clone 体积
+  const { messages: _m, compressedArchives: _a, workingContext: _w, ...uiView } = merged
+  return uiView
 })
 
 ipcMain.handle('history:readTeamArtifacts', async (_event, sessionId: string, team: import('@shared/types').TeamArtifactSource) => {
@@ -6375,6 +7125,51 @@ ipcMain.handle('localFs:previewArtifact', async (_event, filePath: string, rende
   }
 })
 
+// Word / WPS 内置审阅模式：列出与接受/拒绝原生修订（w:ins / w:del）
+const WORD_REVIEW_EXTS = new Set(['.docx', '.wps', '.wpt'])
+const WORD_REVIEW_TARGET_RE = /^\/revision(?:\[[^\]]+\])?$/
+
+ipcMain.handle('wordReview:list', async (_event, filePath: string) => {
+  try {
+    if (typeof filePath !== 'string' || !WORD_REVIEW_EXTS.has(path.extname(filePath).toLowerCase()) || !fs.existsSync(filePath)) {
+      return { success: false, revisions: [], error: 'Unsupported or missing document' }
+    }
+    const { OfficeCli } = await import('./services/office/officecli')
+    if (!OfficeCli.locate()) {
+      return { success: false, revisions: [], error: 'officecli unavailable' }
+    }
+    const revisions = await OfficeCli.create().listRevisions(filePath)
+    return { success: true, revisions }
+  } catch (error) {
+    return { success: false, revisions: [], error: error instanceof Error ? error.message : 'Failed to list revisions' }
+  }
+})
+
+ipcMain.handle('wordReview:apply', async (_event, filePath: string, target: string, action: 'accept' | 'reject') => {
+  try {
+    if (typeof filePath !== 'string' || !WORD_REVIEW_EXTS.has(path.extname(filePath).toLowerCase()) || !fs.existsSync(filePath)) {
+      return { success: false, revisions: [], error: 'Unsupported or missing document' }
+    }
+    if (typeof target !== 'string' || !WORD_REVIEW_TARGET_RE.test(target.trim())) {
+      return { success: false, revisions: [], error: 'Invalid revision target' }
+    }
+    if (action !== 'accept' && action !== 'reject') {
+      return { success: false, revisions: [], error: 'Invalid revision action' }
+    }
+    const { OfficeCli } = await import('./services/office/officecli')
+    if (!OfficeCli.locate()) {
+      return { success: false, revisions: [], error: 'officecli unavailable' }
+    }
+    // 审阅接受/拒绝不可逆：首次落盘前自动在旁保留 .bak 原件
+    const { snapshotOfficeFileBeforeOverwrite } = await import('./services/agent/skills/office-file-backup')
+    snapshotOfficeFileBeforeOverwrite(filePath, 'word-review-ui')
+    const result = await OfficeCli.create().reviewRevisions(filePath, target.trim(), action)
+    return { success: true, previewHtml: result.previewHtml, revisions: result.revisions }
+  } catch (error) {
+    return { success: false, revisions: [], error: error instanceof Error ? error.message : 'Failed to review revisions' }
+  }
+})
+
 // 在系统浏览器打开外部 URL（仅 http/https，防协议滥用）
 ipcMain.handle('localFs:openExternal', async (_event, url: string) => {
   try {
@@ -6838,6 +7633,7 @@ ipcMain.handle('mcp:updateServer', async (_event, server: McpServerConfig) => {
   }
   configService.updateMcpServer(server)
   mcpService.patchConnectedConfig(server)
+  mcpAutoReconnect.syncPendingState()
 })
 
 // 删除 MCP 服务器
@@ -6845,6 +7641,7 @@ ipcMain.handle('mcp:deleteServer', async (_event, id: string) => {
   // 先断开连接
   await mcpService.disconnect(id)
   configService.deleteMcpServer(id)
+  mcpAutoReconnect.syncPendingState()
 })
 
 // 连接到 MCP 服务器
@@ -6935,31 +7732,78 @@ ipcMain.handle('mcp:isConnected', async (_event, serverId: string) => {
   return mcpService.isConnected(serverId)
 })
 
-// 连接所有启用的 MCP 服务器
+// 连接所有启用的 MCP 服务器（启动时静默并发连接：已有 OAuth token 自动续期，缺 token 不主动弹浏览器）
 ipcMain.handle('mcp:connectEnabledServers', async () => {
   const servers = configService.getEnabledMcpServers()
-  const results: Array<{ id: string; success: boolean; error?: string }> = []
-  
-  for (const server of servers) {
-    try {
-      await mcpService.connect(server)
-      results.push({ id: server.id, success: true })
-    } catch (error) {
-      results.push({ 
-        id: server.id, 
-        success: false, 
-        error: errMsg(error, 'error.connectFailed') 
-      })
-    }
-  }
-  
+  const results = await Promise.all(
+    servers.map(async (server) => {
+      try {
+        await mcpService.ensureConnected(server, { interactiveAuth: false })
+        return { id: server.id, name: server.name, success: true }
+      } catch (error) {
+        const status = mcpService.getServerStatuses().find(s => s.id === server.id)
+        const classified = classifyMcpConnectError(error)
+        return {
+          id: server.id,
+          name: server.name,
+          success: false,
+          error: status?.error || classified.message || errMsg(error, 'error.connectFailed'),
+          errorKind: status?.errorKind ?? classified.kind,
+        }
+      }
+    })
+  )
+
+  mcpAutoReconnect.scheduleIfNeeded()
   return results
+})
+
+// 渲染进程感知到网络恢复时通知主进程，立即尝试重连因网络中断未连上的 MCP 连接器
+ipcMain.handle('mcp:notifyNetworkOnline', () => {
+  mcpAutoReconnect.notifyNetworkOnline()
 })
 
 // 断开所有 MCP 连接
 ipcMain.handle('mcp:disconnectAll', async () => {
   await mcpService.disconnectAll()
 })
+
+// 查询 MCP 服务器是否已保存 OAuth 授权凭据
+ipcMain.handle('mcp:hasOAuthTokens', async (_event, serverId: string) => {
+  return mcpService.hasOAuthTokens(serverId)
+})
+
+// 清除 MCP 服务器的 OAuth 授权凭据
+ipcMain.handle('mcp:clearOAuthCredentials', async (_event, serverId: string) => {
+  await mcpService.clearOAuthCredentials(serverId)
+  return { success: true }
+})
+
+// 响应 MCP Server 的 Elicitation 请求
+ipcMain.handle(
+  'mcp:respondElicitation',
+  async (
+    _event,
+    requestId: string,
+    response: import('@shared/types').McpElicitationResponse
+  ) => {
+    const entry = pendingMcpElicitations.get(requestId)
+    if (!entry) return { success: false }
+    pendingMcpElicitations.delete(requestId)
+    if (entry.mode === 'url' && response.action === 'accept' && entry.url) {
+      try {
+        const parsed = new URL(entry.url)
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          await shell.openExternal(entry.url)
+        }
+      } catch (err) {
+        log.warn('Failed to open MCP elicitation URL:', err)
+      }
+    }
+    entry.resolve(response)
+    return { success: true }
+  }
+)
 
 // ==================== 插件系统相关 ====================
 
@@ -7110,6 +7954,87 @@ ipcMain.handle('browserBridge:uninstall', async () => {
 
 ipcMain.handle('browserBridge:openExtensionGuide', async (_event, browser: BrowserBridgeBrowser) => {
   await getBrowserBridgeService().openExtensionGuide(browser)
+})
+
+// ==================== 操作电脑（Computer Use / CUA） ====================
+
+ipcMain.handle('cua:getStatus', async () => {
+  return getCuaOverviewStatus(configService)
+})
+
+ipcMain.handle('cua:setEnabled', async (_event, enabled: boolean) => {
+  try {
+    new BuiltinSkillEnablement(configService).setEnabled(COMPUTER_USE_SKILL_ID, Boolean(enabled))
+    return { success: true, status: getCuaOverviewStatus(configService) }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    log.error('Failed to set computer-use enabled:', error)
+    return { success: false, error: msg }
+  }
+})
+
+ipcMain.handle('cua:setWorkMode', async (_event, mode: 'background' | 'foreground') => {
+  try {
+    setCuaWorkMode(configService, mode === 'foreground' ? 'foreground' : 'background')
+    return { success: true, status: getCuaOverviewStatus(configService) }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    log.error('Failed to set computer-use work mode:', error)
+    return { success: false, error: msg }
+  }
+})
+
+ipcMain.handle('cua:install', async () => {
+  try {
+    await installCuaDriver()
+    return { success: true, status: getCuaOverviewStatus(configService) }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    log.error('Failed to install cua-driver:', error)
+    return { success: false, error: msg, status: getCuaOverviewStatus(configService) }
+  }
+})
+
+ipcMain.handle('cua:importLocal', async () => {
+  try {
+    const win = BrowserWindow.getFocusedWindow() ?? mainWindow
+    const result = await dialog.showOpenDialog(win ?? undefined as any, {
+      title: '选择操作电脑驱动压缩包',
+      properties: ['openFile'],
+      filters: [
+        { name: '驱动压缩包', extensions: ['gz', 'tgz', 'zip'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    })
+    if (result.canceled || result.filePaths.length === 0) {
+      return { success: false, canceled: true }
+    }
+    await installCuaDriverFromArchive(result.filePaths[0])
+    return { success: true, status: getCuaOverviewStatus(configService) }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    log.error('Failed to import cua-driver:', error)
+    return { success: false, error: msg, status: getCuaOverviewStatus(configService) }
+  }
+})
+
+ipcMain.handle('cua:uninstall', async () => {
+  try {
+    await uninstallCuaDriverAndStop()
+    return { success: true, status: getCuaOverviewStatus(configService) }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    log.error('Failed to uninstall cua-driver:', error)
+    return { success: false, error: msg, status: getCuaOverviewStatus(configService) }
+  }
+})
+
+ipcMain.handle('cua:checkPermissions', async () => {
+  return checkCuaPermissions()
+})
+
+ipcMain.handle('cua:openPermissionSettings', async (_event, kind: 'screen' | 'accessibility') => {
+  return openCuaPermissionSettings(kind)
 })
 
 // ==================== 内置技能相关 ====================
@@ -7751,10 +8676,21 @@ ipcMain.handle('contextKnowledge:setMaxDocChars', async (_event, chars: unknown)
 // 设置邮箱凭据
 ipcMain.handle('email:setCredential', async (_event, accountId: string, credential: string) => {
   await setEmailCredential(accountId, credential)
+  // 密码更新后关闭技能侧旧连接，并通知已运行的 EmailSensor 热重连该账户
+  await closeEmailSession(accountId).catch(() => {})
+  try {
+    const sensorSvc = await ensureSensorService()
+    if (sensorSvc.email.running) {
+      void sensorSvc.email.reconnectAccount(accountId).catch(err => {
+        log.warn(`EmailSensor reconnect after credential update failed (${accountId}):`, err)
+      })
+    }
+  } catch { /* ignore */ }
 })
 
 // 删除邮箱凭据
 ipcMain.handle('email:deleteCredential', async (_event, accountId: string) => {
+  await closeEmailSession(accountId).catch(() => {})
   return await deleteEmailCredential(accountId)
 })
 
@@ -7792,10 +8728,20 @@ ipcMain.handle('email:syncAccounts', async (_event, accounts: Array<{
       }
     }).filter(a => a.imapHost)
 
-    await (await ensureSensorService()).email.configureAccounts(
+    const sensorSvc = await ensureSensorService()
+    await sensorSvc.email.configureAccounts(
       sensorAccounts,
       (accountId) => getEmailCredential(accountId)
     )
+    if (sensorSvc.running) {
+      if (sensorSvc.email.shouldAutoStart() && !sensorSvc.email.running) {
+        void sensorSvc.email.start().catch(err => {
+          log.error('Email: Failed to start sensor after account sync:', err)
+        })
+      } else if (!sensorSvc.email.shouldAutoStart() && sensorSvc.email.running) {
+        await sensorSvc.email.stop()
+      }
+    }
 
     log.info(`Email: Synced ${accounts.length} account(s) to skill + ${sensorAccounts.length} to sensor`)
   } catch (err) {
@@ -8001,10 +8947,21 @@ ipcMain.handle('email:verifyAccount', async (_event, account: {
 // 设置日历凭据
 ipcMain.handle('calendar:setCredential', async (_event, accountId: string, credential: string) => {
   await setCalendarCredential(accountId, credential)
+  // 密码更新后关闭技能侧旧连接，并通知已运行的 CalendarSensor 热重连该账户
+  await closeCalendarSession(accountId).catch(() => {})
+  try {
+    const sensorSvc = await ensureSensorService()
+    if (sensorSvc.calendar.running) {
+      void sensorSvc.calendar.reconnectAccount(accountId).catch(err => {
+        log.warn(`CalendarSensor reconnect after credential update failed (${accountId}):`, err)
+      })
+    }
+  } catch { /* ignore */ }
 })
 
 // 删除日历凭据
 ipcMain.handle('calendar:deleteCredential', async (_event, accountId: string) => {
+  await closeCalendarSession(accountId).catch(() => {})
   return await deleteCalendarCredential(accountId)
 })
 
@@ -8029,15 +8986,119 @@ ipcMain.handle('calendar:syncAccounts', async (_event, accounts: Array<{
       serverUrl: a.serverUrl
     }))
 
-    await (await ensureSensorService()).calendar.configureAccounts(
+    const sensorSvc = await ensureSensorService()
+    await sensorSvc.calendar.configureAccounts(
       sensorAccounts,
       (accountId) => getCalendarCredential(accountId)
     )
+    if (sensorSvc.running) {
+      if (sensorSvc.calendar.shouldAutoStart() && !sensorSvc.calendar.running) {
+        void sensorSvc.calendar.start().catch(err => {
+          log.error('Calendar: Failed to start sensor after account sync:', err)
+        })
+      } else if (!sensorSvc.calendar.shouldAutoStart() && sensorSvc.calendar.running) {
+        await sensorSvc.calendar.stop()
+      }
+    }
 
     log.info(`Calendar: Synced ${accounts.length} account(s) to skill + sensor`)
   } catch (err) {
     log.error('Calendar: Failed to sync accounts to sensor:', err)
   }
+})
+
+ipcMain.handle('calendar:getSyncStatus', async () => {
+  const sensor = (await ensureSensorService()).calendar
+  const saved = configService.get('calendarSyncIntervalMinutes' as any)
+  const intervalMinutes = typeof saved === 'number' && Number.isFinite(saved) && saved >= 0
+    ? saved
+    : sensor.getSyncIntervalMinutes()
+  return {
+    intervalMinutes,
+    lastSyncedAt: sensor.getLastSyncedAt()
+  }
+})
+
+ipcMain.handle('calendar:setSyncInterval', async (_event, minutes: number) => {
+  const normalized = Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes) : 15
+  configService.set('calendarSyncIntervalMinutes' as any, normalized)
+  const sensor = (await ensureSensorService()).calendar
+  sensor.setSyncIntervalMinutes(normalized)
+  return { intervalMinutes: normalized }
+})
+
+ipcMain.handle('calendar:syncNow', async () => {
+  const sensor = (await ensureSensorService()).calendar
+  const res = await sensor.syncNow()
+  broadcastCalendarChanged()
+  return res
+})
+
+function broadcastCalendarChanged(): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    try {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('calendar:changed')
+      }
+    } catch (e) {
+      log.warn('calendar:changed broadcast failed:', e)
+    }
+  }
+}
+
+getCalendarService().onChanged(broadcastCalendarChanged)
+
+ipcMain.handle('calendar:listAccounts', async () => {
+  return getCalendarService().listAccounts()
+})
+
+ipcMain.handle('calendar:listEvents', async (_event, params: CalendarListEventsParams) => {
+  return await getCalendarService().listEvents(params)
+})
+
+ipcMain.handle('calendar:createEvent', async (_event, input: CalendarCreateEventInput) => {
+  return await getCalendarService().createEvent(input)
+})
+
+ipcMain.handle('calendar:updateEvent', async (_event, input: CalendarUpdateEventInput) => {
+  return await getCalendarService().updateEvent(input)
+})
+
+ipcMain.handle('calendar:deleteEvent', async (_event, input: CalendarDeleteEventInput) => {
+  return await getCalendarService().deleteEvent(input)
+})
+
+ipcMain.handle('calendar:openWindow', async (_event, params?: { view?: 'schedule' | 'todos' }) => {
+  createCalendarWindow(params?.view)
+  return { ok: true }
+})
+
+ipcMain.handle('calendar:getWindowInitView', async () => {
+  const view = calendarWindowInitialView
+  calendarWindowInitialView = null
+  return view
+})
+
+ipcMain.handle('calendar:openSettingsInMain', async (_event, params?: { tab?: string; section?: string }) => {
+  const target = focusMainWindowForHandoff()
+  if (target && !target.webContents.isDestroyed()) {
+    target.webContents.send('calendarWindow:openSettings', params ?? {})
+    return { ok: true }
+  }
+  return { ok: false }
+})
+
+ipcMain.handle('calendar:handoffToMain', async (_event, params: {
+  kind: 'assistant' | 'companion'
+  title?: string
+  initialMessage?: string
+}) => {
+  const target = focusMainWindowForHandoff()
+  if (target && !target.webContents.isDestroyed()) {
+    target.webContents.send('calendarWindow:handoff', params)
+    return { ok: true }
+  }
+  return { ok: false }
 })
 
 // 测试日历连接

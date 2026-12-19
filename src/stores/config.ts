@@ -1,13 +1,13 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
-import { effectiveJumpHost, jumpHostFromGroup, type AiEndpoint, type AiEndpointModel, type AiModelType, type AiProfile, type ApiFormat, type ExecutionMode, type JumpHostConfig, type ProactiveCompactStyle, type SessionSortBy, type SshEncoding, type SystemColorScheme, type UiThemeMode } from '@shared/types'
+import { effectiveJumpHost, jumpHostFromGroup, type AiEndpoint, type AiEndpointModel, type AiModelType, type AiProfile, type ApiFormat, type CalendarProvider, type ExecutionMode, type JumpHostConfig, type ProactiveCompactStyle, type SessionSortBy, type SshEncoding, type SystemColorScheme, type UiThemeMode } from '@shared/types'
 import { clampUiZoomFactor, DEFAULT_CUE_SOUND_SETTINGS, DEFAULT_PROACTIVE_COMPACT, DEFAULT_UI_THEME, DEFAULT_UI_THEME_MODE, normalizeCueSoundSettings, normalizeProactiveCompact, resolveEffectiveUiTheme, UI_ZOOM_DEFAULT } from '@shared/types'
 import { applyAiEndpoint, normalizeAiEndpointSyncBook, removeAiEndpoint, sanitizeAiEndpoints, type AiEndpointSyncBook } from '@shared/ai-endpoint'
 import { setLocale, type LocaleType } from '../i18n'
 import { uiThemes, type UiThemeName } from '../themes/ui-themes'
 import { setLogLevel as setFrontendLogLevel, type LogLevel } from '../utils/logger'
 
-export type { AiEndpoint, AiEndpointModel, AiModelType, AiProfile, ApiFormat, JumpHostConfig, SshEncoding }
+export type { AiEndpoint, AiEndpointModel, AiModelType, AiProfile, ApiFormat, CalendarProvider, JumpHostConfig, SshEncoding }
 
 // 快捷键配置（值为 Electron Accelerator 格式，空字符串表示禁用）
 export interface KeyboardShortcuts {
@@ -205,9 +205,6 @@ export interface EmailAccount {
 }
 
 // ==================== 日历账户配置 ====================
-
-// 日历服务商类型
-export type CalendarProvider = 'google' | 'icloud' | 'outlook' | 'wecom' | 'caldav'
 
 // 预置 CalDAV 服务器配置
 export const CALENDAR_PROVIDER_CONFIGS: Record<Exclude<CalendarProvider, 'caldav'>, {
@@ -412,6 +409,11 @@ export const useConfigStore = defineStore('config', () => {
 
   // 日历账户
   const calendarAccounts = ref<CalendarAccount[]>([])
+  // 日程面板新建日程默认时长（分钟，默认 30）
+  const calendarDefaultDurationMinutes = ref<number>(30)
+  // 日程面板每日默认显示时段（小时，默认 08:00 - 22:00）
+  const calendarDayStartHour = ref<number>(8)
+  const calendarDayEndHour = ref<number>(22)
 
   // 快捷键设置
   const keyboardShortcuts = ref<KeyboardShortcuts>({ ...DEFAULT_KEYBOARD_SHORTCUTS })
@@ -487,6 +489,8 @@ export const useConfigStore = defineStore('config', () => {
         savedUiZoomFactor, savedProactiveCompact, savedAutoApprovalReview, savedExecutionMode,
         savedShowSessionTokenUsage,
         savedAiEndpoints, savedAiEndpointSync,
+        savedCalendarDefaultDurationMinutes,
+        savedCalendarDayStartHour, savedCalendarDayEndHour,
       ] = await Promise.all([
         window.electronAPI.config.getAiProfiles(),
         window.electronAPI.config.getActiveAiProfile(),
@@ -532,6 +536,9 @@ export const useConfigStore = defineStore('config', () => {
         window.electronAPI.config.get('showSessionTokenUsage') as Promise<boolean | undefined>,
         window.electronAPI.config.get('aiEndpoints') as Promise<AiEndpoint[] | undefined>,
         window.electronAPI.config.get('aiEndpointSync') as Promise<AiEndpointSyncBook | undefined>,
+        window.electronAPI.config.get('calendarDefaultDurationMinutes') as Promise<number | undefined>,
+        window.electronAPI.config.get('calendarDayStartHour') as Promise<number | undefined>,
+        window.electronAPI.config.get('calendarDayEndHour') as Promise<number | undefined>,
       ])
 
       // 批量赋值
@@ -599,6 +606,10 @@ export const useConfigStore = defineStore('config', () => {
       executionMode.value =
         savedExecutionMode === 'strict' || savedExecutionMode === 'free' ? savedExecutionMode : 'relaxed'
       calendarAccounts.value = calAccounts || []
+      calendarDefaultDurationMinutes.value = normalizeCalendarDefaultDuration(savedCalendarDefaultDurationMinutes)
+      const normalizedVisibleHours = normalizeCalendarVisibleHours(savedCalendarDayStartHour, savedCalendarDayEndHour)
+      calendarDayStartHour.value = normalizedVisibleHours.startHour
+      calendarDayEndHour.value = normalizedVisibleHours.endHour
       if (savedTtsSettings && typeof savedTtsSettings === 'object') {
         ttsSettings.value = { ...ttsSettings.value, ...savedTtsSettings }
       }
@@ -621,11 +632,12 @@ export const useConfigStore = defineStore('config', () => {
           : {}
 
       // 后端同步（不阻塞主流程）
-      if (emailAccounts.value.length > 0) {
+      // 同步邮箱/日历账户到主进程（包含空列表，确保删光账户时能及时停止传感器）
+      if (window.electronAPI.email) {
         const plainAccounts = JSON.parse(JSON.stringify(emailAccounts.value))
         window.electronAPI.email.syncAccounts(plainAccounts).catch(() => {})
       }
-      if (calendarAccounts.value.length > 0 && window.electronAPI.calendar) {
+      if (window.electronAPI.calendar) {
         const plainCalAccounts = JSON.parse(JSON.stringify(calendarAccounts.value))
         window.electronAPI.calendar.syncAccounts(plainCalAccounts).catch(() => {})
       }
@@ -721,6 +733,17 @@ export const useConfigStore = defineStore('config', () => {
     // 如果是第一个，自动设为激活
     if (aiProfiles.value.length === 1) {
       await setActiveAiProfile(profile.id)
+    }
+  }
+
+  async function addAiProfiles(profiles: AiProfile[]): Promise<void> {
+    if (profiles.length === 0) return
+    const wasEmpty = aiProfiles.value.length === 0
+    aiProfiles.value.push(...profiles)
+    await saveAiProfiles()
+
+    if (wasEmpty) {
+      await setActiveAiProfile(profiles[0].id)
     }
   }
 
@@ -1210,6 +1233,34 @@ export const useConfigStore = defineStore('config', () => {
     }
   }
 
+  function normalizeCalendarDefaultDuration(minutes: unknown): number {
+    const n = typeof minutes === 'number' && Number.isFinite(minutes) ? Math.round(minutes) : 30
+    return Math.max(15, Math.min(240, n))
+  }
+
+  async function setCalendarDefaultDurationMinutes(minutes: number): Promise<void> {
+    const normalized = normalizeCalendarDefaultDuration(minutes)
+    calendarDefaultDurationMinutes.value = normalized
+    await window.electronAPI.config.set('calendarDefaultDurationMinutes', normalized)
+  }
+
+  function normalizeCalendarVisibleHours(start: unknown, end: unknown): { startHour: number; endHour: number } {
+    const s = typeof start === 'number' && Number.isFinite(start) ? Math.max(0, Math.min(23, Math.round(start))) : 8
+    const rawE = typeof end === 'number' && Number.isFinite(end) ? Math.max(1, Math.min(24, Math.round(end))) : 22
+    const e = rawE <= s ? Math.min(24, s + 1) : rawE
+    return { startHour: s, endHour: e }
+  }
+
+  async function setCalendarVisibleHours(startHour: number, endHour: number): Promise<void> {
+    const normalized = normalizeCalendarVisibleHours(startHour, endHour)
+    calendarDayStartHour.value = normalized.startHour
+    calendarDayEndHour.value = normalized.endHour
+    await Promise.all([
+      window.electronAPI.config.set('calendarDayStartHour', normalized.startHour),
+      window.electronAPI.config.set('calendarDayEndHour', normalized.endHour),
+    ])
+  }
+
   /**
    * 获取日历账户的服务器配置
    */
@@ -1411,6 +1462,7 @@ export const useConfigStore = defineStore('config', () => {
     // 方法
     loadConfig,
     addAiProfile,
+    addAiProfiles,
     updateAiProfile,
     deleteAiProfile,
     reorderAiProfiles,
@@ -1457,6 +1509,11 @@ export const useConfigStore = defineStore('config', () => {
     updateEmailAccountStatus,
     getEmailServerConfig,
     calendarAccounts,
+    calendarDefaultDurationMinutes,
+    setCalendarDefaultDurationMinutes,
+    calendarDayStartHour,
+    calendarDayEndHour,
+    setCalendarVisibleHours,
     addCalendarAccount,
     updateCalendarAccount,
     deleteCalendarAccount,

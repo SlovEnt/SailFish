@@ -32,7 +32,7 @@ import { emptyWaitFeedback, memberFactsPrefix, targetFeedback } from './sub-agen
 import { orgOpeningNote, renderBoard, type BoardSection } from './organization-text'
 import type { OrganizationMemberView, OrganizationTeamView, OrganizationView, TeamReviewState } from '@shared/types'
 import { inferConversationKind } from '@shared/types'
-import { conversationPolicy } from '../../conversation/policy'
+import { roleRegistry } from '../role'
 import { getConfigService } from '../../config.service'
 import { RemoteExecPool, resolveRemoteHost } from '../../remote-exec'
 import { RemoteExpert, type ExpertPartial } from '../remote-access/expert'
@@ -51,8 +51,6 @@ const INLINE_RESULT_MIN = 1000
 const PROGRESS_INTERVAL_MS = 250
 /** 总览是给秘书读的文件，不用像界面那样勤；伙计多时每次重写都要把所有人的步骤过一遍 */
 const OVERVIEW_INTERVAL_MS = 1000
-/** 等伙计时多久看一次用户有没有说话 */
-const USER_SPEECH_POLL_MS = 200
 
 function buildArtifactDir(): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
@@ -657,13 +655,20 @@ function expertLiveSteps(
 function remoteGateFor(config: AgentConfig | undefined, executor: ToolExecutorConfig, toolCallId: string | undefined, toolName: string): RemoteDispatchGate {
   const saved = getConfigService()
   const kind = inferConversationKind(executor.agentId)
+  const agentContext = executor.getAgentContext?.()
+  const ownerRole = roleRegistry.resolve({
+    conversationKind: kind,
+    workbenchKind: agentContext?.workbenchKind,
+    roleId: agentContext?.roleId,
+    terminalType: agentContext?.terminalType,
+  })
   const expertEnv = executor.getRemoteExpertEnv?.()
   return new RemoteDispatchGate({
     sessions: saved.getSshSessions() as readonly SavedSessionRef[],
     groups: saved.getSessionGroups(),
     executionMode: config?.executionMode ?? 'strict',
-    conversationAllows: conversationPolicy(kind).workersMayUseRemoteHosts,
-    attended: !executor.getAgentContext?.()?.unattended,
+    conversationAllows: ownerRole.capabilities.workersMayUseRemoteHosts,
+    attended: !agentContext?.unattended,
     // 有专家时，这一批由专家判；「替我审批」的评审员不再对同一件事重复判
     confirm: (request, toolArgs, displayName, reasons) =>
       executor.waitForConfirmation(
@@ -696,6 +701,8 @@ export function toSubAgentContext(parent: AgentContext): AgentContext {
     mode: _mode,
     sshHost: _sshHost,
     workbenchPrompt: _workbenchPrompt,
+    workbenchKind: _workbenchKind,
+    roleId: _roleId,
     ...rest
   } = parent
   return {
@@ -1494,16 +1501,16 @@ export async function waitAgents(args: Record<string, unknown>, executor: ToolEx
   }
   const timeoutSec = Math.min(Math.max(1, Number(args.timeout) || 120), 600)
 
-  // 等的时候用户说话：这次等待先停下，让主人先回应；伙计照旧在后台干
-  const userSpoke = new AbortController()
-  const spoke = () => executor.hasPendingUserSpeech?.() ?? false
+  // 等的时候用户说话：监听统一用户插话事件信号 0ms 立即让路，伙计照旧在后台干
+  const userSpeechSignal = executor.getUserSpeechSignal?.()
+  const fallbackUserSpoke = new AbortController()
+  if (!userSpeechSignal && (executor.hasPendingUserSpeech?.() ?? false)) {
+    fallbackUserSpoke.abort()
+  }
+  const effectiveUserSpeechSignal = userSpeechSignal ?? fallbackUserSpoke.signal
   const parentSignal = executor.getAbortSignal?.()
   const timeout = AbortSignal.timeout(timeoutSec * 1000)
-  const signal = AbortSignal.any([...(parentSignal ? [parentSignal] : []), timeout, userSpoke.signal])
-  if (spoke()) userSpoke.abort()
-  const poll = executor.hasPendingUserSpeech
-    ? setInterval(() => { if (spoke()) userSpoke.abort() }, USER_SPEECH_POLL_MS)
-    : undefined
+  const signal = AbortSignal.any([...(parentSignal ? [parentSignal] : []), timeout, effectiveUserSpeechSignal])
 
   // 点名的人可能在别的组长名下：那份名册的敲门仍归它的主人，这里只等这些人停下
   const waitGroups = new Map<SubAgentRoster, { names: string[]; consume: boolean }>()
@@ -1531,7 +1538,7 @@ export async function waitAgents(args: Record<string, unknown>, executor: ToolEx
   if (waitGroups.size === 0) waitGroups.set(roster, { names: names ?? [], consume: true })
 
   let news: Awaited<ReturnType<SubAgentRoster['waitForNews']>>
-  try {
+  {
     // 哪一份名册先有消息 / 先都停下就按那次返回：别的名册不再继续等（它们的敲门也不会被领走）
     const groups = [...waitGroups]
     const cancels = groups.map(() => new AbortController())
@@ -1550,8 +1557,6 @@ export async function waitAgents(args: Record<string, unknown>, executor: ToolEx
       ? names.map(name => byName.get(name)).filter((c): c is ChildSnapshot => !!c)
       : results.flatMap(result => result.targets)
     news = { arrived, targets }
-  } finally {
-    if (poll) clearInterval(poll)
   }
   if (executor.isAborted()) {
     return { success: false, output: '', error: t('error.operation_aborted') }
@@ -1564,8 +1569,8 @@ export async function waitAgents(args: Record<string, unknown>, executor: ToolEx
   const stillWorking = news.targets.some(c => c.status === 'pending' || c.status === 'running')
   const headline = news.arrived.length > 0
     ? t('dispatch.wait_arrived', { list: news.arrived.map(c => `${c.name}（${statusLabel(c.status)}）`).join('、') })
-    : userSpoke.signal.aborted
-      ? t('dispatch.wait_user_spoke')
+    : effectiveUserSpeechSignal.aborted
+      ? (executor.acknowledgeUserSpeech?.(), t('dispatch.wait_user_spoke'))
       : stillWorking
         ? t('dispatch.wait_news_timeout', { seconds: timeoutSec })
         : t('dispatch.wait_all_done')

@@ -154,12 +154,18 @@ export function assessAuditedCall(
   const writes = rule.writesTo || hasWriteRedirect
   // allPaths：命令参数 + 写重定向（用于 userData 检查，读+写都查）
   const allPaths = collectWritePaths(call, extraWritePaths)
-  // writePaths：真正的写路径（命令写时含参数路径；只读时仅写重定向目标）
+  // writePaths：真正的写路径（命令写时只含写入目标；只读时仅写重定向目标）
   const redirectPaths = call.redirects
     .filter(r => r.isWrite && r.target)
     .map(r => r.target!)
+  // cp 只有最后一个路径是写入；-t / --target-directory 把目标放在别处，分不清就全部算写入
+  const operandWrites = rule.operandWrite === 'last'
+    && call.paths.length > 1
+    && !call.flags.some(f => f === '-t' || f.startsWith('--target-directory'))
+    ? [call.paths[call.paths.length - 1]!]
+    : call.paths
   const writePaths = rule.writesTo
-    ? [...call.paths, ...redirectPaths, ...extraWritePaths]
+    ? [...operandWrites, ...redirectPaths, ...extraWritePaths]
     : [...redirectPaths, ...extraWritePaths]
   const flagLevel = safeSubcommand ? 'safe' : assessCommandFlags(rule, call.flags)
   const subcommandRisk = assessSubcommandRisk(call)

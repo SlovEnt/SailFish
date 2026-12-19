@@ -37,7 +37,6 @@ const chatStub = {
   pendingConfirm: null,
   executionMode: 'relaxed',
   getAgentStatus: () => ({ state: 'idle' }),
-  getTurnStatus: () => null,
   getState: () => ({ isRunning: false, history: [] as unknown[] }),
   subscribe: () => () => {},
   getConfigValue: () => 'zh-CN'
@@ -175,5 +174,56 @@ describe('Gateway Token 持久化', () => {
     expect(await validate(TOKEN_A)).toBe(true)
     expect(svc.getApiTokenPlaintext()).toBe(TOKEN_A)
     expect(verifyGatewayToken(TOKEN_A, svc.getApiTokenHash())).toBe(true)
+  })
+
+  it('停服状态下重新生成后再用落盘哈希启动，仍保留刚生成的明文展示', async () => {
+    const svc = await startService({ apiToken: TOKEN_A })
+    await svc.stop()
+
+    svc.setApiToken(TOKEN_B)
+    const savedHash = svc.getApiTokenHash()!
+    expect(svc.getApiTokenPlaintext()).toBe(TOKEN_B)
+
+    // 模拟 main.ts gateway:start 仅传入空明文 + 落盘哈希
+    const res = await svc.start({
+      enabled: true,
+      port: 0,
+      host: '127.0.0.1',
+      apiToken: '',
+      apiTokenHash: savedHash
+    })
+    expect(res.success).toBe(true)
+    const addr = (svc as unknown as { server: { address(): { port: number } } }).server.address()
+    baseUrl = `http://127.0.0.1:${addr.port}`
+    expect(svc.getApiTokenPlaintext()).toBe(TOKEN_B)
+    expect(await validate(TOKEN_B)).toBe(true)
+  })
+
+  it('哈希模式下连续多次错误 Token 触发按 IP 限流（429），防止 scrypt 阻塞', async () => {
+    await startService({ apiToken: '', apiTokenHash: hashGatewayToken(TOKEN_A) })
+
+    for (let i = 0; i < 30; i++) {
+      expect(await statusCode({ Authorization: `Bearer wrong-token-${i}` })).toBe(401)
+    }
+    expect(await statusCode({ Authorization: 'Bearer wrong-token-overflow' })).toBe(429)
+  })
+
+  it('/chat 页面内嵌脚本语法合法且在 401 时统一触发重新认证并恢复事件流', async () => {
+    await startService({ apiToken: TOKEN_A })
+
+    const res = await fetch(`${baseUrl}/chat`)
+    expect(res.status).toBe(200)
+    const html = await res.text()
+    const match = html.match(/<script>([\s\S]*?)<\/script>/)
+    expect(match).not.toBeNull()
+    const scriptBody = match![1]
+
+    // 确认内嵌 JS 无语法错误
+    expect(() => new Function(scriptBody)).not.toThrow()
+    // 确认 401 统一清 Token、停重连、弹登录遮罩，并在重新登录后全量刷新历史与重建事件流
+    expect(scriptBody).toContain('function handleUnauthorized(')
+    expect(scriptBody).toContain('if (r.status === 401)')
+    expect(scriptBody).toContain('loadHistory(true);')
+    expect(scriptBody).toContain('connectEventStream();')
   })
 })

@@ -3,9 +3,9 @@
  * 欢迎页组件
  * 程序启动后显示，提供快速启动各类终端的入口
  */
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Bot, SquareTerminal, Monitor, Eye, Upload, Lightbulb, ClipboardCheck } from 'lucide-vue-next'
+import { Bot, SquareTerminal, Monitor, Eye, Upload, Lightbulb, ClipboardCheck, WifiOff } from 'lucide-vue-next'
 import { useConfigStore, type SshSession } from '../stores/config'
 import { useTerminalStore } from '../stores/terminal'
 import MatrixRain from './EasterEgg/MatrixRain.vue'
@@ -15,6 +15,8 @@ import sailfishLogo from 'virtual:oem-app-logo'
 import { useWatchAnomalyCount } from '../composables/useWatchAnomalyCount'
 import { useWelcomeSubtitle } from '../composables/useWelcomeSubtitle'
 import { useFileDropTarget } from '../composables/useFileDropTarget'
+import { useNetworkStatus } from '../composables/useNetworkStatus'
+import { useWelcomeMascotBubble } from '../composables/useWelcomeMascotBubble'
 import { isWorkbenchAvailable } from '../workbench/registry'
 import { isOemFeatureEnabled } from '@shared/oem-features'
 
@@ -23,6 +25,7 @@ const configStore = useConfigStore()
 const terminalStore = useTerminalStore()
 const isSteamBuild = typeof __STEAM_BUILD__ !== 'undefined' && __STEAM_BUILD__
 const welcomeSubtitle = useWelcomeSubtitle(isSteamBuild)
+const { isOnline } = useNetworkStatus()
 const canShowAssistant = !isSteamBuild && isWorkbenchAvailable('assistant')
 const canShowLocal = isWorkbenchAvailable('local')
 const canShowSsh = isWorkbenchAvailable('ssh')
@@ -130,6 +133,12 @@ const handleLogoClick = () => {
   if (logoClickCount.value >= EASTER_EGG_CLICK_COUNT) {
     showMatrixEasterEgg.value = true
     logoClickCount.value = 0
+    return
+  }
+
+  // 正常戳一下旗鱼（非快速狂点冲 20 次彩蛋时），触发一句 AI 随口回应
+  if (logoClickCount.value <= 2) {
+    triggerMascotClickLine()
   }
 }
 
@@ -161,7 +170,61 @@ const props = defineProps<{
   active?: boolean
   /** 欢迎页是否真正展示给用户（启动完成且无全屏遮挡） */
   ready?: boolean
+  /** 觉醒开关状态：已觉醒时启用 AI 旗鱼对话气泡 */
+  awakened?: boolean
 }>()
+
+const BUILTIN_WATCH_IDS = new Set(['__wakeup__', '__daily_patrol__'])
+
+const {
+  bubbleMode,
+  displayedText: mascotBubbleText,
+  isTyping: mascotBubbleTyping,
+  currentQuote: mascotCurrentQuote,
+  setHovered: setMascotHovered,
+  triggerClickLine: triggerMascotClickLine,
+  triggerEventLine: triggerMascotEventLine,
+} = useWelcomeMascotBubble({
+  isOnline,
+  awakened: computed(() => !!props.awakened),
+  active: computed(() => !!props.active),
+  ready: computed(() => !!props.ready),
+  suppressAi: computed(() => isSteamBuild || showOnboardingInvite.value || !canShowAssistant),
+  clickFallbackText: () => t('awaken.mascotClickFallback'),
+})
+
+const handleBubbleClick = () => {
+  if (bubbleMode.value !== 'ai') return
+  const quote = mascotCurrentQuote.value
+  if (!quote?.text || !canShowAssistant) return
+  welcomeComposerRef.value?.setReplyQuote({
+    text: quote.text,
+    eventSummary: quote.eventSummary,
+  })
+}
+
+let unsubMascotEvent: (() => void) | null = null
+let unsubWatchStartedForMascot: (() => void) | null = null
+
+onMounted(() => {
+  unsubMascotEvent = window.electronAPI?.welcome?.onMascotEvent?.((evt) => {
+    if (evt?.summary) triggerMascotEventLine(evt.summary)
+  }) ?? null
+
+  unsubWatchStartedForMascot = window.electronAPI?.watch?.onTaskStarted?.((data) => {
+    if (!data?.watchId || BUILTIN_WATCH_IDS.has(data.watchId)) return
+    const name = (data.watchName || '').trim()
+    if (!name) return
+    triggerMascotEventLine(t('awaken.mascotWatchStarted', { name }))
+  }) ?? null
+})
+
+onUnmounted(() => {
+  unsubMascotEvent?.()
+  unsubMascotEvent = null
+  unsubWatchStartedForMascot?.()
+  unsubWatchStartedForMascot = null
+})
 
 const emit = defineEmits<{
   'open-assistant': []
@@ -304,6 +367,40 @@ onUnmounted(() => {
       <!-- Logo 和标题 -->
       <div class="welcome-header">
         <div class="logo-container" @click="handleLogoClick">
+          <Transition name="offline-bubble-fade">
+            <div
+              v-if="bubbleMode !== 'none'"
+              class="offline-bubble"
+              :class="{
+                'mascot-bubble--ai': bubbleMode === 'ai',
+                'mascot-bubble--thinking': bubbleMode === 'thinking',
+              }"
+              :title="bubbleMode === 'ai' && canShowAssistant ? t('welcome.clickBubbleToReply') : undefined"
+              role="status"
+              aria-live="polite"
+              @mouseenter="bubbleMode === 'ai' && setMascotHovered(true)"
+              @mouseleave="setMascotHovered(false)"
+              @click.stop="handleBubbleClick"
+            >
+              <template v-if="bubbleMode === 'offline'">
+                <WifiOff :size="12" :stroke-width="2" class="offline-bubble-icon" />
+                <span>{{ t('mcp.offlineBubble') }}</span>
+              </template>
+              <template v-else-if="bubbleMode === 'thinking'">
+                <span class="rpg-thinking-dots" aria-hidden="true">
+                  <i /><i /><i />
+                </span>
+              </template>
+              <template v-else>
+                <span class="rpg-bubble-text">{{ mascotBubbleText }}</span>
+                <span v-if="mascotBubbleTyping" class="rpg-cursor" aria-hidden="true" />
+              </template>
+              <svg class="offline-bubble-tail" viewBox="0 0 24 15" aria-hidden="true">
+                <path class="offline-bubble-tail-fill" d="M22 0 H6 C9 4.5 9 9 4 14 C12 12 18 7 22 0 Z" />
+                <path class="offline-bubble-tail-stroke" d="M21.5 0.5 C17.8 7 12 12 4 14 C9 9 9 4.5 6.4 0.5" />
+              </svg>
+            </div>
+          </Transition>
           <div class="logo">
             <span class="logo-float" :class="{ 'is-greeting': showOnboardingInvite }">
               <img :src="sailfishLogo" alt="Sailfish" class="sailfish-logo" />
@@ -677,7 +774,134 @@ onUnmounted(() => {
 }
 
 .logo-container {
+  position: relative;
   transition: transform 0.3s ease;
+}
+
+/* 离线时旗鱼头顶冒出的轻气泡：绝对定位不推偏 logo 中线，扁平底色跟随 12 套主题。
+   留出 18px 间距，避开 .logo-float 向上浮动 10px 时的最高点。 */
+.offline-bubble {
+  position: absolute;
+  bottom: calc(100% + 22px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 13px;
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+  font-size: var(--fs-desc, 12px);
+  line-height: 1.3;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.offline-bubble-tail {
+  position: absolute;
+  left: 50%;
+  top: calc(100% - 1.5px);
+  width: 24px;
+  height: 15px;
+  transform: translateX(-60%);
+  overflow: visible;
+  pointer-events: none;
+}
+
+.offline-bubble-tail-fill {
+  fill: var(--bg-surface);
+}
+
+.offline-bubble-tail-stroke {
+  fill: none;
+  stroke: var(--border-color);
+  stroke-width: 1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.offline-bubble-icon {
+  color: var(--color-warning);
+  flex-shrink: 0;
+}
+
+.mascot-bubble--ai {
+  color: var(--text-primary);
+  pointer-events: auto;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.mascot-bubble--ai:hover {
+  border-color: var(--accent-primary);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.2);
+}
+
+.mascot-bubble--ai:hover .offline-bubble-tail-stroke {
+  stroke: var(--accent-primary);
+}
+
+.mascot-bubble--thinking {
+  padding: 6px 12px;
+}
+
+.rpg-bubble-text {
+  display: inline-block;
+}
+
+.rpg-cursor {
+  display: inline-block;
+  width: 5px;
+  height: 11px;
+  margin-left: 1px;
+  border-radius: 1px;
+  background: var(--accent-primary);
+  opacity: 0.85;
+  animation: rpgCursorBlink 0.65s steps(2, start) infinite;
+}
+
+@keyframes rpgCursorBlink {
+  0%, 100% { opacity: 0.9; }
+  50% { opacity: 0.15; }
+}
+
+.rpg-thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 14px;
+}
+
+.rpg-thinking-dots i {
+  display: block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  animation: rpgDotBounce 1s ease-in-out infinite;
+}
+
+.rpg-thinking-dots i:nth-child(2) { animation-delay: 0.16s; }
+.rpg-thinking-dots i:nth-child(3) { animation-delay: 0.32s; }
+
+@keyframes rpgDotBounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.45; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
+
+.offline-bubble-fade-enter-active,
+.offline-bubble-fade-leave-active {
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.offline-bubble-fade-enter-from,
+.offline-bubble-fade-leave-to {
+  opacity: 0;
+  transform: translateX(-50%) translateY(4px);
 }
 
 .logo-container:hover {

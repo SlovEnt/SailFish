@@ -5,6 +5,7 @@
  */
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { CornerDownRight, X } from 'lucide-vue-next'
 import AiComposer from './AiComposer.vue'
 import AiProfileSelect from './AiProfileSelect.vue'
 import ApprovalModeSelect from './ApprovalModeSelect.vue'
@@ -22,6 +23,7 @@ import { toast } from '../composables/useToast'
 import type { SessionScope } from '@shared/types'
 import { exactSlashCommand, formatSlashInvocation, goalObjectiveFromUserText, parseGoalHint } from '../composables/slash-commands'
 import { rememberLiveGoalFor, revealLiveGoal } from '../composables/goal/live'
+import { formatMascotReplyMessage, type MascotBubbleQuote } from '../composables/useWelcomeMascotBubble'
 
 const props = defineProps<{
   /** 欢迎页是否为当前主界面（切到 tab 时为 false，用于禁用全局 PTT 监听） */
@@ -45,6 +47,7 @@ const composerTabId = ref(WELCOME_COMPOSER_TAB_ID)
 const composerRef = ref<InstanceType<typeof AiComposer> | null>(null)
 const isMounted = ref(false)
 const previewImageUrl = ref<string | null>(null)
+const replyQuote = ref<MascotBubbleQuote | null>(null)
 
 const {
   uploadedDocs,
@@ -114,7 +117,21 @@ const focusComposer = () => {
   composerRef.value?.focusInput()
 }
 
-defineExpose({ ingestAttachmentFiles, focusComposer })
+const setReplyQuote = (quote: MascotBubbleQuote) => {
+  const cleanText = quote.text.trim()
+  if (!cleanText) return
+  replyQuote.value = {
+    text: cleanText,
+    eventSummary: quote.eventSummary?.trim() || undefined,
+  }
+  nextTick(() => composerRef.value?.focusInput())
+}
+
+const clearReplyQuote = () => {
+  replyQuote.value = null
+}
+
+defineExpose({ ingestAttachmentFiles, focusComposer, setReplyQuote })
 
 const selectAttachment = () => {
   const input = document.createElement('input')
@@ -281,6 +298,22 @@ const handlePTTWindowBlur = () => {
 const activeAiProfile = computed(() =>
   configStore.aiProfiles.find(p => p.id === configStore.activeAiProfileId) || null
 )
+const welcomeThinkingMode = ref<import('@shared/types').ThinkingMode | undefined>(undefined)
+
+const handleWelcomeProfileChange = (profileId: string) => {
+  welcomeThinkingMode.value = undefined
+  void configStore.setActiveAiProfile(profileId)
+}
+
+const handleWelcomeProfileWithThinking = (payload: {
+  profileId: string
+  thinkingMode: import('@shared/types').ThinkingMode | undefined
+}) => {
+  welcomeThinkingMode.value = payload.thinkingMode
+  if (payload.profileId !== configStore.activeAiProfileId) {
+    void configStore.setActiveAiProfile(payload.profileId)
+  }
+}
 
 let visionWarningShown = false
 const checkVisionSupport = async () => {
@@ -406,15 +439,43 @@ const handleComposerSubmit = async (message: string, options?: { armGoal?: boole
     ? (JSON.parse(JSON.stringify(welcomeScope.value)) as SessionScope)
     : undefined
   welcomeScope.value = undefined
+  const quoteSnapshot = !options?.armGoal ? replyQuote.value : null
+  replyQuote.value = null
+  const finalMessage = quoteSnapshot
+    ? formatMascotReplyMessage(quoteSnapshot, message)
+    : message
+
   skipDraftPersist = true
   clearImages()
   terminalStore.clearWelcomeComposerDraft()
-  const tabId = terminalStore.createAssistantTab({ activate: false })
-  if (options?.armGoal) {
+
+  const companionTabId = quoteSnapshot ? terminalStore.ensureCompanionTab() : ''
+  const targetCompanion = Boolean(companionTabId)
+  const tabId = targetCompanion
+    ? companionTabId
+    : terminalStore.createAssistantTab({ activate: false })
+
+  if (targetCompanion && quoteSnapshot) {
+    // 1. 持久化旗鱼消息到联络历史，并把内部出处隐形写入 proactive-store 供模型消费
+    const recorded = await window.electronAPI?.welcome?.recordMascotReply?.({
+      quoteText: quoteSnapshot.text,
+      contextHint: quoteSnapshot.eventSummary,
+    }).catch(() => undefined)
+    // 2. 在联络对话流里落一条左侧旗鱼消息，紧接用户的微信式引用回复
+    const ts = recorded?.timestamp ?? Date.now()
+    const noticeId = recorded?.noticeId ?? `mascot-${ts}-${Math.random().toString(36).slice(2, 6)}-notice`
+    terminalStore.addAgentStep(tabId, {
+      id: noticeId,
+      type: 'proactive_notice',
+      content: quoteSnapshot.text,
+      timestamp: ts,
+    })
+  }
+  if (!targetCompanion && options?.armGoal) {
     const tab = terminalStore.tabs.find(t => t.id === tabId)
     const draft = {
       goalId: `pending:${tabId}`,
-      objective: goalObjectiveFromUserText(message),
+      objective: goalObjectiveFromUserText(finalMessage),
       status: 'active' as const,
       tokensUsed: 0,
       timeUsedSeconds: 0,
@@ -430,16 +491,23 @@ const handleComposerSubmit = async (message: string, options?: { armGoal?: boole
   terminalStore.transferUploadedDocs(WELCOME_COMPOSER_TAB_ID, tabId)
   const { useConversationSkillsStore } = await import('../stores/conversation-skills')
   const skillChips = useConversationSkillsStore().transferWelcomeSkills(tabId)
+  const thinkingModeSnapshot = welcomeThinkingMode.value
+  welcomeThinkingMode.value = undefined
   terminalStore.setPendingComposerHandoff(tabId, {
-    message,
+    message: finalMessage,
     images: imagesSnapshot,
     skillIds: skillChips.map(s => s.id),
-    armGoal: options?.armGoal,
+    armGoal: targetCompanion ? undefined : options?.armGoal,
+    thinkingMode: thinkingModeSnapshot,
     scope: scopeSnapshot
   })
   terminalStore.markAssistantSkipOnboarding(tabId)
-  terminalStore.focusHubConversation(tabId)
-  // 任务已切入 Hub 后，关闭首页「初次见面」邀请
+  if (targetCompanion) {
+    terminalStore.setActiveTab(tabId)
+  } else {
+    terminalStore.focusHubConversation(tabId)
+  }
+  // 任务已切入 Hub / 联络后，关闭首页「初次见面」邀请
   void configStore.markAgentOnboardingShown()
 }
 
@@ -490,6 +558,25 @@ onUnmounted(() => {
     data-testid="welcome-composer"
     :class="{ 'has-attachments': hasComposerAttachments }"
   >
+    <Transition name="reply-quote-fade">
+      <div
+        v-if="replyQuote"
+        class="welcome-reply-quote"
+        data-testid="welcome-reply-quote"
+      >
+        <CornerDownRight :size="13" class="welcome-reply-quote-icon" />
+        <span class="welcome-reply-quote-label">{{ t('welcome.replyingToMascot') }}</span>
+        <span class="welcome-reply-quote-text" :title="replyQuote.text">「{{ replyQuote.text }}」</span>
+        <button
+          type="button"
+          class="welcome-reply-quote-close"
+          :title="t('common.cancel')"
+          @click="clearReplyQuote"
+        >
+          <X :size="12" />
+        </button>
+      </div>
+    </Transition>
     <AiComposer
       ref="composerRef"
       embedded
@@ -537,9 +624,12 @@ onUnmounted(() => {
         <AiProfileSelect
           v-if="configStore.aiProfiles.length > 0"
           embedded
+          enable-thinking-menu
           :profiles="configStore.aiProfiles"
           :model-value="configStore.activeAiProfileId"
-          @update:model-value="configStore.setActiveAiProfile"
+          :thinking-mode="welcomeThinkingMode"
+          @update:model-value="handleWelcomeProfileChange"
+          @select-with-thinking="handleWelcomeProfileWithThinking"
         />
       </template>
       <template #footer-right>
@@ -594,6 +684,72 @@ onUnmounted(() => {
   margin-bottom: 18px;
   animation: welcomeComposerEnter 0.3s cubic-bezier(0.16, 1, 0.3, 1) 0.06s forwards;
   opacity: 0;
+}
+
+.welcome-reply-quote {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 2px 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  font-size: var(--fs-desc, 12px);
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.welcome-reply-quote-icon {
+  color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
+.welcome-reply-quote-label {
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.welcome-reply-quote-text {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.welcome-reply-quote-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.welcome-reply-quote-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.reply-quote-fade-enter-active,
+.reply-quote-fade-leave-active {
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.reply-quote-fade-enter-from,
+.reply-quote-fade-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
 }
 
 /* 欢迎页输入区最大高度比面板模式矮，避免把 logo 和卡片都撑出屏幕。

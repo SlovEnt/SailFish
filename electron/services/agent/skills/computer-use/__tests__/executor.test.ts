@@ -1,0 +1,274 @@
+import { describe, it, expect, vi } from 'vitest'
+import type { AgentConfig } from '../../../types'
+import type { ToolExecutorConfig } from '../../../tools/types'
+import { BuiltinSkillEnablement } from '../../enablement'
+import { getSkill } from '../../registry'
+import '../index'
+import { executeCuaTool, type CuaExecutorDeps } from '../executor'
+import { getCuaWorkMode, setCuaWorkMode, CUA_WORK_MODE_CONFIG_KEY } from '../../../../cua'
+
+function makeConfig(
+  executionMode: AgentConfig['executionMode'] = 'relaxed',
+  relaxedConfirmModerate = false
+): AgentConfig {
+  return {
+    executionMode,
+    commandRiskPolicy: relaxedConfirmModerate ? { relaxedConfirmModerate: true } : undefined,
+  } as unknown as AgentConfig
+}
+
+function makeExecutor(approved = true): ToolExecutorConfig {
+  const signal = new AbortController().signal
+  return {
+    addStep: vi.fn(),
+    waitForConfirmation: vi.fn().mockResolvedValue(approved),
+    getAbortSignal: () => signal,
+  } as unknown as ToolExecutorConfig
+}
+
+describe('computer-use builtin skill', () => {
+  it('registers as opt-in (defaultEnabled: false) and respects BuiltinSkillEnablement', () => {
+    const skill = getSkill('computer-use')
+    expect(skill).toBeDefined()
+    expect(skill?.defaultEnabled).toBe(false)
+    expect(skill?.tools.length).toBe(12)
+
+    const store = new Map<string, unknown>()
+    const enablement = new BuiltinSkillEnablement({
+      get: (k: string) => store.get(k),
+      set: (k: string, v: unknown) => store.set(k, v),
+    } as any)
+
+    expect(enablement.isEnabled('computer-use')).toBe(false)
+    enablement.setEnabled('computer-use', true)
+    expect(enablement.isEnabled('computer-use')).toBe(true)
+    expect(store.get('enabledOptInSkills')).toContain('computer-use')
+  })
+
+  it('returns clear guidance when cua-driver is not installed', async () => {
+    const deps: CuaExecutorDeps = {
+      client: { callTool: vi.fn(), dispose: vi.fn() },
+      resolveBinaryPath: () => null,
+      checkPermissions: () => ({ platform: 'darwin', screenRecording: 'granted', accessibility: 'granted', allGranted: true }),
+    }
+    const res = await executeCuaTool('cua_list_windows', '', {}, 'tc-1', makeConfig(), makeExecutor(), deps)
+    expect(res.success).toBe(false)
+    expect(res.error).toContain('设置 → 集成 → 操作电脑')
+  })
+
+  it('reports missing macOS permissions before invoking driver', async () => {
+    const deps: CuaExecutorDeps = {
+      client: { callTool: vi.fn(), dispose: vi.fn() },
+      resolveBinaryPath: () => '/fake/cua-driver',
+      checkPermissions: () => ({ platform: 'darwin', screenRecording: 'denied', accessibility: 'granted', allGranted: false }),
+    }
+    const res = await executeCuaTool('cua_list_windows', '', {}, 'tc-2', makeConfig(), makeExecutor(), deps)
+    expect(res.success).toBe(false)
+    expect(res.error).toContain('屏幕录制')
+    expect(deps.client.callTool).not.toHaveBeenCalled()
+  })
+
+  it('forwards read-only window state with images and skips confirmation', async () => {
+    const callTool = vi.fn().mockResolvedValue({
+      success: true,
+      content: '{"elements": []}',
+      images: ['data:image/png;base64,AAA'],
+    })
+    const deps: CuaExecutorDeps = {
+      client: { callTool, dispose: vi.fn() },
+      resolveBinaryPath: () => '/fake/cua-driver',
+      checkPermissions: () => ({ platform: 'darwin', screenRecording: 'granted', accessibility: 'granted', allGranted: true }),
+    }
+    const executor = makeExecutor()
+    const res = await executeCuaTool(
+      'cua_window_state',
+      '',
+      { pid: 123, window_id: 456 },
+      'tc-3',
+      makeConfig('relaxed', true),
+      executor,
+      deps
+    )
+    expect(res.success).toBe(true)
+    expect(res.images).toEqual(['data:image/png;base64,AAA'])
+    expect(executor.waitForConfirmation).not.toHaveBeenCalled()
+    expect(callTool).toHaveBeenCalledWith(
+      'get_window_state',
+      expect.objectContaining({ pid: 123, window_id: 456, include_screenshot: true }),
+      expect.any(Object)
+    )
+  })
+
+  it('defaults interactive clicks to background delivery and maps double click', async () => {
+    const callTool = vi.fn().mockResolvedValue({ success: true, content: 'clicked' })
+    const deps: CuaExecutorDeps = {
+      client: { callTool, dispose: vi.fn() },
+      resolveBinaryPath: () => '/fake/cua-driver',
+      checkPermissions: () => ({ platform: 'win32', screenRecording: 'granted', accessibility: 'granted', allGranted: true }),
+    }
+    const executor = makeExecutor(true)
+    const res = await executeCuaTool(
+      'cua_click',
+      '',
+      { click_type: 'double', element_token: 'el_1' },
+      'tc-4',
+      makeConfig('relaxed', true),
+      executor,
+      deps
+    )
+    expect(res.success).toBe(true)
+    expect(executor.waitForConfirmation).toHaveBeenCalledOnce()
+    expect(callTool).toHaveBeenCalledWith(
+      'double_click',
+      { element_token: 'el_1', delivery_mode: 'background' },
+      expect.any(Object)
+    )
+  })
+
+  it('routes cua_press_key to hotkey when keys array is provided', async () => {
+    const callTool = vi.fn().mockResolvedValue({ success: true, content: 'ok' })
+    const deps: CuaExecutorDeps = {
+      client: { callTool, dispose: vi.fn() },
+      resolveBinaryPath: () => '/fake/cua-driver',
+      checkPermissions: () => ({ platform: 'win32', screenRecording: 'granted', accessibility: 'granted', allGranted: true }),
+    }
+    const res = await executeCuaTool(
+      'cua_press_key',
+      '',
+      { keys: ['cmd', 'v'] },
+      'tc-5',
+      makeConfig('free'),
+      makeExecutor(),
+      deps
+    )
+    expect(res.success).toBe(true)
+    expect(callTool).toHaveBeenCalledWith(
+      'hotkey',
+      { keys: ['cmd', 'v'], delivery_mode: 'background' },
+      expect.any(Object)
+    )
+  })
+
+  it('passes timeoutMs and AbortSignal through to cua driver client', async () => {
+    const callTool = vi.fn().mockResolvedValue({ success: true, content: 'ok' })
+    const deps: CuaExecutorDeps = {
+      client: { callTool, dispose: vi.fn() },
+      resolveBinaryPath: () => '/fake/cua-driver',
+      checkPermissions: () => ({ platform: 'darwin', screenRecording: 'granted', accessibility: 'granted', allGranted: true }),
+    }
+    const executor = makeExecutor()
+    await executeCuaTool('cua_list_windows', '', {}, 'tc-6', makeConfig('free'), executor, deps)
+    expect(callTool).toHaveBeenCalledWith(
+      'list_windows',
+      { on_screen_only: true },
+      expect.objectContaining({ timeoutMs: 15_000, signal: expect.any(AbortSignal) })
+    )
+  })
+
+  it('defaults work mode to background and persists foreground/background toggles', () => {
+    const store = new Map<string, unknown>()
+    const cfg = {
+      get: (k: string) => store.get(k),
+      set: (k: string, v: unknown) => store.set(k, v),
+    }
+    expect(getCuaWorkMode(cfg)).toBe('background')
+    expect(setCuaWorkMode(cfg, 'foreground')).toBe('foreground')
+    expect(store.get(CUA_WORK_MODE_CONFIG_KEY)).toBe('foreground')
+    expect(getCuaWorkMode(cfg)).toBe('foreground')
+    expect(setCuaWorkMode(cfg, 'background')).toBe('background')
+    expect(getCuaWorkMode(cfg)).toBe('background')
+  })
+
+  it('blocks explicit foreground delivery and bring_to_front in background work mode', async () => {
+    const callTool = vi.fn().mockResolvedValue({ success: true, content: 'ok' })
+    const deps: CuaExecutorDeps = {
+      client: { callTool, dispose: vi.fn() },
+      resolveBinaryPath: () => '/fake/cua-driver',
+      checkPermissions: () => ({ platform: 'darwin', screenRecording: 'granted', accessibility: 'granted', allGranted: true }),
+      getWorkMode: () => 'background',
+    }
+
+    const clickRes = await executeCuaTool(
+      'cua_click',
+      '',
+      { element_token: 'el_1', delivery_mode: 'foreground' },
+      'tc-bg-1',
+      makeConfig('free'),
+      makeExecutor(),
+      deps
+    )
+    expect(clickRes.success).toBe(false)
+    expect(clickRes.error).toContain('后台工作模式')
+
+    const frontRes = await executeCuaTool(
+      'cua_window_action',
+      '',
+      { action: 'bring_to_front', pid: 100, window_id: 200 },
+      'tc-bg-2',
+      makeConfig('free'),
+      makeExecutor(),
+      deps
+    )
+    expect(frontRes.success).toBe(false)
+    expect(frontRes.error).toContain('后台工作模式')
+    expect(callTool).not.toHaveBeenCalled()
+  })
+
+  it('uses foreground delivery by default and allows bring_to_front in foreground work mode', async () => {
+    const callTool = vi.fn().mockResolvedValue({ success: true, content: 'ok' })
+    const deps: CuaExecutorDeps = {
+      client: { callTool, dispose: vi.fn() },
+      resolveBinaryPath: () => '/fake/cua-driver',
+      checkPermissions: () => ({ platform: 'darwin', screenRecording: 'granted', accessibility: 'granted', allGranted: true }),
+      getWorkMode: () => 'foreground',
+    }
+
+    const clickRes = await executeCuaTool(
+      'cua_click',
+      '',
+      { element_token: 'el_2' },
+      'tc-fg-1',
+      makeConfig('free'),
+      makeExecutor(),
+      deps
+    )
+    expect(clickRes.success).toBe(true)
+    expect(callTool).toHaveBeenCalledWith(
+      'click',
+      { element_token: 'el_2', delivery_mode: 'foreground' },
+      expect.any(Object)
+    )
+
+    const frontRes = await executeCuaTool(
+      'cua_window_action',
+      '',
+      { action: 'bring_to_front', pid: 100, window_id: 200 },
+      'tc-fg-2',
+      makeConfig('free'),
+      makeExecutor(),
+      deps
+    )
+    expect(frontRes.success).toBe(true)
+    expect(callTool).toHaveBeenCalledWith(
+      'bring_to_front',
+      { pid: 100, window_id: 200 },
+      expect.any(Object)
+    )
+
+    const menuRes = await executeCuaTool(
+      'cua_window_action',
+      '',
+      { action: 'invoke_menu', pid: 100, window_id: 200, path: ['File', 'Save'] },
+      'tc-fg-3',
+      makeConfig('free'),
+      makeExecutor(),
+      deps
+    )
+    expect(menuRes.success).toBe(true)
+    expect(callTool).toHaveBeenCalledWith(
+      'invoke_menu',
+      { pid: 100, window_id: 200, path: ['File', 'Save'], delivery_mode: 'foreground' },
+      expect.any(Object)
+    )
+  })
+})

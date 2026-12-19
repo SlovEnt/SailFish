@@ -110,6 +110,7 @@ const props = defineProps<{
   abortAgent: () => void
   ttsIsSpeaking: boolean
   ttsStop: () => void
+  beforeSendTransition?: (elements: HTMLElement[]) => void
   submitMessage: (message: string, options?: { workbenchContext?: import('@shared/types').WorkbenchContext; enqueue?: boolean; armGoal?: boolean }) => void | Promise<void>
   submitEmptyMessage: () => void | Promise<void>
   followUpQueue?: { id: string; message: string; editing?: boolean; failed?: { reason: string } }[]
@@ -1704,6 +1705,12 @@ const handleSend = async (opts?: { enqueue?: boolean }) => {
     return
   }
 
+  if (!opts?.enqueue && !isEditingFollowUp.value) {
+    const editor = mentionInputEl.value?.getDom()
+    const images = composerRootEl.value?.querySelector<HTMLElement>('.image-preview-strip')
+    props.beforeSendTransition?.([images, editor].filter((el): el is HTMLElement => !!el))
+  }
+
   inputText.value = ''
   void pickRandomPlaceholder()
   props.clearTabError()
@@ -2213,9 +2220,9 @@ const handleSendClick = (event: MouseEvent) => {
         v-for="img in pendingImages"
         :key="img.id"
         class="image-preview-item"
-        :class="{ 'is-path-only': img.pathOnly }"
+        :class="{ 'is-path-only': img.pathOnly || !img.dataUrl }"
       >
-        <div v-if="img.pathOnly" class="image-path-only" :title="img.name">
+        <div v-if="img.pathOnly || !img.dataUrl" class="image-path-only" :title="img.name">
           <span class="image-path-only-name">{{ img.name }}</span>
           <span v-if="img.size" class="image-path-only-size">{{ formatFileSize(img.size) }}</span>
         </div>

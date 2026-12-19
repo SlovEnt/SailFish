@@ -10,6 +10,7 @@ import integration from './integration'
 import todo from './todo'
 import contact from './contact'
 import inspection from './inspection'
+import calendar from './calendar'
 
 export default {
   ...common,
@@ -24,4 +25,5 @@ export default {
   ...todo,
   ...contact,
   ...inspection,
+  ...calendar,
 }

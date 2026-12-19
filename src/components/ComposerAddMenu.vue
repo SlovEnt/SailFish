@@ -14,7 +14,7 @@ import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ChevronRight, Paperclip, Scissors, Sparkles } from 'lucide-vue-next'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   open: boolean
   /** 加号按钮：菜单贴着它弹出（左边对齐，开在它正上方，上方放不下才开下方）；点它自己由父级处理，不算「点了外面」 */
   anchor: HTMLElement | null
@@ -22,7 +22,11 @@ const props = defineProps<{
   focusFirst?: boolean
   /** 是否显示「截图」项：由外层是否传入抓屏回调决定（会话面板与欢迎页均已接入） */
   showScreenshot?: boolean
-}>()
+  /** 是否显示「添加技能」项，默认展示 */
+  showSkill?: boolean
+}>(), {
+  showSkill: true,
+})
 
 const emit = defineEmits<{
   close: []
@@ -232,6 +236,7 @@ onBeforeUnmount(() => {
         <span>{{ t('ai.attach') }}</span>
       </button>
       <button
+        v-if="showSkill !== false"
         type="button"
         role="menuitem"
         class="composer-add-item"

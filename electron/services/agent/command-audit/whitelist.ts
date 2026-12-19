@@ -43,6 +43,8 @@ export interface CommandRule {
    * - false 只读，路径分区不影响
    */
   writesTo: boolean
+  /** 缺省每个路径都是写入；last 只把最后一个当写入（cp 的来源按读取） */
+  operandWrite?: 'last'
   /**
    * 查看用的子命令（第一个位置参数）：命中时命令按安全算，仍要过这个子命令自己的选项表。
    * 没命中照旧按本规则的等级。这是「只升不降」的子命令风险之外唯一的降级路径。
@@ -181,6 +183,7 @@ function rule(
     pathMode: opts.pathMode ?? 'all',
     pathArgIndices: opts.pathArgIndices,
     writesTo: opts.writesTo ?? false,
+    operandWrite: opts.operandWrite,
     safeSubcommands: opts.safeSubcommands,
     inlineProgram: opts.inlineProgram,
     readOnlySubcommands: opts.readOnlySubcommands,
@@ -414,6 +417,7 @@ export const ARGV_COMMAND_RULES: Record<string, CommandRule> = {
     safeFlags: new Set(['-r', '-R', '-f', '-p', '-v', '-a']),
     pathMode: 'all',
     writesTo: true,
+    operandWrite: 'last',
   }),
   mkdir: rule('mkdir', 'moderate', { safeFlags: new Set(['-p', '-m']), valueFlags: new Set(['-m']), pathMode: 'all', writesTo: true }),
   touch: rule('touch', 'moderate', { pathMode: 'all', writesTo: true }),

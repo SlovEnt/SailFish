@@ -2,7 +2,7 @@ import Store from 'electron-store'
 import fs from 'fs'
 import path from 'path'
 import { app, safeStorage } from 'electron'
-import type { AiEndpoint, AiModelType, AiProfile, ApiFormat, CommandRiskPolicy, ExecutionMode, IMProcessMode, InspectionRun, InspectionTemplate, JumpHostConfig, LocaleType, McpServerConfig, ProactiveCompactStyle, RiskLevel, SessionSortBy } from '@shared/types'
+import type { AiEndpoint, AiModelType, AiProfile, ApiFormat, ApprovalMode, CommandRiskPolicy, ExecutionMode, IMProcessMode, InspectionRun, InspectionTemplate, JumpHostConfig, LocaleType, McpServerConfig, ProactiveCompactStyle, RiskLevel, SessionSortBy, ThinkingMode } from '@shared/types'
 import type { KnowledgeSettings } from './knowledge/types'
 import { DEFAULT_KNOWLEDGE_SETTINGS } from './knowledge/types'
 import { DEFAULT_CONTEXT_KNOWLEDGE_MAX_CHARS } from './knowledge/context-knowledge-budget'
@@ -204,6 +204,9 @@ interface StoreSchema {
   gatewayPort: number        // Gateway 端口
   gatewayHost: string        // Gateway 监听地址
   gatewayApiTokenHash: string // Gateway 访问 Token 的 scrypt 哈希（明文不落盘，重启后不可恢复）
+  webChatApprovalMode?: ApprovalMode // Web 端上次选用的审批模式（未设时沿用新对话起步档位）
+  webChatProfileId?: string   // Web 端上次选用的模型配置 ID（未设或失效时回退桌面默认模型）
+  webChatThinkingMode?: ThinkingMode | '' // Web 端上次选用的思考模式覆盖（空串表示跟随模型配置）
   // IM 集成
   imDingTalkAutoConnect: boolean  // 钉钉自动连接
   imDingTalkClientId: string      // 钉钉 AppKey
@@ -243,6 +246,8 @@ interface StoreSchema {
   disabledBuiltinSkills: string[] // 被禁用的内置技能 ID 列表
   /** 默认关着、用户在设置里打开了的内置技能 ID（如编程） */
   enabledOptInSkills: string[]
+  /** 操作电脑（Computer Use）工作方式：默认后台，不抢占鼠标键盘 */
+  cuaWorkMode: 'background' | 'foreground'
   /** 输入区是否显示这场对话开着的技能胶囊；关掉只藏界面，技能仍装着 */
   showConversationSkillChips: boolean
   /** 单份记忆（L2 知识文档）最大字符数 */
@@ -281,6 +286,12 @@ interface StoreSchema {
   executionMode: ExecutionMode
   /** 输入框底栏显示这场对话累计消耗的 token（默认关） */
   showSessionTokenUsage: boolean
+  /** 日程面板新建日程默认时长（分钟，默认 30） */
+  calendarDefaultDurationMinutes: number
+  /** 日程面板每日默认显示起始小时（0-23，默认 8） */
+  calendarDayStartHour: number
+  /** 日程面板每日默认显示结束小时（1-24，默认 22） */
+  calendarDayEndHour: number
   schemaVersion: number  // 数据 schema 版本号，用于迁移框架追踪已执行的 migration
   // 堡垒机（JumpServer）集成
   bastionUrl: string              // JumpServer 地址
@@ -400,6 +411,7 @@ const defaultConfig: StoreSchema = {
   skillMarketRegistryUrl: '',
   disabledBuiltinSkills: [],
   enabledOptInSkills: [],
+  cuaWorkMode: 'background',
   showConversationSkillChips: true,
   contextKnowledgeMaxChars: DEFAULT_CONTEXT_KNOWLEDGE_MAX_CHARS,
   agentAwakened: true,
@@ -430,6 +442,9 @@ const defaultConfig: StoreSchema = {
   autoApprovalReview: false,
   executionMode: 'relaxed',
   showSessionTokenUsage: false,
+  calendarDefaultDurationMinutes: 30,
+  calendarDayStartHour: 8,
+  calendarDayEndHour: 22,
   schemaVersion: 0,
   bastionUrl: '',
   bastionUsername: '',

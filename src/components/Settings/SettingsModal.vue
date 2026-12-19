@@ -24,6 +24,7 @@ import EmailSettings from './EmailSettings.vue'
 import CalendarSettings from './CalendarSettings.vue'
 import SkillSettings from './SkillSettings.vue'
 import BrowserBridgeSettings from './BrowserBridgeSettings.vue'
+import ComputerUseSettings from './ComputerUseSettings.vue'
 import GatewaySettings from './GatewaySettings.vue'
 import IMSettings from './IMSettings.vue'
 import BastionSettings from './BastionSettings.vue'
@@ -47,11 +48,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   restartSetup: []
+  openFeedback: []
 }>()
 
 const configStore = useConfigStore()
 
-type SettingsTab = 'ai' | 'aiRules' | 'mcp' | 'plugins' | 'skills' | 'knowledge' | 'email' | 'calendar' | 'im' | 'bastion' | 'gateway' | 'browserBridge' | 'theme' | 'terminal' | 'shortcuts' | 'data' | 'commandRules' | 'riskPolicy' | 'general' | 'voice' | 'diagnostics' | 'about'
+type SettingsTab = 'ai' | 'aiRules' | 'mcp' | 'plugins' | 'skills' | 'knowledge' | 'email' | 'calendar' | 'im' | 'bastion' | 'gateway' | 'browserBridge' | 'computerUse' | 'theme' | 'terminal' | 'shortcuts' | 'data' | 'commandRules' | 'riskPolicy' | 'general' | 'voice' | 'diagnostics' | 'about'
 // 默认选中「通用」（__STEAM_BUILD__ 由 vite define 注入）
 const isSteamBuild = __STEAM_BUILD__
 const activeTab = ref<SettingsTab>('general')
@@ -376,7 +378,7 @@ let unsubscribeUpdater: (() => void) | null = null
 
 // Steam 版仅保留 general/theme/terminal/data/about，其它 initialTab 均 fallback 到 theme
 const STEAM_TABS: SettingsTab[] = ['general', 'theme', 'terminal', 'shortcuts', 'data', 'about']
-const ALL_TABS: SettingsTab[] = ['ai', 'aiRules', 'mcp', 'plugins', 'skills', 'knowledge', 'email', 'calendar', 'im', 'gateway', 'browserBridge', 'bastion', 'theme', 'terminal', 'shortcuts', 'data', 'commandRules', 'riskPolicy', 'general', 'voice', 'diagnostics', 'about']
+const ALL_TABS: SettingsTab[] = ['ai', 'aiRules', 'mcp', 'plugins', 'skills', 'knowledge', 'email', 'calendar', 'im', 'gateway', 'browserBridge', 'computerUse', 'bastion', 'theme', 'terminal', 'shortcuts', 'data', 'commandRules', 'riskPolicy', 'general', 'voice', 'diagnostics', 'about']
 
 const applyInitialTab = (tabName?: string) => {
   if (tabName && ALL_TABS.includes(tabName as SettingsTab)) {
@@ -483,6 +485,7 @@ const tabGroups = computed(() => {
         { id: 'im' as const, label: t('settings.tabs.im'), icon: '💬' },
         { id: 'gateway' as const, label: t('settings.tabs.gateway'), icon: '🌐' },
         { id: 'browserBridge' as const, label: t('settings.tabs.browserBridge'), icon: '🌍' },
+        { id: 'computerUse' as const, label: t('settings.tabs.computerUse'), icon: '🖥️' },
         { id: 'email' as const, label: t('settings.tabs.email'), icon: '📧' },
         { id: 'calendar' as const, label: t('settings.tabs.calendar'), icon: '📅' },
         { id: 'bastion' as const, label: t('settings.tabs.bastion'), icon: '🛡️' },
@@ -653,7 +656,7 @@ const onQrImageError = (event: Event) => {
           <VoiceSettings v-else-if="activeTab === 'voice'" :initial-section="props.initialSection" />
           <McpSettings v-else-if="activeTab === 'mcp'" />
           <PluginSettings v-else-if="activeTab === 'plugins'" />
-          <SkillSettings v-else-if="activeTab === 'skills'" :pending-install-skill-id="props.pendingInstallSkillId" />
+          <SkillSettings v-else-if="activeTab === 'skills'" :pending-install-skill-id="props.pendingInstallSkillId" @open-tab="switchTab" />
           <KnowledgeSettings v-else-if="activeTab === 'knowledge'" />
           <EmailSettings v-else-if="activeTab === 'email'" />
           <CalendarSettings v-else-if="activeTab === 'calendar'" />
@@ -663,11 +666,12 @@ const onQrImageError = (event: Event) => {
           <RiskPolicySettings v-else-if="activeTab === 'riskPolicy'" />
           <GatewaySettings v-else-if="activeTab === 'gateway'" />
           <BrowserBridgeSettings v-else-if="activeTab === 'browserBridge'" />
+          <ComputerUseSettings v-else-if="activeTab === 'computerUse'" />
           <ThemeSettings v-else-if="activeTab === 'theme'" />
           <TerminalSettings v-else-if="activeTab === 'terminal'" />
           <ShortcutSettings v-else-if="activeTab === 'shortcuts'" />
           <DataSettings v-else-if="activeTab === 'data'" />
-          <DiagnosticsSettings v-else-if="activeTab === 'diagnostics'" />
+          <DiagnosticsSettings v-else-if="activeTab === 'diagnostics'" @open-feedback="emit('openFeedback')" />
           <GeneralSettings v-else-if="activeTab === 'general'" />
           <div v-else-if="activeTab === 'about'" ref="aboutContentRef" class="about-content">
             <div class="about-logo">
@@ -794,6 +798,13 @@ const onQrImageError = (event: Event) => {
                 {{ qqGroupCopied ? t('about.qqGroupCopied') : t('about.qqGroup') }}
               </button>
               <a v-if="licenseUrl" :href="licenseUrl" target="_blank" class="about-link">{{ t('about.license') }}</a>
+              <button
+                type="button"
+                class="about-link about-link-action"
+                @click="emit('openFeedback')"
+              >
+                {{ t('shell.feedback') }}
+              </button>
             </div>
             
             <!-- 赞助者徽章（放大醒目版） -->

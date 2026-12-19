@@ -18,6 +18,9 @@ import AgentPlanView from './AgentPlanView.vue'
 import AssignedByHint from './AssignedByHint.vue'
 import ConfirmRemoteAccess from './ConfirmRemoteAccess.vue'
 import AiComposer from './AiComposer.vue'
+import InlineMessageEditor from './InlineMessageEditor.vue'
+import FileAttachmentChip from './FileAttachmentChip.vue'
+import { MessageSendTransition } from '../utils/message-send-transition'
 import GoalPill from './GoalPill.vue'
 import { rememberLiveGoalFor, revealLiveGoal } from '../composables/goal/live'
 import { goalObjectiveFromUserText } from '../composables/slash-commands'
@@ -27,6 +30,7 @@ import ApprovalModeSelect from './ApprovalModeSelect.vue'
 import CommandChannelSelect from './CommandChannelSelect.vue'
 import { useApprovalUiState } from '../composables/useApprovalUiState'
 import { useCommandChannelUiState } from '../composables/useCommandChannelUiState'
+import { parseMascotReplyMessage } from '../composables/useWelcomeMascotBubble'
 import { useScreenshotCapture } from '../composables/useScreenshotCapture'
 import ThinkingBlock from './ThinkingBlock.vue'
 import ProcessTurnFold from './ProcessTurnFold.vue'
@@ -45,7 +49,6 @@ import TeamDispatchCard from './Organization/TeamDispatchCard.vue'
 import OrganizationChart from './Organization/OrganizationChart.vue'
 import ImageContextMenu from './ImageContextMenu.vue'
 import AttachmentContextMenu from './AttachmentContextMenu.vue'
-import AttachmentFileIcon from './AttachmentFileIcon.vue'
 import MessageInlineFiles from './MessageInlineFiles.vue'
 import { splitMessageByAttachments } from '../composables/message-attachment-inline'
 import EChartsCanvas from './EChartsCanvas.vue'
@@ -65,6 +68,7 @@ import {
   useMarkdown,
   useDocumentUpload,
   useImageUpload,
+  restorePendingImagesFromDraft,
   useContextStats,
   useHostProfile,
   useAgentMode,
@@ -167,6 +171,22 @@ const [DefineSecureRow, ReuseSecureRow] = createReusableTemplate()
 
 // Refs
 const messagesRef = ref<HTMLDivElement | null>(null)
+const holdReplyDisplay = ref(false)
+// 真气泡上墙后、飞入动画第 0 帧接管前的极短隐藏，避免在落点先闪一帧。
+const concealOutgoing = ref(false)
+const supplementFlightArmed = ref(false)
+const sendTransition = new MessageSendTransition((playing, holdReplies) => {
+  holdReplyDisplay.value = playing && holdReplies
+  if (playing) concealOutgoing.value = false
+  if (!playing) {
+    concealOutgoing.value = false
+    supplementFlightArmed.value = false
+  }
+})
+function captureSendFlight(elements: HTMLElement[]) {
+  sendTransition.capture(elements)
+}
+watch(() => [props.tabId, props.tabActive, props.visible, props.peek], () => sendTransition.cancel())
 const virtuaRef = ref<VirtualizerHandle | null>(null)
 const scrollerRef = ref<MessageScrollerHandle | null>(null)
 watch(virtuaRef, (h) => {
@@ -501,6 +521,13 @@ const isInitialPreparingStep = (step: { type: string; isStreaming?: boolean }): 
   return step.type === 'thinking' && step.isStreaming === true
 }
 
+/** 开头那句「深潜中」的秒数从按下发送算。飞入期间这行先不出现，出来时秒数已经含上那段。 */
+function openingClock(step: { timestamp?: number }, group?: { askedAt?: number }): number {
+  const asked = group?.askedAt
+  if (asked != null && (step.timestamp == null || asked < step.timestamp)) return asked
+  return step.timestamp ?? Date.now()
+}
+
 /** message step 的思考行：含已解析 thinking 块，或流式首 chunk 尚未包装 🤔 前的过渡态 */
 const getMessageStepThinkingView = (step: { content: string; isStreaming?: boolean }) => {
   const parsed = parseThinking(step.content)
@@ -736,6 +763,8 @@ const {
   scopeTarget,
   effectiveExecutionMode,
   activeProfileId,
+  activeThinkingMode,
+  selectModelWithThinking,
   agentState,
   isAgentRunning,
   pendingConfirm,
@@ -747,6 +776,7 @@ const {
   flattenedItems,
   toggleProcessFold,
   runAgent,
+  editAndResendMessage,
   resumeActiveGoal,
   abortAgent,
   followUpQueueView,
@@ -826,8 +856,160 @@ const {
   },
   scrollerRef,
   tabActive,
-  handBackToComposer
+  handBackToComposer,
+  (container, scroll) => {
+    if (tabActive.value !== false && props.visible !== false) sendTransition.play(container, { holdReplies: true, scroll })
+    else {
+      sendTransition.cancel()
+      if (scroll) {
+        const max = Math.max(0, container.scrollHeight - container.clientHeight)
+        container.scrollTop = Math.min(max, Math.max(0, scroll.targetScrollTop))
+        scroll.onScrollFrame?.(container.scrollTop)
+        scroll.onScrollSettled?.()
+      }
+    }
+  },
+  stepId => {
+    if (!stepId) {
+      supplementFlightArmed.value = false
+      concealOutgoing.value = false
+      sendTransition.cancel()
+      return
+    }
+    if (!sendTransition.pending) return
+    supplementFlightArmed.value = true
+    concealOutgoing.value = true
+    sendTransition.armHold(false)
+  },
+  (container, scroll) => {
+    if (tabActive.value !== false && props.visible !== false) sendTransition.play(container, { holdReplies: false, scroll })
+    else {
+      sendTransition.cancel()
+      if (scroll) {
+        const max = Math.max(0, container.scrollHeight - container.clientHeight)
+        container.scrollTop = Math.min(max, Math.max(0, scroll.targetScrollTop))
+        scroll.onScrollFrame?.(container.scrollTop)
+        scroll.onScrollSettled?.()
+      }
+    }
+  },
+  () => sendTransition.pending,
+  () => {
+    holdReplyDisplay.value = true
+    concealOutgoing.value = true
+    sendTransition.armHold(true)
+  },
+  () => sendTransition.active,
+  targetScrollTop => sendTransition.updateScrollTarget(targetScrollTop),
+  () => sendTransition.cancel(),
 )
+
+// ==================== 历史消息气泡内原地编辑重发 ====================
+const editingMessageStepId = ref<string | null>(null)
+const editingMessageDocPreviewImages = ref<string[]>([])
+const isSubmittingMessageEdit = ref(false)
+
+/** 普通任务会话（非联络、非远程只读）且非系统/乐观步骤才允许编辑 */
+const canEditUserTask = (group: import('../composables').AgentTaskGroup | undefined): boolean => {
+  if (!group || isCompanionSourceTab.value) return false
+  const tab = terminalStore.tabs.find(t => t.id === currentTabId.value)
+  if (!tab || tab.isRemote) return false
+  if (group.isProactive || group.isOnboarding || group.isReceipt || group.isSystemInjected) return false
+  if (!group.id || group.id.startsWith('__optimistic_')) return false
+  return true
+}
+
+const canEditUserSupplement = (step: AgentStep | undefined): boolean => {
+  if (!step || step.type !== 'user_supplement' || isCompanionSourceTab.value) return false
+  const tab = terminalStore.tabs.find(t => t.id === currentTabId.value)
+  if (!tab || tab.isRemote) return false
+  if (!step.id || step.id.startsWith('__optimistic_')) return false
+  return true
+}
+
+const startEditUserTask = (group: import('../composables').AgentTaskGroup) => {
+  if (!canEditUserTask(group) || isSubmittingMessageEdit.value) return
+  openGroupMenuId.value = null
+  editingMessageStepId.value = group.id
+  editingMessageDocPreviewImages.value = [...(group.docPreviewImages ?? [])]
+}
+
+const startEditUserSupplement = (step: AgentStep) => {
+  if (!canEditUserSupplement(step) || isSubmittingMessageEdit.value) return
+  openGroupMenuId.value = null
+  editingMessageStepId.value = step.id
+  editingMessageDocPreviewImages.value = [...(step.docPreviewImages ?? [])]
+}
+
+const shouldIgnoreBubbleEditClick = (e: MouseEvent): boolean => {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return true
+  const sel = window.getSelection()
+  if (sel && sel.toString().length > 0) return true
+  const target = e.target as HTMLElement | null
+  if (target?.closest('a, img, button, [role="button"], .attachment-chip, .inline-file-chip, .file-chip')) {
+    return true
+  }
+  return false
+}
+
+const handleUserTaskBubbleClick = (e: MouseEvent, group: import('../composables').AgentTaskGroup) => {
+  if (!canEditUserTask(group) || shouldIgnoreBubbleEditClick(e)) return
+  startEditUserTask(group)
+}
+
+const handleUserSupplementBubbleClick = (e: MouseEvent, step: AgentStep | undefined) => {
+  if (!step || step.type !== 'user_supplement' || !canEditUserSupplement(step) || shouldIgnoreBubbleEditClick(e)) return
+  startEditUserSupplement(step)
+}
+
+const cancelEditMessage = () => {
+  if (isSubmittingMessageEdit.value) return
+  editingMessageStepId.value = null
+  editingMessageDocPreviewImages.value = []
+}
+
+const submitEditMessage = async (payload: {
+  message: string
+  images: string[]
+  attachments: import('@shared/types').AttachmentInfo[]
+}) => {
+  const stepId = editingMessageStepId.value
+  if (!stepId || isSubmittingMessageEdit.value) return
+  isSubmittingMessageEdit.value = true
+  try {
+    const ok = await editAndResendMessage(stepId, {
+      message: payload.message,
+      images: payload.images.length > 0 ? payload.images : undefined,
+      docPreviewImages: editingMessageDocPreviewImages.value.length > 0 ? editingMessageDocPreviewImages.value : undefined,
+      attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+    })
+    if (ok) {
+      editingMessageStepId.value = null
+      editingMessageDocPreviewImages.value = []
+    }
+  } finally {
+    isSubmittingMessageEdit.value = false
+  }
+}
+
+watch(currentTabId, () => {
+  editingMessageStepId.value = null
+  editingMessageDocPreviewImages.value = []
+  isSubmittingMessageEdit.value = false
+})
+
+const latestSupplementId = computed(() => {
+  const group = agentTaskGroups.value[agentTaskGroups.value.length - 1]
+  return [...(group?.steps ?? [])].reverse().find(step => step.type === 'user_supplement')?.id ?? null
+})
+
+// 需要用户处理的提示或用户主动离开底部时，不等待发送动画（解除回复展示延后）。
+watch([pendingConfirm, pendingSecureInput], ([confirm, secure]) => {
+  if (confirm || secure) sendTransition.cancel()
+})
+watch(isUserNearBottom, (near) => {
+  if (!near) sendTransition.cancel()
+})
 
 // 语音识别
 const {
@@ -1017,9 +1199,13 @@ const activeAiProfile = computed(() =>
   aiProfiles.value.find(p => p.id === activeProfileId.value) || null
 )
 
-// 切换 AI 配置（只影响当前终端）
+// 切换 AI 配置（只影响当前终端；单纯切模型时恢复跟随新模型默认思考模式）
 const changeAiProfile = (profileId: string) => {
-  activeProfileId.value = profileId
+  selectModelWithThinking(profileId, undefined)
+}
+
+const changeAiProfileWithThinking = (payload: { profileId: string; thinkingMode: import('@shared/types').ThinkingMode | undefined }) => {
+  selectModelWithThinking(payload.profileId, payload.thinkingMode)
 }
 
 // ==================== 历史对话相关 ====================
@@ -1387,7 +1573,10 @@ const handleComposerSubmit = async (
     clearUploadedDocs()
     return
   }
-  if (!(await guardVisionBeforeSend())) return
+  if (!(await guardVisionBeforeSend())) {
+    sendTransition.cancel()
+    return
+  }
   await ensurePendingImagePaths()
   await runAgent(message, options)
 }
@@ -1415,27 +1604,8 @@ const handleBeginEditFollowUp = (id: string) => {
  * append=true 时保留输入框里已有的图和文档（没送出去的话还回来时用），否则整个换成这句的。
  */
 const restoreDraftMedia = (draft: HandBackDraft, idPrefix: string, append = false) => {
-  const restoreImages = draft.pendingImages?.length
-    ? draft.pendingImages
-    : (!draft.parsedDocs?.length && draft.images?.length ? draft.images : [])
-  if (restoreImages.length) {
-    const imageAtts = (draft.attachments ?? []).filter((a) => {
-      const ext = (a.fileType || a.filename.split('.').pop() || '').toLowerCase().replace(/^\./, '')
-      return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext)
-        || /\.(png|jpe?g|gif|webp|bmp)$/i.test(a.filename)
-        || /\.(png|jpe?g|gif|webp|bmp)$/i.test(a.filePath || '')
-    })
-    const restored = restoreImages.map((dataUrl, i) => {
-      const att = imageAtts[i]
-      return {
-        id: `${idPrefix}_${i}`,
-        dataUrl,
-        name: att?.filename || `image_${i + 1}`,
-        size: att?.fileSize ?? 0,
-        filePath: att?.filePath,
-        savedByApp: false,
-      }
-    })
+  const restored = restorePendingImagesFromDraft(draft, idPrefix)
+  if (restored.length) {
     loadPendingImages(append ? [...pendingImages.value, ...restored] : restored)
   } else if (!append) {
     discardImages()
@@ -1540,7 +1710,7 @@ async function addComposerImage(image: { dataUrl: string; name: string; width?: 
  * 确认后截图走与「截图反馈」同一条待发送图片通道（上面的 addComposerImage）。
  */
 const { captureScreenshot } = useScreenshotCapture(addComposerImage, {
-  isActive: () => Boolean(props.visible && props.tabActive),
+  isActive: () => Boolean(props.visible && props.tabActive && !editingMessageStepId.value),
   getShortcut: () => configStore.keyboardShortcuts.captureScreenshot,
 })
 
@@ -1619,7 +1789,9 @@ watch(
     }
     const latestProfileId = configStore.activeAiProfileId
     if (latestProfileId) {
-      activeProfileId.value = latestProfileId
+      selectModelWithThinking(latestProfileId, handoff.thinkingMode)
+    } else if (handoff.thinkingMode !== undefined) {
+      activeThinkingMode.value = handoff.thinkingMode
     }
     const { useConversationSkillsStore } = await import('../stores/conversation-skills')
     const skillsStore = useConversationSkillsStore()
@@ -2354,7 +2526,12 @@ const focusPeek = computed(() => resolveFocusPeek({
 }))
 
 const displayItems = computed(() => {
-  if (!props.peek) return flattenedItems.value
+  if (!props.peek) {
+    if (!holdReplyDisplay.value) return flattenedItems.value
+    // 仅暂缓本轮回复的展示投影，步骤仍实时进入原有 store，旧消息与用户气泡保持可读。
+    const latest = agentTaskGroups.value[agentTaskGroups.value.length - 1]
+    return flattenedItems.value.filter(item => item.type === 'user_task' || item.group !== latest)
+  }
   if (peekNeedsYou.value) return flattenedItems.value.filter(isPeekNeedsYouItem)
   return []
 })
@@ -2485,6 +2662,7 @@ watch(
 )
 
 onUnmounted(() => {
+  sendTransition.cancel()
   clearPTTStopTimer()
   window.removeEventListener('resize', updateWinSize)
   document.removeEventListener('keydown', handleKeyDown)
@@ -2793,12 +2971,44 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                     item.step!.type === 'tool_call' ? getExecStatusClass(item.step!) : getRiskClass(item.step!.riskLevel),
                     {
                       'step-rejected': item.step!.rejected === true,
-                      'risk-pending': item.step!.type === 'tool_call' && item.step!.success === undefined
+                      'risk-pending': item.step!.type === 'tool_call' && item.step!.success === undefined,
+                      'send-flight-target': supplementFlightArmed && item.step!.id === latestSupplementId,
+                      'send-flight-concealed': concealOutgoing && supplementFlightArmed && item.step!.id === latestSupplementId
                     }
                   ]"
                 >
                   <span class="step-icon">{{ item.part === 'thinking' ? getStepIcon('thinking') : isInitialPreparingStep(item.step!) ? getStepIcon('message') : getStepIcon(item.step!.type) }}</span>
-                  <div class="step-content">
+                  <InlineMessageEditor
+                    v-if="item.step!.type === 'user_supplement' && editingMessageStepId === item.step!.id"
+                    :key="`edit-supp-${item.step!.id}`"
+                    :initial-text="item.step!.content || ''"
+                    :initial-images="item.step!.images"
+                    :initial-attachments="item.step!.attachments"
+                    :submitting="isSubmittingMessageEdit"
+                    :format-file-size="formatFileSize"
+                    :open-image-preview="openImagePreview"
+                    @cancel="cancelEditMessage"
+                    @submit="submitEditMessage"
+                  >
+                    <template #footer-left>
+                      <AiProfileSelect
+                        v-if="aiProfiles.length > 0"
+                        embedded
+                        enable-thinking-menu
+                        :profiles="aiProfiles"
+                        :model-value="activeAiProfile?.id || ''"
+                        :thinking-mode="activeThinkingMode"
+                        @update:model-value="changeAiProfile"
+                        @select-with-thinking="changeAiProfileWithThinking"
+                      />
+                    </template>
+                  </InlineMessageEditor>
+                  <template v-else>
+                  <div
+                    class="step-content"
+                    :class="{ 'is-editable-bubble': canEditUserSupplement(item.step) }"
+                    @click="handleUserSupplementBubbleClick($event, item.step)"
+                  >
                     <!-- 初始"正在准备..."占位：借用 message step 的整套视觉壳（agent-message-stack + ThinkingBlock 流式态），
                          切换到真正的 message step 时只是 ThinkingBlock 文字内部的"正在准备..." → "思考中 N.Ns" 变化，外层布局完全不变 -->
                     <div v-if="isInitialPreparingStep(item.step!)" class="agent-message-stack">
@@ -2806,7 +3016,7 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                         reasoning=""
                         :is-streaming="true"
                         :expanded="false"
-                        :started-at="item.step!.timestamp"
+                        :started-at="openingClock(item.step!, item.group)"
                         :label="item.step!.content"
                       />
                     </div>
@@ -2831,7 +3041,7 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                         v-if="pres.body && item.part !== 'thinking'"
                         class="step-text step-analysis markdown-content"
                         :class="{ 'is-streaming': item.step!.isStreaming }"
-                        v-html="item.step!.isStreaming ? renderMarkdownStreaming(pres.body) : renderMarkdown(pres.body)"
+                        v-html="item.step!.isStreaming ? renderMarkdownStreaming(pres.body, item.step!.id) : renderMarkdown(pres.body)"
                       ></div>
                       </template>
                       <!-- 任务完成尾注：长在这一场的最后一格上。这一格若是说过的话，尾注就在这句话下面；
@@ -2949,6 +3159,27 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                       />
                     </div>
                     <div v-else-if="item.step!.type === 'error'" class="step-text">{{ item.step!.content }}</div>
+                    <div v-else-if="item.step!.progress" class="step-progress-card">
+                      <div class="step-text step-progress-title">{{ item.step!.content }}</div>
+                      <div class="step-progress-track">
+                        <div
+                          class="step-progress-fill"
+                          :class="{
+                            'is-indeterminate': item.step!.progress.isIndeterminate,
+                            'is-complete': !item.step!.isStreaming && item.step!.success !== false && item.step!.progress.value >= 100,
+                            'is-error': item.step!.success === false
+                          }"
+                          :style="item.step!.progress.isIndeterminate ? undefined : { width: Math.min(100, Math.max(0, item.step!.progress.value)) + '%' }"
+                        ></div>
+                      </div>
+                      <div class="step-progress-meta">
+                        <span>{{ item.step!.progress.statusText || '' }}</span>
+                        <span class="step-progress-right">
+                          <span v-if="item.step!.progress.speed">{{ item.step!.progress.speed }}</span>
+                          <span>{{ Math.round(item.step!.progress.value) }}%</span>
+                        </span>
+                      </div>
+                    </div>
                     <div v-else class="step-text markdown-content" v-html="renderMarkdown(item.step!.content)"></div>
                     <!-- 并行子 Agent 卡片组 -->
                     <TeamDispatchCard
@@ -2960,10 +3191,14 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                       @open="openOrganization(item.step!.id, $event)"
                     />
                     <div v-if="item.step!.type === 'user_supplement' && splitSentMessage(item.step!.content, item.step!.attachments).rest.length > 0" class="message-attachments">
-                      <span
+                      <FileAttachmentChip
                         v-for="(file, fileIdx) in splitSentMessage(item.step!.content, item.step!.attachments).rest"
                         :key="fileIdx"
                         class="attachment-chip"
+                        :filename="file.filename"
+                        :file-type="file.fileType"
+                        :file-path="file.filePath"
+                        :label="file.fileType !== 'folder' ? formatFileSize(file.fileSize) : ''"
                         :class="{ clickable: !!file.filePath }"
                         :title="file.filePath || file.filename"
                         role="button"
@@ -2972,11 +3207,7 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                         @keydown.enter.prevent="openAttachmentFile(file)"
                         @keydown.space.prevent="openAttachmentFile(file)"
                         @contextmenu="openAttachmentContextMenu($event, file)"
-                      >
-                        <AttachmentFileIcon :file-type="file.fileType" :filename="file.filename" :file-path="file.filePath" :size="15" />
-                        <span class="attachment-name">{{ file.filename }}</span>
-                        <span v-if="file.fileType !== 'folder'" class="attachment-size">{{ formatFileSize(file.fileSize) }}</span>
-                      </span>
+                      />
                     </div>
                     <!-- 拒绝步骤（rejected）的 content 与 toolResult 在语义上是同一句"用户拒绝…"，
                          不需要再下方重复一份 step-result。其他场景下 toolResult 与 content 不同则展示。 -->
@@ -3061,6 +3292,7 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                       </button>
                     </div>
                   </div>
+                  </template>
                 </div>
               </div>
           </DefineStepRow>
@@ -3162,7 +3394,8 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
             :buffer-size="400"
           >
             <template #default="{ item, index }">
-              <div :key="item.id" :data-index="index">
+              <div :key="item.id" :data-index="index"
+                :class="{ 'send-reply-deferred': item.type !== 'user_task' && item.group === agentTaskGroups[agentTaskGroups.length - 1] }">
               <div v-if="item.type === 'time_marker'" class="chat-time-marker">
                 {{ formatChatTimeMarker(item.timestamp) }}
               </div>
@@ -3196,18 +3429,59 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
               </div>
 
               <!-- 用户任务 -->
-              <div v-else-if="item.type === 'user_task'" class="message user">
+              <div v-else-if="item.type === 'user_task'" class="message user"
+                :class="{
+                  'is-editing': editingMessageStepId === item.group!.id,
+                  'send-flight-target': !supplementFlightArmed && item.group === agentTaskGroups[agentTaskGroups.length - 1],
+                  'send-flight-concealed': concealOutgoing && !supplementFlightArmed && item.group === agentTaskGroups[agentTaskGroups.length - 1],
+                }">
+                <InlineMessageEditor
+                  v-if="editingMessageStepId === item.group!.id"
+                  :key="`edit-task-${item.group!.id}`"
+                  :initial-text="item.group!.userTask || ''"
+                  :initial-images="item.group!.images"
+                  :initial-attachments="item.group!.attachments"
+                  :submitting="isSubmittingMessageEdit"
+                  :format-file-size="formatFileSize"
+                  :open-image-preview="openImagePreview"
+                  @cancel="cancelEditMessage"
+                  @submit="submitEditMessage"
+                >
+                  <template #footer-left>
+                    <AiProfileSelect
+                      v-if="aiProfiles.length > 0"
+                      embedded
+                      enable-thinking-menu
+                      :profiles="aiProfiles"
+                      :model-value="activeAiProfile?.id || ''"
+                      :thinking-mode="activeThinkingMode"
+                      @update:model-value="changeAiProfile"
+                      @select-with-thinking="changeAiProfileWithThinking"
+                    />
+                  </template>
+                </InlineMessageEditor>
+                <template v-else>
                 <div class="message-wrapper">
-                  <div class="message-content">
+                  <div
+                    class="message-content"
+                    :class="{ 'is-editable-bubble': canEditUserTask(item.group) }"
+                    @click="handleUserTaskBubbleClick($event, item.group!)"
+                  >
+                    <div
+                      v-if="parseMascotReplyMessage(item.group!.userTask)"
+                      class="user-reply-quote"
+                    >
+                      {{ parseMascotReplyMessage(item.group!.userTask)!.quote }}
+                    </div>
                     <MessageInlineFiles
-                      v-if="splitSentMessage(item.group!.userTask, item.group!.attachments).hasInline"
+                      v-if="splitSentMessage(parseMascotReplyMessage(item.group!.userTask)?.body ?? item.group!.userTask, item.group!.attachments).hasInline"
                       class="user-task-text"
-                      :segments="splitSentMessage(item.group!.userTask, item.group!.attachments).segments"
+                      :segments="splitSentMessage(parseMascotReplyMessage(item.group!.userTask)?.body ?? item.group!.userTask, item.group!.attachments).segments"
                       :format-file-size="formatFileSize"
                       @open="openAttachmentFile"
                       @contextmenu="openAttachmentContextMenu"
                     />
-                    <span v-else class="user-task-text">{{ item.group!.userTask }}</span>
+                    <span v-else class="user-task-text">{{ parseMascotReplyMessage(item.group!.userTask)?.body ?? item.group!.userTask }}</span>
                     <div v-if="item.group!.images && item.group!.images.length > 0" class="message-images">
                       <img
                         v-for="(imgUrl, imgIdx) in item.group!.images"
@@ -3238,10 +3512,14 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                       仅预览前 {{ hint.previewPages }} 页（共 {{ hint.totalPages }} 页）
                     </div>
                     <div v-if="splitSentMessage(item.group!.userTask, item.group!.attachments).rest.length > 0" class="message-attachments">
-                      <span 
+                      <FileAttachmentChip
                         v-for="(file, fileIdx) in splitSentMessage(item.group!.userTask, item.group!.attachments).rest" 
                         :key="fileIdx" 
                         class="attachment-chip"
+                        :filename="file.filename"
+                        :file-type="file.fileType"
+                        :file-path="file.filePath"
+                        :label="file.fileType !== 'folder' ? formatFileSize(file.fileSize) : ''"
                         :class="{ clickable: !!file.filePath }"
                         :title="file.filePath || file.filename"
                         role="button"
@@ -3250,14 +3528,11 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
                         @keydown.enter.prevent="openAttachmentFile(file)"
                         @keydown.space.prevent="openAttachmentFile(file)"
                         @contextmenu="openAttachmentContextMenu($event, file)"
-                      >
-                        <AttachmentFileIcon :file-type="file.fileType" :filename="file.filename" :file-path="file.filePath" :size="15" />
-                        <span class="attachment-name">{{ file.filename }}</span>
-                        <span v-if="file.fileType !== 'folder'" class="attachment-size">{{ formatFileSize(file.fileSize) }}</span>
-                      </span>
+                      />
                     </div>
                   </div>
                 </div>
+                </template>
               </div>
 
               <div
@@ -3424,6 +3699,7 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
         :tts-is-speaking="ttsIsSpeaking ?? false"
         :tts-stop="ttsStop"
         :submit-message="handleComposerSubmit"
+        :before-send-transition="captureSendFlight"
         :submit-empty-message="handleComposerEmptySubmit"
         :compact-context="compactContext"
         :relay-context="relayContext"
@@ -3465,9 +3741,12 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
           <AiProfileSelect
             v-if="aiProfiles.length > 0"
             embedded
+            enable-thinking-menu
             :profiles="aiProfiles"
             :model-value="activeAiProfile?.id || ''"
+            :thinking-mode="activeThinkingMode"
             @update:model-value="changeAiProfile"
+            @select-with-thinking="changeAiProfileWithThinking"
           />
         </template>
         <template #footer-right>
@@ -4197,6 +4476,23 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
   z-index: 10;
 }
 
+/* 透明度仍占位，飞入测量读得到落点；动画第 0 帧接管时同步移除，避免落点先闪。 */
+.send-flight-concealed .message-content,
+.send-flight-concealed .step-content {
+  opacity: 0;
+  transition: none;
+}
+
+/* 飞入期间裁掉列表容器的瞬时位移溢出，防止底部补充气泡动画拉长 scrollHeight 抖动滚动条。 */
+.ai-messages.message-send-active > :last-child {
+  overflow: clip;
+}
+
+.ai-messages.message-send-active .send-flight-target {
+  position: relative;
+  z-index: 2;
+}
+
 .ai-messages-wrapper {
   flex: 1;
   position: relative;
@@ -4206,6 +4502,7 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
 
 .ai-messages {
   height: 100% !important;
+  overflow-x: clip;
   overflow-y: auto;
   padding: 12px;
   user-select: text;
@@ -4499,6 +4796,14 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
   justify-content: flex-end;
 }
 
+.is-editable-bubble {
+  transition: border-color 0.15s ease;
+}
+
+.is-editable-bubble:hover {
+  border-color: var(--border-hover, var(--accent-color));
+}
+
 .message.assistant {
   display: flex;
   justify-content: flex-start;
@@ -4558,6 +4863,22 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
   border-radius: 12px 12px 4px 12px;
   user-select: text;
   cursor: text;
+}
+
+.message.user .message-content .user-reply-quote {
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border-left: 2px solid color-mix(in srgb, currentColor 38%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  font-size: var(--fs-desc, 12px);
+  line-height: 1.4;
+  opacity: 0.78;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 
 .message.user .message-content .user-task-text {
@@ -5107,6 +5428,73 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
 .step-icon {
   flex-shrink: 0;
   font-size: 14px;
+}
+
+.step-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md, 8px);
+}
+
+.step-progress-title {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.step-progress-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  background: var(--bg-tertiary);
+  border-radius: 9999px;
+  overflow: hidden;
+}
+
+.step-progress-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  border-radius: 9999px;
+  transition: width 0.2s ease;
+}
+
+.step-progress-fill.is-complete {
+  background: var(--color-success);
+}
+
+.step-progress-fill.is-error {
+  background: var(--color-error);
+}
+
+.step-progress-fill.is-indeterminate {
+  width: 35%;
+  animation: step-progress-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes step-progress-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.step-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.step-progress-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .step-content {
@@ -6444,53 +6832,6 @@ watch(() => props.tabId, async (newTabId, oldTabId) => {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
-}
-
-.attachment-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-surface, var(--bg-secondary));
-  color: var(--text-primary);
-  font-size: 12px;
-  line-height: 1.35;
-  user-select: none;
-}
-
-.attachment-chip.clickable {
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
-}
-
-.attachment-chip.clickable:hover {
-  background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-hover, var(--bg-secondary)));
-  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--border-color));
-  box-shadow: 0 1px 4px color-mix(in srgb, var(--accent-primary) 18%, transparent);
-}
-
-.attachment-chip.clickable:active {
-  background: color-mix(in srgb, var(--accent-primary) 18%, var(--bg-hover, var(--bg-secondary)));
-}
-
-.attachment-chip.clickable:focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
-}
-
-.attachment-name {
-  color: var(--text-primary);
-  word-break: break-all;
-}
-
-.attachment-size {
-  color: var(--text-muted);
-  flex-shrink: 0;
-  white-space: nowrap;
-  font-size: 11px;
 }
 
 /* ==================== 图片预览弹窗（支持缩放拖拽） ==================== */

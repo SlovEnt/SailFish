@@ -923,6 +923,12 @@ interface Window {
       getNotifyEnabled: () => Promise<boolean>
       setNotifyEnabled: (enabled: boolean) => Promise<void>
     }
+    feedback: {
+      getDiagnosticsPreview: () => Promise<import('@sailfish/shared-types').FeedbackDiagnosticsPreview>
+      submit: (request: import('@sailfish/shared-types').FeedbackSubmitRequest) => Promise<import('@sailfish/shared-types').FeedbackSubmitResult>
+      exportOfflinePackage: (request: import('@sailfish/shared-types').FeedbackSubmitRequest) => Promise<import('@sailfish/shared-types').FeedbackExportResult>
+      revealFile: (filePath: string) => Promise<void>
+    }
     xshell: {
       selectFiles: () => Promise<{ canceled: boolean; filePaths: string[] }>
       selectDirectory: () => Promise<{ canceled: boolean; dirPath: string }>
@@ -984,6 +990,7 @@ interface Window {
           commandTimeout?: number
         }
         profileId?: string
+        thinkingMode?: import('@shared/types').ThinkingMode | null
       }) => Promise<import('@shared/types').SayResult>
       getSessionSnapshot: (agentId: string) => Promise<{
         steps: AgentStep[]
@@ -1059,6 +1066,15 @@ interface Window {
         sourceUserTask: string
         newRecord: import('@shared/types').AgentRecord
       } | null>
+      truncateBeforeStep: (opts: {
+        agentKey: string
+        stepId: string
+        sessionId?: string
+        surface: 'assistant' | 'terminal'
+      }) => Promise<
+        | { success: true; sessionId: string; steps: import('@shared/types').AgentStep[] }
+        | { success: false; error: string }
+      >
       extractTaskFromCompanion: (opts: {
         newAgentId: string
         anchorTaskIndex?: number
@@ -1073,7 +1089,7 @@ interface Window {
       } | null>
       /** 创建任务等待时，模型正在想的最新几句 */
       onExtractTaskThinking: (callback: (data: { text: string; anchorTaskStepId?: string }) => void) => () => void
-      updateConfig: (ptyId: string, config: { executionMode?: ExecutionMode; autoApprovalReview?: boolean; commandTimeout?: number; profileId?: string }) => Promise<boolean>
+      updateConfig: (ptyId: string, config: { executionMode?: ExecutionMode; autoApprovalReview?: boolean; commandTimeout?: number; profileId?: string; thinkingMode?: import('@shared/types').ThinkingMode | null }) => Promise<boolean>
       addMessage: (
         ptyId: string,
         message: string,
@@ -1114,8 +1130,8 @@ interface Window {
       }) => void) => () => void
       onNeedConfirm: (callback: (data: PendingConfirmation & { ptyId?: string }) => void) => () => void
       onConfirmResolved: (callback: (data: { agentId: string; ptyId?: string }) => void) => () => void
-      onComplete: (callback: (data: { agentId: string; ptyId?: string; result: string; pendingUserMessages?: Array<string | import('@shared/types').PendingUserHandoff>; aborted?: boolean }) => void) => () => void
-      onError: (callback: (data: { agentId: string; ptyId?: string; error: string; aborted?: boolean }) => void) => () => void
+      onComplete: (callback: (data: { agentId: string; ptyId?: string; result: string; pendingUserMessages?: Array<string | import('@shared/types').PendingUserHandoff>; aborted?: boolean; ledBy?: import('@shared/types').AssignedBy }) => void) => () => void
+      onError: (callback: (data: { agentId: string; ptyId?: string; error: string; aborted?: boolean; ledBy?: import('@shared/types').AssignedBy }) => void) => () => void
       resolveSecureInput: (params: { ptyId: string; requestId: string; value?: string; cancelled?: boolean }) => Promise<boolean>
       onNeedSecureInput: (callback: (data: { agentId: string; requestId: string; prompt: string; skillId: string; envName: string; isUpdate?: boolean; ptyId?: string }) => void) => () => void
     }
@@ -1285,7 +1301,7 @@ interface Window {
         bytes?: number
         path?: string
       }>,
-      getAgentRecordById: (id: string) => Promise<{
+      getAgentRecordById: (id: string, options?: { omitSteps?: boolean }) => Promise<{
         id: string
         timestamp: number
         userTask: string
@@ -1317,13 +1333,7 @@ interface Window {
       getDataPath: () => Promise<string>
       openDataFolder: () => Promise<void>
       cleanup: (days: number) => Promise<{ success: boolean; chatDeleted?: number; agentDeleted?: number; error?: string }>
-      getTokenUsageStats: () => Promise<{
-        total: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-        today: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-        last7Days: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-        last30Days: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-        daily: Array<{ date: string; prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }>
-      }>
+      getTokenUsageStats: () => Promise<import('@shared/types').TokenUsageStatsResult>
     }
     // 数据目录自定义 / 迁移
     dataDir: {
@@ -1769,14 +1779,30 @@ interface Window {
       isConnected: (serverId: string) => Promise<boolean>
       connectEnabledServers: () => Promise<Array<{
         id: string
+        name?: string
         success: boolean
         error?: string
+        errorKind?: import('@shared/types').McpConnectErrorKind
       }>>
+      notifyNetworkOnline: () => Promise<void>
       disconnectAll: () => Promise<void>
       onConnected: (callback: (serverId: string) => void) => () => void
       onDisconnected: (callback: (serverId: string) => void) => () => void
       onError: (callback: (data: { serverId: string; error?: string }) => void) => () => void
       onRefreshed: (callback: (serverId: string) => void) => () => void
+      onAutoRecovered: (
+        callback: (recovered: Array<{ id: string; name: string }>) => void
+      ) => () => void
+      hasOAuthTokens: (serverId: string) => Promise<boolean>
+      clearOAuthCredentials: (serverId: string) => Promise<{ success: boolean }>
+      respondElicitation: (
+        requestId: string,
+        response: import('@shared/types').McpElicitationResponse
+      ) => Promise<{ success: boolean }>
+      onElicitationRequest: (
+        callback: (request: import('@shared/types').McpElicitationRequest) => void
+      ) => () => void
+      onElicitationCancel: (callback: (requestId: string) => void) => () => void
     }
     // 知识库操作
     knowledge: {
@@ -2192,6 +2218,20 @@ interface Window {
       }>
       guestPreloadUrl: () => Promise<string>
     }
+    // Word / WPS 内置审阅模式（列出与接受/拒绝原生修订）
+    wordReview?: {
+      list: (filePath: string) => Promise<{
+        success: boolean
+        revisions: import('@shared/types').WordRevisionItem[]
+        error?: string
+      }>
+      apply: (filePath: string, target: string, action: 'accept' | 'reject') => Promise<{
+        success: boolean
+        previewHtml?: string | null
+        revisions: import('@shared/types').WordRevisionItem[]
+        error?: string
+      }>
+    }
     // 文件管理器窗口操作
     fileManager: {
       open: (params: {
@@ -2313,6 +2353,24 @@ interface Window {
         provider?: string
         serverUrl?: string
       }) => Promise<{ success: boolean; message: string }>
+      // 获取/设置日历后台同步频率与手动立即同步
+      getSyncStatus: () => Promise<{ intervalMinutes: number; lastSyncedAt: number | null }>
+      setSyncInterval: (minutes: number) => Promise<{ intervalMinutes: number }>
+      syncNow: () => Promise<{ syncedAccounts: number; syncedAt: number }>
+      // 日程面板结构化读写与变更推送
+      listAccounts: () => Promise<import('@shared/types').CalendarAccountSummary[]>
+      listEvents: (params: import('@shared/types').CalendarListEventsParams) => Promise<import('@shared/types').CalendarListEventsResult>
+      createEvent: (input: import('@shared/types').CalendarCreateEventInput) => Promise<import('@shared/types').CalendarWriteResult>
+      updateEvent: (input: import('@shared/types').CalendarUpdateEventInput) => Promise<import('@shared/types').CalendarWriteResult>
+      deleteEvent: (input: import('@shared/types').CalendarDeleteEventInput) => Promise<import('@shared/types').CalendarWriteResult>
+      onChanged: (callback: () => void) => () => void
+      openWindow: (params?: { view?: 'schedule' | 'todos' }) => Promise<{ ok: boolean }>
+      getWindowInitView: () => Promise<'schedule' | 'todos' | null>
+      onWindowViewChange: (callback: (view: 'schedule' | 'todos') => void) => () => void
+      openSettingsInMain: (params?: { tab?: string; section?: string }) => Promise<{ ok: boolean }>
+      handoffToMain: (params: { kind: 'assistant' | 'companion'; title?: string; initialMessage?: string }) => Promise<{ ok: boolean }>
+      onMainOpenSettings: (callback: (params: { tab?: string; section?: string }) => void) => () => void
+      onMainHandoff: (callback: (params: { kind: 'assistant' | 'companion'; title?: string; initialMessage?: string }) => void) => () => void
     }
     // 文件工具
     fileUtils: {
@@ -2956,6 +3014,8 @@ interface Window {
       delete: (id: string) => Promise<boolean>
       countOverdue: () => Promise<number>
       appendJournal: (id: string, entry: Omit<import('@shared/types').TodoJournalEntry, 'id' | 'at'>) => Promise<TodoItem | null>
+      updateJournal: (id: string, entryId: string, patch: import('@shared/types').TodoScheduledJournalPatch) => Promise<TodoItem | null>
+      removeJournal: (id: string, entryId: string) => Promise<TodoItem | null>
       addSource: (id: string, source: Omit<import('@shared/types').TodoSource, 'id' | 'at'>) => Promise<TodoItem | null>
       buildHandoffPrompt: (id: string, kind: 'handle' | 'schedule', minutes?: number) => Promise<string | null>
       onChanged: (callback: () => void) => () => void
@@ -2992,6 +3052,7 @@ interface Window {
       resetHeartbeat: () => Promise<boolean>
       onTaskStarted?: (callback: (data: { watchId: string; ptyId?: string; watchName?: string; executionType?: string }) => void) => () => void
       onTaskCompleted?: (callback: (data: { watchId: string; result?: { success: boolean; skipped?: boolean; error?: string } }) => void) => () => void
+      onChanged?: (callback: (data?: { watchId?: string; action?: string }) => void) => () => void
       onEnsureTab: (callback: (data: { agentId: string }) => void) => () => void
       onProactiveMessage: (callback: (data: { agentId: string; message: string; watchName: string; mirrorOnly?: boolean }) => void) => () => void
       onActivateMessage?: (callback: (data: { agentId: string }) => void) => () => void
@@ -3116,11 +3177,48 @@ interface Window {
       ) => () => void
       onHeld: (callback: (data: { title: string; message: string }) => void) => () => void
     }
+    cua: {
+      getStatus: () => Promise<import('@shared/types/cua').CuaOverviewStatus>
+      setEnabled: (enabled: boolean) => Promise<import('@shared/types/cua').CuaOperationResult>
+      setWorkMode: (mode: import('@shared/types/cua').CuaWorkMode) => Promise<import('@shared/types/cua').CuaOperationResult>
+      install: () => Promise<import('@shared/types/cua').CuaOperationResult>
+      importLocal: () => Promise<import('@shared/types/cua').CuaOperationResult>
+      uninstall: () => Promise<import('@shared/types/cua').CuaOperationResult>
+      checkPermissions: () => Promise<import('@shared/types/cua').CuaPermissionsStatus>
+      openPermissionSettings: (kind: 'screen' | 'accessibility') => Promise<boolean>
+      onInstallProgress: (
+        callback: (progress: import('@shared/types/cua').CuaInstallProgress) => void
+      ) => () => void
+    }
     // 羁绊（Bond）
     bond: {
       getMetrics: () => Promise<BondMetrics>
       getMilestones: () => Promise<string[]>
       recalculate: () => Promise<{ newMilestones?: string[]; metrics?: BondMetrics }>
+    }
+    // 首页旗鱼对话气泡
+    welcome: {
+      generateMascotLine: (params?: {
+        trigger?: 'open' | 'click' | 'event'
+        eventSummary?: string
+        tipHint?: string
+        clickStreak?: number
+      }) => Promise<{
+        success: boolean
+        text?: string
+        skipped?: boolean
+        error?: string
+        source?: 'ai' | 'preset'
+        contextHint?: string
+      }>
+      recordMascotReply?: (params: { quoteText: string; contextHint?: string }) => Promise<{
+        success: boolean
+        noticeId?: string
+        timestamp?: number
+      }>
+      onMascotEvent: (
+        callback: (data: { kind: string; summary: string }) => void
+      ) => () => void
     }
   }
 }

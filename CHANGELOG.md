@@ -2,7 +2,62 @@
 
 All notable changes to SailFish will be documented in this file.
 
-## v11.16.0 (2026-11-01) (Latest)
+## v11.18.0 (2026-12-18) (Latest)
+
+> Added Computer Use and a unified Schedule & Todos workspace, letting your secretary view and operate desktop applications directly while managing schedules and tasks in one place. Also introduces the home-screen mascot speech bubble, click-to-edit message resending, and in-app feedback, alongside major improvements to web chat, multi-account mail and calendars, MCP connections, and interrupting long-running tools.
+
+### New Features
+- 🎯 **Computer Use**: Enable and download the component on demand under Settings → Integrations → Computer Use, with a risk notice and confirmation on first enable. Vision-capable models can inspect and operate local desktop applications. Runs in background mode by default to avoid taking over your mouse and keyboard, with an option to switch to foreground mode when needed.
+- 🎯 **Unified Schedule & Todos workspace**: Open a full-screen workspace directly from the secretary menu with Day, Week, Month, List, and All Todos views. Drag todos onto the calendar to schedule them, drag across open slots to create events, customize daily display hours, or right-click the menu entries to open them in a standalone window. Todos support multi-term search, collapsible completed items, inline tags and schedule badges, 5-second undo after deletion, and one-click handoff to your secretary.
+- 🎯 **Home-screen mascot bubble & interaction**: After awakening, the SailFish avatar on the home screen displays a typewriter-style speech bubble that shares workspace updates, todo reminders, MCP and IM connection alerts, new-version highlights, and practical tips. It paces itself when you return to the home screen and responds to repeated clicks; replying from the bubble takes you straight into Reach with full context.
+- 🎯 **Click to edit and resend messages**: Click any sent message in a conversation to edit its text, adjust image or file attachments, or switch models and reasoning levels in place, then press Enter to resend.
+- 🎯 **In-app feedback**: Open the feedback dialog from the bottom of the sidebar, the Diagnostics page, the About page, or the Help menu to annotate screenshots, paste images, review and attach a redacted diagnostic summary, or export an offline feedback archive.
+- 🎯 **Batch-add models**: When adding model profiles, fetch the provider’s model list, filter by keyword, and select multiple models to add at once while preserving each model’s vision capability and context settings.
+
+### Improvements
+- ⚡ **Web chat parity with desktop**: Added all four approval modes (including Approve for me), model and reasoning-level selection, persistent file attachments, and a dark/light theme toggle. Model reasoning is collapsed by default, and tool calls show both the intended action and the full command.
+- ⚡ **Interrupt anytime while tools run**: Send a message whenever a built-in tool, skill, or MCP tool is taking a long time; your secretary responds immediately while slow tools move to the background and report back on completion. Speaking up during a confirmation prompt automatically cancels that action.
+- ⚡ **Expanded MCP capabilities & offline recovery**: Supports rich media results such as images, interactive forms and browser OAuth sign-in, and timeout/cancellation controls. When launched offline, the home screen notes the offline state and connector failures, then silently reconnects affected MCP connectors once network access returns or the computer wakes from sleep.
+- ⚡ **Multi-account mail & calendar management**: With multiple mail or calendar accounts linked, your secretary can switch accounts or query all calendars together, and send/delete confirmations clearly identify the target mailbox. Adding, editing, or removing accounts in Settings takes effect immediately without restarting, and the schedule panel filters shared calendars by account.
+- ⚡ **Faster, more reliable remote uploads**: Uploading large files over SFTP now uses concurrent chunked resumable transfers with integrity verification. Longer uploads move to the background without blocking chat, with live progress and cancellation support.
+- ⚡ **More reliable web conversations**: Added turn timeout and stream reconciliation checks to prevent stalled or out-of-sync web sessions. Gateway tokens are now stored with stronger cryptographic hashing and prompt for re-authentication when expired.
+- ⚡ **Automatic retries on transient network errors**: Automatically retries on HTTP 504 and temporary gateway errors, with clearer messages when a service returns an unexpected error.
+
+### Bug Fixes
+- 🐛 **Select All shortcut in Settings**: Fixed an issue where pressing Select All in the control panel could accidentally close Settings.
+- 🐛 **Input menu exclusivity**: Fixed an issue where the model picker and approval-mode popover could stay open at the same time.
+- 🐛 **Mail account exit and removal**: Fixed a race condition that could raise an error from the background mail connection when quitting SailFish or removing an account.
+
+## v11.17.0 (2026-12-13)
+
+> You can capture and annotate screenshots directly in SailFish, then send them to your secretary. Long conversations are smoother to browse and reply to, reasoning effort can be set per model, and recently synced calendar events are quicker to find.
+
+### New Features
+- 🎯 **Screen capture**: Start from the input box’s plus menu or a global shortcut. Select a window or an area, then add annotations or pixelate details. Confirm to attach the image to your message and copy it to the clipboard.
+- 🎯 **Model reasoning settings**: Set a default reasoning level for supported models, or change it temporarily for the current conversation. Custom model services can also use additional request parameters.
+- 🎯 **Markdown in web chat**: Tables, code blocks, and task lists retain their formatting, and the model’s reasoning can be collapsed.
+- 🎯 **SSH host search**: Find and connect to saved hosts from the host manager or when opening a split terminal.
+
+### Improvements
+- ⚡ **Smoother long conversations**: Long conversations reopen more quickly, and the interface stays more responsive as long replies arrive.
+- ⚡ **Faster access to calendar events**: Queries use recently synced data first and show when it was last synced. Adjust the background sync interval or sync immediately in Settings.
+- ⚡ **Usage tracked per model request**: Requests from tasks, helpers, and Watches are recorded in the daily usage breakdown. Deleting conversation history no longer changes recorded usage.
+- ⚡ **Small teams show members inline**: Teams of up to five members are listed in the conversation without opening the full roster.
+- ⚡ **Set Watch time limits in chat**: Ask your secretary to change how long a single run of a Watch can last.
+- ⚡ **Image input at a glance**: An image icon identifies models that accept image input, with an explanation on hover.
+
+### Bug Fixes
+- 🐛 **Recurring events**: Skipped occurrences no longer appear in queries, and rescheduled occurrences appear at their new times.
+- 🐛 **Watch execution**: Stopped Watches no longer start later, and long events or state are no longer silently truncated.
+- 🐛 **Quitting and installing updates**: SailFish waits for pending knowledge base writes before it quits or installs an update.
+- 🐛 **Copying conversations**: Selecting all conversation content now copies it correctly.
+- 🐛 **Large image previews**: Canceling large image processing clears the preview, and restoring an earlier message to the input box keeps its image.
+- 🐛 **Dependency security updates**: Networking and content rendering components now include security fixes.
+
+### Upgrade Notice
+- Back up your application data before upgrading. The new version can open existing conversations; if you go back to v11.16.0, it cannot retrieve some original messages from long conversations archived by the new version.
+
+## v11.16.0 (2026-11-01)
 
 > Your secretary can organize specialists into teams, assign work through team leaders, and appoint reviewers to check results. The team overview brings together member progress, group conversations, and artifacts, alongside improvements to long-running task recovery and remote execution.
 

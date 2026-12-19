@@ -19,6 +19,7 @@ import { executeSkillCreatorTool } from '../skills/skill-creator/executor'
 import { executePersonalityTool } from '../skills/personality/executor'
 import { executePdfTool } from '../skills/pdf/executor'
 import { executeCodingTool } from '../skills/coding/executor'
+import { executeCuaTool } from '../skills/computer-use/executor'
 import { executeChartTool } from '../skills/chart/executor'
 import { executePptTool } from '../skills/ppt/executor'
 import { executeFeishuTool } from '../skills/feishu/executor'
@@ -55,6 +56,39 @@ function buildTalkToUserToolCallContent(args: Record<string, unknown>): string {
 }
 
 /**
+ * 睡眠指定毫秒，期间若任一事件信号触发或收到用户输入，0ms 立即唤醒。
+ */
+function sleepUntilWake(
+  ms: number,
+  signals: Array<AbortSignal | undefined>,
+  onUserInput?: (listener: () => void) => () => void
+): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  const activeSignals = signals.filter((s): s is AbortSignal => !!s)
+  if (activeSignals.some(s => s.aborted)) return Promise.resolve()
+
+  return new Promise<void>((resolve) => {
+    let settled = false
+    let unsubscribeInput: (() => void) | undefined
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      for (const s of activeSignals) s.removeEventListener('abort', finish)
+      unsubscribeInput?.()
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    timer.unref?.()
+    for (const s of activeSignals) s.addEventListener('abort', finish, { once: true })
+    if (onUserInput) {
+      unsubscribeInput = onUserInput(finish)
+      if (settled) unsubscribeInput()
+    }
+  })
+}
+
+/**
  * 等待指定时间
  */
 export async function wait(
@@ -79,31 +113,53 @@ export async function wait(
   })
 
   const pollInterval = Math.min(5, Math.max(1, Math.floor(totalSeconds / 20)))
+  const startedAt = Date.now()
   let elapsedSeconds = 0
   let interrupted = false
   let interruptReason: 'aborted' | 'user_message' | '' = ''
   let userMessageContent = ''
 
   while (elapsedSeconds < totalSeconds) {
-    await new Promise(resolve => setTimeout(resolve, pollInterval * 1000))
-    elapsedSeconds += pollInterval
-    
     if (executor.isAborted()) {
       interrupted = true
       interruptReason = 'aborted'
       break
     }
-    
     if (executor.hasPendingUserMessage()) {
+      executor.acknowledgeUserSpeech?.()
       interrupted = true
       interruptReason = 'user_message'
       userMessageContent = executor.peekPendingUserMessage() || ''
       break
     }
-    
+
+    const nextTickMs = Math.min(pollInterval, totalSeconds - elapsedSeconds) * 1000
+    await sleepUntilWake(
+      nextTickMs,
+      [executor.getAbortSignal?.(), executor.getUserSpeechSignal?.()],
+      executor.onUserInput
+    )
+    elapsedSeconds = Math.min(totalSeconds, Math.floor((Date.now() - startedAt) / 1000))
+
+    if (executor.isAborted()) {
+      interrupted = true
+      interruptReason = 'aborted'
+      break
+    }
+
+    if (executor.hasPendingUserMessage()) {
+      executor.acknowledgeUserSpeech?.()
+      interrupted = true
+      interruptReason = 'user_message'
+      userMessageContent = executor.peekPendingUserMessage() || ''
+      break
+    }
+
+    if (elapsedSeconds >= totalSeconds) break
+
     const remainingTime = formatRemainingTime(totalSeconds, elapsedSeconds)
     const progress = Math.min(100, Math.round((elapsedSeconds / totalSeconds) * 100))
-    
+
     executor.updateStep(step.id, {
       type: 'waiting',
       content: `☕ ${message}\n${t('wait.progress', { total: totalTimeDisplay, remaining: remainingTime, progress })}`
@@ -258,7 +314,13 @@ export async function askUser(
     const remainingMs = deadline - Date.now()
     if (remainingMs <= 0) break
 
-    await new Promise(resolve => setTimeout(resolve, Math.min(pollIntervalMs, remainingMs)))
+    await sleepUntilWake(
+      Math.min(pollIntervalMs, remainingMs),
+      [executor.getAbortSignal?.()],
+      executor.onUserInput
+    )
+
+    if (executor.isAborted() || executor.hasPendingUserMessage()) continue
 
     const remainingSeconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
     const remainingMinutes = Math.floor(remainingSeconds / 60)
@@ -618,7 +680,7 @@ export async function executeMcpTool(
     return { success: false, output: '', error: t('error.mcp_server_not_connected', { server: serverId }) }
   }
 
-  executor.addStep({
+  const callStep = executor.addStep({
     type: 'tool_call',
     content: formatMcpToolCallContent(displayLabel),
     toolName: fullName,
@@ -627,29 +689,60 @@ export async function executeMcpTool(
   })
 
   try {
-    const result = await executor.mcpService.callTool(serverId, toolName, args)
+    // 无人值守轮次（后台回执/无人在场）自动拒绝 Elicitation，避免弹窗无人应答导致死等
+    const unattended = executor.inReceiptTurn === true
+    const result = await executor.mcpService.callTool(serverId, toolName, args, {
+      signal: executor.getAbortSignal?.(),
+      ...(unattended ? { elicitationHandler: async () => ({ action: 'decline' as const }) } : {}),
+      onProgress: (p) => {
+        const pct = typeof p.total === 'number' && p.total > 0
+          ? `${Math.min(100, Math.round((p.progress / p.total) * 100))}%`
+          : `${p.progress}`
+        const suffix = p.message ? `${p.message} (${pct})` : pct
+        executor.updateStep(callStep.id, {
+          content: `${formatMcpToolCallContent(displayLabel)} · ${suffix}`
+        })
+      }
+    })
 
     if (result.success) {
-      const displayContent = result.content || ''
+      const images = result.images && result.images.length > 0 ? result.images : undefined
+      const displayContent = result.content || (images ? `[已返回 ${images.length} 张图片]` : '')
       const truncatedDisplay = displayContent.length > 500
         ? truncateFromEnd(displayContent, 500)
         : displayContent
-      
+      const summaryParts: string[] = []
+      if (result.content) summaryParts.push(`${result.content.length} ${t('misc.characters')}`)
+      if (images) summaryParts.push(`${images.length} 张图片`)
+      const summary = summaryParts.length > 0 ? ` (${summaryParts.join('，')})` : ''
+
       executor.addStep({
         type: 'tool_result',
-        content: `${t('mcp.tool_success')} (${displayContent.length} ${t('misc.characters')})`,
+        content: `${t('mcp.tool_success')}${summary}`,
         toolName: fullName,
-        toolResult: truncatedDisplay
+        toolResult: truncatedDisplay,
+        ...(images ? { images } : {})
       })
-      return { success: true, output: result.content || '' }
+      return {
+        success: true,
+        output: displayContent,
+        ...(images ? { images } : {})
+      }
     } else {
+      const images = result.images && result.images.length > 0 ? result.images : undefined
       executor.addStep({
         type: 'tool_result',
         content: `${t('mcp.tool_failed')}: ${result.error}`,
         toolName: fullName,
-        toolResult: result.error
+        toolResult: result.error,
+        ...(images ? { images } : {})
       })
-      return { success: false, output: '', error: result.error }
+      return {
+        success: false,
+        output: result.content || '',
+        error: result.error,
+        ...(images ? { images } : {})
+      }
     }
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : t('mcp.tool_failed')
@@ -1390,6 +1483,10 @@ export async function executeSkillTool(
 
   if (toolName.startsWith('archive_')) {
     return executeArchiveTool(toolName, id, args, toolCallId, config, executor)
+  }
+
+  if (toolName.startsWith('cua_')) {
+    return executeCuaTool(toolName, id, args, toolCallId, config, executor)
   }
 
   return { success: false, output: '', error: t('error.unknown_tool', { name: toolName }) }

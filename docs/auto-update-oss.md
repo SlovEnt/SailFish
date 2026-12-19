@@ -25,7 +25,7 @@ Steam 构建（`VITE_STEAM_BUILD`）跳过应用内更新。
 | 对象 | 平台 |
 |------|------|
 | `SailFish-Setup.exe` | Windows NSIS |
-| `SailFish-x64.zip` | Windows 便携 zip（若有） |
+| `SailFish-x64.zip` | Windows 便携包（GitHub Release 上的 `SailFish-<版本>-win.zip`） |
 | `SailFish-arm64.dmg` / `SailFish-x64.dmg` | macOS |
 | `SailFish.AppImage` / `SailFish.deb` | Linux |
 
@@ -42,6 +42,8 @@ Steam 构建（`VITE_STEAM_BUILD`）跳过应用内更新。
 | 完整安装包（`.exe` / `.dmg` / `.zip` / `.AppImage`） | **`releases/` 内只保留当前最新版**（约 620MB/个，省存储） |
 | `*.blockmap` | **永久保留**（约 600KB/个；**勿**对 blockmap 配置 OSS 生命周期删除） |
 
+Windows 便携包在这里保留现有 OSS 命名 `SailFish-<版本>-x64.zip`；应用内更新仍使用 `.exe`。
+
 发版 CI 在上传完成后执行 `scripts/clean-oss-old-installers.sh`：删除 `releases/` 下旧版完整包，**不删 blockmap**，**不碰桶根目录**固定名文件。
 
 ### `optional/speech/` — 按需语音识别模型包
@@ -56,6 +58,14 @@ Steam 构建（`VITE_STEAM_BUILD`）跳过应用内更新。
 GitHub 对应独立 Release tag：`speech-pack-v{ver}`（不要挂在每次应用 `vX.Y.Z` 上）。
 
 构建：`npm run build:speech-pack` → `release/speech-pack-1.0.0.zip`。
+
+### `optional/cua-driver/{ver}/` — 按需操作电脑驱动
+
+与应用安装包分离，按版本号分目录存放上游锁定版本（如 `0.73.7`）的精简二进制包（`cua-driver-rs-{ver}-<platform>-binary.{tar.gz,zip}`），供国内用户加速下载。
+
+- 客户端下载时**优先尝试 OSS**，若未上传、返回 403/404 或连接超时，自动静默回退到 GitHub 官方 Release，且最终统一经过硬编码 SHA-256 校验。
+- UI「离线下载地址」只展示 GitHub 官方链接，不对外暴露 OSS 地址；客户端请求 OSS 时携带官网 `Referer`，便于后续按需开启 OSS Referer 防盗链。
+- 需要止损或停用镜像时，直接删除 `optional/cua-driver/` 或改为私有即可，老客户端零报错回退 GitHub。
 
 ## 差分更新如何工作（Windows）
 

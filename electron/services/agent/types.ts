@@ -182,6 +182,13 @@ export interface AgentRun {
   aborted: boolean
   /** 本次 run 的中止信号；abort() 会 abort，长工具据此尽快退出 */
   abortController?: AbortController
+  /**
+   * 用户亲口插话信号（不含 silent 点选与后台回执）。
+   * 与 hasPendingUserSpeech(run) 保持同步：插话到达时立即 abort，消息被消费清空后重建。
+   */
+  userSpeechController?: AbortController
+  /** 任意用户输入到达（含点选 silent 回复）的即时监听器集合，用于阻塞等用户输入的工具 0ms 响应 */
+  userInputListeners?: Set<() => void>
   pendingConfirmation?: PendingConfirmationInternal
   pendingSecureInput?: PendingSecureInputInternal
   pendingUserMessages: PendingUserMessage[]
@@ -331,8 +338,8 @@ export interface AgentCallbacks {
   onConfirmDismissed?: () => void
   /** 需要安全输入框时触发（如技能 API Key）。前端弹框，值直接写入加密存储，不经过 LLM。 */
   onNeedSecureInput?: (request: PendingSecureInputInternal) => void
-  onComplete?: (agentId: string, result: string, pendingUserMessages?: Array<string | PendingUserHandoff>, extra?: { aborted?: boolean }) => void
-  onError?: (agentId: string, error: string, extra?: { aborted?: boolean }) => void
+  onComplete?: (agentId: string, result: string, pendingUserMessages?: Array<string | PendingUserHandoff>, extra?: { aborted?: boolean; ledBy?: AssignedBy }) => void
+  onError?: (agentId: string, error: string, extra?: { aborted?: boolean; ledBy?: AssignedBy }) => void
   onTextChunk?: (agentId: string, chunk: string) => void
   /** 当前对话因模型不可用已换到下一个（不改默认模型） */
   onModelFailover?: (agentId: string, notice: import('../ai.service').AiModelFailoverNotice) => void
@@ -467,6 +474,8 @@ export interface AgentServices {
 export interface RunOptions {
   /** AI 配置档案 ID */
   profileId?: string
+  /** 本场对话的临时思考模式覆盖；null 表示清除覆盖、跟随模型配置 */
+  thinkingMode?: import('@shared/types').ThinkingMode | null
   /** Worker 模式选项（智能巡检时使用） */
   workerOptions?: WorkerAgentOptions
   /** 运行级别回调（覆盖默认回调） */

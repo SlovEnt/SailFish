@@ -5,8 +5,9 @@ import { Plus, Pencil, Trash2, X, ExternalLink, Eye, Copy, GripVertical, Refresh
 import { useConfigStore, type AiEndpoint, type AiEndpointModel, type AiProfile, type AiModelType, type ApiFormat } from '../../stores/config'
 import { oemResolved } from '@shared/oem-resolve'
 import { isEndpointProfileDetached } from '@shared/ai-endpoint'
+import { buildBatchAiProfiles, findSmallestSmallContext } from '@shared/ai-batch-profiles'
 import { showAlert, showConfirm } from '../../composables/useConfirm'
-import type { FetchedAiModel } from '@shared/types'
+import type { FetchedAiModel, ThinkingMode } from '@shared/types'
 import { AI_TEMPLATES, RECOMMENDED_MIN_CONTEXT } from '../../config/ai-templates'
 import { v4 as uuidv4 } from 'uuid'
 import { SettingsPage, SettingsGroup, SettingRow, SettingToggle, SettingSelect } from './kit'
@@ -51,10 +52,13 @@ const formData = ref<Partial<AiProfile>>({
   contextLength: 128000,
   maxOutputTokens: undefined,
   temperature: undefined,
+  thinkingMode: 'default' as ThinkingMode,
   modelType: 'general' as AiModelType,
   visionProfileId: undefined,
   apiFormat: 'auto' as ApiFormat
 })
+const extraBodyText = ref('')
+const extraBodyError = ref('')
 
 const allProfiles = computed(() => configStore.aiProfiles)
 const profiles = computed(() => allProfiles.value.filter(profile => !profile.oemCatalogId))
@@ -82,11 +86,19 @@ const resetForm = () => {
     contextLength: 128000,
     maxOutputTokens: undefined,
     temperature: undefined,
+    thinkingMode: 'default' as ThinkingMode,
     modelType: 'general' as AiModelType,
     visionProfileId: undefined,
     apiFormat: 'auto' as ApiFormat
   }
+  extraBodyText.value = ''
+  extraBodyError.value = ''
   editingProfile.value = null
+  fetchedModels.value = []
+  fetchModelsError.value = ''
+  showModelDropdown.value = false
+  modelFilter.value = ''
+  selectedModelIds.value = []
 }
 
 // 可选的视觉模型列表（排除正在编辑的自身）
@@ -107,6 +119,21 @@ const apiFormatOptions = computed(() => [
   { value: 'auto', label: t('aiSettings.apiFormatAuto') },
   { value: 'openai', label: 'OpenAI' },
   { value: 'anthropic', label: 'Anthropic' },
+])
+const THINKING_TOGGLE_MODES: readonly ThinkingMode[] = ['default', 'off', 'on']
+const THINKING_EFFORT_MODES: readonly ThinkingMode[] = ['low', 'medium', 'high', 'xhigh']
+
+const thinkingModeOptions = computed(() => [
+  ...THINKING_TOGGLE_MODES.map(mode => ({
+    value: mode,
+    label: t(`ai.thinkingMode.${mode}`),
+    group: t('ai.thinkingMode.groupToggle'),
+  })),
+  ...THINKING_EFFORT_MODES.map(mode => ({
+    value: mode,
+    label: t(`ai.thinkingMode.${mode}`),
+    group: t('ai.thinkingMode.groupEffort'),
+  })),
 ])
 
 const contextLengthInK = computed({
@@ -132,7 +159,17 @@ const openNewProfile = () => {
 
 const openEditProfile = (profile: AiProfile) => {
   editingProfile.value = profile
-  formData.value = { ...profile }
+  formData.value = {
+    ...profile,
+    thinkingMode: profile.thinkingMode ?? 'default',
+  }
+  extraBodyText.value = profile.extraBody ? JSON.stringify(profile.extraBody, null, 2) : ''
+  extraBodyError.value = ''
+  fetchedModels.value = []
+  fetchModelsError.value = ''
+  showModelDropdown.value = false
+  modelFilter.value = ''
+  selectedModelIds.value = []
   isCopyMode.value = false
   showForm.value = true
 }
@@ -144,16 +181,41 @@ const openCopyProfile = (profile: AiProfile) => {
   const { id: _id, oemCatalogId: _catalogId, oemDetached: _detached, endpointId: _endpointId, endpointDetached: _endpointDetached, ...rest } = profile
   formData.value = {
     ...rest,
+    thinkingMode: profile.thinkingMode ?? 'default',
     name: `${profile.name} ${t('aiSettings.copySuffix')}`,
   }
+  extraBodyText.value = profile.extraBody ? JSON.stringify(profile.extraBody, null, 2) : ''
+  extraBodyError.value = ''
+  fetchedModels.value = []
+  fetchModelsError.value = ''
+  showModelDropdown.value = false
+  modelFilter.value = ''
+  selectedModelIds.value = []
   isCopyMode.value = true
   showForm.value = true
 }
+
+// ==================== 模型列表拉取与批量多选 ====================
+const fetchedModels = ref<FetchedAiModel[]>([])
+const isFetchingModels = ref(false)
+const fetchModelsError = ref('')
+const showModelDropdown = ref(false)
+const modelFilter = ref('')
+const selectedModelIds = ref<string[]>([])
+
+const isBatchMode = computed(() => !editingProfile.value && selectedModelIds.value.length > 1)
 
 // ==================== API Key 测试 ====================
 type TestState = 'idle' | 'testing' | 'success' | 'error'
 const testState = ref<TestState>('idle')
 const testMessage = ref('')
+
+const testTargetModel = computed(() => {
+  if (isBatchMode.value) {
+    return selectedModelIds.value[0] || formData.value.model || ''
+  }
+  return formData.value.model || ''
+})
 
 const testApiKey = async () => {
   if (testState.value === 'testing') return
@@ -163,7 +225,7 @@ const testApiKey = async () => {
     const result = await window.electronAPI.ai.testApiKey({
       apiUrl: formData.value.apiUrl,
       apiKey: formData.value.apiKey,
-      model: formData.value.model,
+      model: testTargetModel.value,
       proxy: formData.value.proxy,
       apiFormat: formData.value.apiFormat,
     })
@@ -181,24 +243,44 @@ const testApiKey = async () => {
 
 // 表单字段变化时重置测试状态
 watch(
-  () => [formData.value.apiUrl, formData.value.apiKey, formData.value.model, formData.value.proxy],
+  () => [formData.value.apiUrl, formData.value.apiKey, formData.value.model, formData.value.proxy, selectedModelIds.value.join(',')],
   () => {
     testState.value = 'idle'
     testMessage.value = ''
   }
 )
 
-// ==================== 模型列表拉取 ====================
-const fetchedModels = ref<FetchedAiModel[]>([])
-const isFetchingModels = ref(false)
-const fetchModelsError = ref('')
-const showModelDropdown = ref(false)
+const filteredFetchedModels = computed(() => {
+  const kw = modelFilter.value.trim().toLowerCase()
+  if (!kw) return fetchedModels.value
+  return fetchedModels.value.filter(m => m.id.toLowerCase().includes(kw))
+})
+
+const selectedFetchedModels = computed(() => {
+  const byId = new Map(fetchedModels.value.map(m => [m.id, m]))
+  return selectedModelIds.value
+    .map(id => byId.get(id))
+    .filter((m): m is FetchedAiModel => Boolean(m))
+})
+
+// 同 API 地址下已存在的模型 ID（仅用于列表提示“已添加”，不禁止重复勾选）
+const existingModelsForCurrentUrl = computed(() => {
+  const url = (formData.value.apiUrl || '').trim()
+  if (!url) return new Set<string>()
+  return new Set(
+    allProfiles.value
+      .filter(p => p.apiUrl.trim() === url)
+      .map(p => p.model)
+  )
+})
 
 const fetchModels = async () => {
   if (isFetchingModels.value || !formData.value.apiUrl) return
   isFetchingModels.value = true
   fetchModelsError.value = ''
   fetchedModels.value = []
+  modelFilter.value = ''
+  selectedModelIds.value = []
   try {
     const result = await window.electronAPI.ai.fetchModels({
       apiUrl: formData.value.apiUrl,
@@ -219,7 +301,13 @@ const fetchModels = async () => {
   }
 }
 
-const selectModel = (model: FetchedAiModel) => {
+const handleModelInputFocus = () => {
+  if (fetchedModels.value.length > 0) {
+    showModelDropdown.value = true
+  }
+}
+
+const applyFetchedModelToForm = (model: FetchedAiModel) => {
   formData.value.model = model.id
   if (model.supportsVision) {
     formData.value.modelType = 'vision'
@@ -230,23 +318,58 @@ const selectModel = (model: FetchedAiModel) => {
   if (model.maxOutputTokens) {
     formData.value.maxOutputTokens = model.maxOutputTokens
   }
+}
+
+const selectModel = (model: FetchedAiModel) => {
+  applyFetchedModelToForm(model)
   showModelDropdown.value = false
 }
 
-// 失焦时延迟关闭下拉：留出时间让下拉项的 click 先触发（否则 blur 先关闭会吞掉点击）
-const hideModelDropdownDelayed = () => {
-  setTimeout(() => { showModelDropdown.value = false }, 150)
+const toggleBatchModel = (model: FetchedAiModel) => {
+  const idx = selectedModelIds.value.indexOf(model.id)
+  if (idx >= 0) {
+    selectedModelIds.value.splice(idx, 1)
+  } else {
+    selectedModelIds.value.push(model.id)
+  }
+
+  // 仅选中 1 个时顺带回填表单字段，保持与单选一致的顺手体验
+  if (selectedModelIds.value.length === 1) {
+    const only = fetchedModels.value.find(m => m.id === selectedModelIds.value[0])
+    if (only) applyFetchedModelToForm(only)
+  }
 }
 
-// 切换 apiUrl 时清空已拉取的列表
+const removeBatchModel = (id: string) => {
+  const target = fetchedModels.value.find(m => m.id === id)
+  if (target) {
+    toggleBatchModel(target)
+  } else {
+    selectedModelIds.value = selectedModelIds.value.filter(item => item !== id)
+  }
+}
+
+const clearBatchSelection = () => {
+  selectedModelIds.value = []
+}
+
+// 切换 apiUrl 时清空已拉取的列表与勾选
 watch(() => formData.value.apiUrl, () => {
   fetchedModels.value = []
   fetchModelsError.value = ''
   showModelDropdown.value = false
+  modelFilter.value = ''
+  selectedModelIds.value = []
+})
+
+const canSave = computed(() => {
+  if (!formData.value.apiUrl) return false
+  if (isBatchMode.value) return selectedFetchedModels.value.length > 0
+  return Boolean(formData.value.name && formData.value.model)
 })
 
 const saveProfile = async () => {
-  if (!formData.value.name || !formData.value.apiUrl || !formData.value.model) {
+  if (!canSave.value) {
     return
   }
 
@@ -262,6 +385,66 @@ const saveProfile = async () => {
     if (!confirmed) {
       return
     }
+  }
+
+  // 校验自定义请求参数 JSON
+  extraBodyError.value = ''
+  let parsedExtraBody: Record<string, unknown> | undefined
+  const rawExtra = extraBodyText.value.trim()
+  if (rawExtra) {
+    try {
+      const parsed = JSON.parse(rawExtra)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        extraBodyError.value = t('aiSettings.extraBodyInvalidJson')
+        return
+      }
+      parsedExtraBody = Object.keys(parsed).length > 0 ? (parsed as Record<string, unknown>) : undefined
+    } catch {
+      extraBodyError.value = t('aiSettings.extraBodyInvalidJson')
+      return
+    }
+  }
+
+  // 批量多选模式：一次性生成多条独立配置
+  if (isBatchMode.value) {
+    const batchProfiles = buildBatchAiProfiles(
+      {
+        name: formData.value.name,
+        apiUrl: formData.value.apiUrl || '',
+        apiKey: formData.value.apiKey || '',
+        proxy: formData.value.proxy,
+        contextLength: formData.value.contextLength,
+        maxOutputTokens: formData.value.maxOutputTokens,
+        temperature: formData.value.temperature,
+        thinkingMode: formData.value.thinkingMode,
+        extraBody: parsedExtraBody,
+        modelType: formData.value.modelType,
+        visionProfileId: formData.value.visionProfileId,
+        apiFormat: formData.value.apiFormat,
+      },
+      selectedFetchedModels.value,
+      () => uuidv4(),
+    )
+
+    const smallestSmall = findSmallestSmallContext(batchProfiles, RECOMMENDED_MIN_CONTEXT)
+    if (smallestSmall !== null) {
+      const confirmed = await showConfirm({
+        type: 'warning',
+        title: t('aiSettings.confirmSmallContextTitle'),
+        message: t('aiSettings.confirmSmallContextBatch', { size: Math.round(smallestSmall / 1000) }),
+        detail: t('aiSettings.confirmSmallContextDetail'),
+        confirmText: t('aiSettings.confirmSmallContextConfirm'),
+        cancelText: t('aiSettings.confirmSmallContextCancel'),
+      })
+      if (!confirmed) {
+        return
+      }
+    }
+
+    await configStore.addAiProfiles(batchProfiles)
+    showForm.value = false
+    resetForm()
+    return
   }
 
   // 窗口偏小时拦一下。只在「这次保存才把它配成小窗口」时打断——已经在用小模型的人
@@ -285,6 +468,10 @@ const saveProfile = async () => {
   if (typeof data.temperature !== 'number' || isNaN(data.temperature)) {
     data.temperature = undefined
   }
+  if (!data.thinkingMode || data.thinkingMode === 'default') {
+    data.thinkingMode = undefined
+  }
+  data.extraBody = parsedExtraBody
 
   if (editingProfile.value) {
     await configStore.updateAiProfile({
@@ -709,8 +896,17 @@ const openKeyUrl = (url: string) => {
                 {{ t('aiSettings.endpointEditProfileHint', { name: endpointNameById.get(editingProfile.endpointId) ?? '' }) }}
               </div>
               <div class="form-group">
-                <label class="form-label">{{ t('aiSettings.profileName') }} *</label>
+                <label class="form-label">
+                  {{ t('aiSettings.profileName') }}<template v-if="!isBatchMode"> *</template>
+                </label>
                 <input v-model="formData.name" type="text" class="input" :placeholder="t('aiSettings.profileNamePlaceholder')" />
+                <span v-if="isBatchMode" class="form-hint">
+                  {{
+                    (formData.name || '').trim()
+                      ? t('aiSettings.batchNameHint', { count: selectedModelIds.length, prefix: (formData.name || '').trim() })
+                      : t('aiSettings.batchNameEmptyHint', { count: selectedModelIds.length })
+                  }}
+                </span>
               </div>
               <div class="form-group">
                 <label class="form-label">{{ t('aiSettings.apiUrl') }} *</label>
@@ -734,39 +930,36 @@ const openKeyUrl = (url: string) => {
               <div class="form-group">
                 <label class="form-label">{{ t('aiSettings.model') }} *</label>
                 <div class="model-input-row">
-                  <div class="model-combobox" @mouseleave="() => {}">
+                  <div class="model-combobox">
                     <input
+                      v-if="!isBatchMode"
                       v-model="formData.model"
                       type="text"
                       class="input"
                       :placeholder="t('aiSettings.modelPlaceholder')"
-                      @focus="showModelDropdown = fetchedModels.length > 0"
-                      @blur="hideModelDropdownDelayed"
+                      @focus="handleModelInputFocus"
                     />
                     <button
+                      v-else
+                      type="button"
+                      class="input model-batch-trigger"
+                      @click="showModelDropdown = !showModelDropdown"
+                    >
+                      {{ t('aiSettings.batchSelectedCount', { count: selectedModelIds.length }) }}
+                    </button>
+                    <button
                       v-if="fetchedModels.length > 0"
+                      type="button"
                       class="model-dropdown-toggle"
+                      :class="{ open: showModelDropdown }"
                       @click="showModelDropdown = !showModelDropdown"
                       :title="t('aiSettings.toggleModelList')"
                     >
                       <ChevronDown :size="14" />
                     </button>
-                    <div v-if="showModelDropdown && fetchedModels.length > 0" class="model-dropdown">
-                      <div
-                        v-for="m in fetchedModels"
-                        :key="m.id"
-                        class="model-dropdown-item"
-                        :class="{ active: formData.model === m.id }"
-                        @click="selectModel(m)"
-                      >
-                        <span class="model-id">{{ m.id }}</span>
-                        <span v-if="m.supportsVision" class="model-vision-badge" :title="t('aiSettings.supportsVision')">
-                          <Camera :size="11" />
-                        </span>
-                      </div>
-                    </div>
                   </div>
                   <button
+                    type="button"
                     class="btn-fetch-models"
                     :class="{ loading: isFetchingModels }"
                     :disabled="isFetchingModels || !formData.apiUrl"
@@ -776,9 +969,102 @@ const openKeyUrl = (url: string) => {
                     <RefreshCw :size="14" :class="{ spinning: isFetchingModels }" />
                   </button>
                 </div>
-                <span v-if="fetchModelsError" class="form-hint" style="color: var(--color-danger, #ef4444)">{{ fetchModelsError }}</span>
+
+                <!-- 批量多选已选胶囊 -->
+                <div v-if="isBatchMode" class="batch-chips">
+                  <span
+                    v-for="id in selectedModelIds"
+                    :key="id"
+                    class="batch-chip"
+                  >
+                    <span class="batch-chip-text">{{ id }}</span>
+                    <button
+                      type="button"
+                      class="batch-chip-remove"
+                      @click="removeBatchModel(id)"
+                    >
+                      <X :size="11" />
+                    </button>
+                  </span>
+                </div>
+
+                <!-- 拉取后的可搜索模型列表（新增模式支持多选，编辑模式单选） -->
+                <div v-if="showModelDropdown && fetchedModels.length > 0" class="model-picker-panel">
+                  <div class="model-picker-toolbar">
+                    <input
+                      v-model="modelFilter"
+                      type="text"
+                      class="input model-filter-input"
+                      :placeholder="t('aiSettings.modelFilterPlaceholder')"
+                    />
+                    <template v-if="!editingProfile && selectedModelIds.length > 0">
+                      <span class="model-picker-count">
+                        {{ t('aiSettings.batchSelectedCount', { count: selectedModelIds.length }) }}
+                      </span>
+                      <button type="button" class="model-picker-clear" @click="clearBatchSelection">
+                        {{ t('aiSettings.batchClearSelection') }}
+                      </button>
+                    </template>
+                  </div>
+                  <div class="model-picker-list">
+                    <template v-if="editingProfile">
+                      <div
+                        v-for="m in filteredFetchedModels"
+                        :key="m.id"
+                        class="model-dropdown-item"
+                        :class="{ active: formData.model === m.id }"
+                        @click="selectModel(m)"
+                      >
+                        <span class="model-id">{{ m.id }}</span>
+                        <span class="model-item-meta">
+                          <span v-if="m.contextLength" class="model-meta-ctx">{{ Math.round(m.contextLength / 1000) }}K</span>
+                          <span v-if="m.supportsVision" class="model-vision-badge" :title="t('aiSettings.supportsVision')">
+                            <Camera :size="11" />
+                          </span>
+                        </span>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <label
+                        v-for="m in filteredFetchedModels"
+                        :key="m.id"
+                        class="model-dropdown-item multi"
+                        :class="{ active: selectedModelIds.includes(m.id) }"
+                      >
+                        <input
+                          type="checkbox"
+                          class="model-checkbox"
+                          :checked="selectedModelIds.includes(m.id)"
+                          @change="toggleBatchModel(m)"
+                        />
+                        <span class="model-id">{{ m.id }}</span>
+                        <span class="model-item-meta">
+                          <span v-if="existingModelsForCurrentUrl.has(m.id)" class="model-meta-added">
+                            {{ t('aiSettings.modelAlreadyAdded') }}
+                          </span>
+                          <span v-if="m.contextLength" class="model-meta-ctx">{{ Math.round(m.contextLength / 1000) }}K</span>
+                          <span v-if="m.supportsVision" class="model-vision-badge" :title="t('aiSettings.supportsVision')">
+                            <Camera :size="11" />
+                          </span>
+                        </span>
+                      </label>
+                    </template>
+                    <div v-if="filteredFetchedModels.length === 0" class="model-picker-empty">
+                      {{ t('aiSettings.modelFilterEmpty') }}
+                    </div>
+                  </div>
+                </div>
+
+                <template v-if="fetchModelsError">
+                  <span class="form-hint fetch-error">{{ fetchModelsError }}</span>
+                  <span class="form-hint">{{ t('aiSettings.fetchModelsFallbackHint') }}</span>
+                </template>
                 <span v-else-if="fetchedModels.length > 0 && !showModelDropdown" class="form-hint">
-                  {{ t('aiSettings.fetchedModelsCount', { count: fetchedModels.length }) }}
+                  {{
+                    editingProfile
+                      ? t('aiSettings.fetchedModelsCount', { count: fetchedModels.length })
+                      : t('aiSettings.fetchedModelsMultiHint', { count: fetchedModels.length })
+                  }}
                 </span>
               </div>
               <div class="form-row">
@@ -800,10 +1086,6 @@ const openKeyUrl = (url: string) => {
                   <input v-model.number="formData.temperature" type="number" class="input" placeholder="0.7" min="0" max="2" step="0.1" />
                   <span class="form-hint">{{ t('aiSettings.temperatureTip') }}</span>
                 </div>
-              </div>
-              <div class="form-group">
-                <label class="form-label">{{ t('aiSettings.proxy') }}</label>
-                <input v-model="formData.proxy" type="text" class="input" :placeholder="t('aiSettings.proxyPlaceholder')" />
               </div>
               <div class="form-row">
                 <div class="form-group flex-1">
@@ -840,6 +1122,36 @@ const openKeyUrl = (url: string) => {
                   <span class="form-hint">{{ t('aiSettings.apiFormatHint') }}</span>
                 </div>
               </div>
+              <div class="form-row">
+                <div class="form-group flex-1">
+                  <label class="form-label">{{ t('aiSettings.thinkingMode') }}</label>
+                  <AppSelect
+                    :model-value="formData.thinkingMode || 'default'"
+                    :options="thinkingModeOptions"
+                    size="field"
+                    block
+                    @update:model-value="formData.thinkingMode = $event as ThinkingMode"
+                  />
+                  <span class="form-hint">{{ t('aiSettings.thinkingModeHint') }}</span>
+                </div>
+                <div class="form-group flex-1">
+                  <label class="form-label">{{ t('aiSettings.proxy') }}</label>
+                  <input v-model="formData.proxy" type="text" class="input" :placeholder="t('aiSettings.proxyPlaceholder')" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label class="form-label">{{ t('aiSettings.extraBody') }}</label>
+                <textarea
+                  v-model="extraBodyText"
+                  class="input extra-body-textarea"
+                  rows="3"
+                  spellcheck="false"
+                  :placeholder="t('aiSettings.extraBodyPlaceholder')"
+                  @input="extraBodyError = ''"
+                />
+                <span v-if="extraBodyError" class="form-hint context-too-small">{{ extraBodyError }}</span>
+                <span v-else class="form-hint">{{ t('aiSettings.extraBodyHint') }}</span>
+              </div>
             </div>
             <div class="form-footer">
               <button class="btn" @click="showForm = false">{{ t('common.cancel') }}</button>
@@ -848,13 +1160,15 @@ const openKeyUrl = (url: string) => {
                 <button
                   class="btn btn-test"
                   :class="{ testing: testState === 'testing', success: testState === 'success', error: testState === 'error' }"
-                  :disabled="testState === 'testing' || !formData.apiUrl || !formData.model"
+                  :disabled="testState === 'testing' || !formData.apiUrl || !testTargetModel"
                   @click="testApiKey"
                 >
                   <span v-if="testState === 'testing'">{{ t('aiSettings.testKeyTesting') }}</span>
                   <span v-else>{{ t('aiSettings.testKey') }}</span>
                 </button>
-                <button class="btn btn-primary" @click="saveProfile">{{ t('common.save') }}</button>
+                <button class="btn btn-primary" :disabled="!canSave" @click="saveProfile">
+                  {{ isBatchMode ? t('aiSettings.batchSaveProfiles', { count: selectedModelIds.length }) : t('common.save') }}
+                </button>
               </div>
             </div>
           </div>
@@ -1166,23 +1480,22 @@ const openKeyUrl = (url: string) => {
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(0, 0, 0, 0.6);
+  background: rgba(0, 0, 0, 0.58);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 10000;
-  backdrop-filter: blur(4px);
 }
 
 .profile-modal {
-  width: 90%;
-  max-width: 560px;
-  max-height: 85vh;
+  width: 92%;
+  max-width: 680px;
+  max-height: 88vh;
   background: var(--bg-primary);
   border-radius: 14px;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
   border: 1px solid var(--border-color);
   overflow: hidden;
 }
@@ -1309,6 +1622,7 @@ const openKeyUrl = (url: string) => {
 
 .flex-1 {
   flex: 1;
+  min-width: 0;
 }
 
 .form-hint {
@@ -1415,24 +1729,127 @@ const openKeyUrl = (url: string) => {
   padding: 2px;
   display: flex;
   align-items: center;
+  transition: transform 0.15s ease, color 0.15s ease;
+}
+
+.model-dropdown-toggle.open {
+  transform: translateY(-50%) rotate(180deg);
 }
 
 .model-dropdown-toggle:hover {
   color: var(--text-primary);
 }
 
-.model-dropdown {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  right: 0;
+.model-batch-trigger {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  padding-right: 28px;
+}
+
+.batch-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.batch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: rgba(var(--accent-rgb), 0.12);
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
+  border-radius: 12px;
+}
+
+.batch-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.batch-chip-remove:hover {
+  color: var(--text-primary);
+}
+
+.model-picker-panel {
+  margin-top: 8px;
   background: var(--bg-primary);
   border: 1px solid var(--border-color);
   border-radius: 6px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
-  z-index: 100;
-  max-height: 220px;
+  overflow: hidden;
+}
+
+.model-picker-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-surface);
+}
+
+.model-filter-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.model-picker-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.model-picker-clear {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.model-picker-clear:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.model-picker-list {
+  max-height: 200px;
   overflow-y: auto;
+}
+
+.model-picker-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.fetch-error {
+  color: var(--color-danger);
 }
 
 .model-dropdown-item {
@@ -1442,12 +1859,42 @@ const openKeyUrl = (url: string) => {
   padding: 7px 10px;
   cursor: pointer;
   font-size: 13px;
-  gap: 6px;
+  gap: 8px;
+}
+
+.model-dropdown-item.multi {
+  user-select: none;
+}
+
+.model-checkbox {
+  flex-shrink: 0;
+  margin: 0;
+  cursor: pointer;
 }
 
 .model-dropdown-item:hover,
 .model-dropdown-item.active {
   background: var(--bg-secondary);
+}
+
+.model-item-meta {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-meta-ctx {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.model-meta-added {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-tertiary);
 }
 
 .model-id {
@@ -1613,6 +2060,14 @@ const openKeyUrl = (url: string) => {
   padding: 8px 10px;
   background: var(--bg-secondary);
   border-radius: 6px;
+}
+
+.extra-body-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  min-height: 68px;
 }
 
 /* 开关走 main.css 的 .settings-scope 规范，本页不再重复定义 */

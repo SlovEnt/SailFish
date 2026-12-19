@@ -1,3 +1,4 @@
+import { recordApiTokenUsage, prepareApiTokenUsage } from './token-usage-ledger'
 import { ModelUnavailableError, isModelQuotaError, quotaResetAt, formatApiFailure, type ApiFailureDetail } from './ai-failure'
 import { oemResolved } from '@shared/oem-resolve'
 import { bundledRequestAuth } from '@shared/oem-model-catalog'
@@ -84,8 +85,13 @@ const AI_RETRY = {
   RETRYABLE_ERROR_CODES: ['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNREFUSED', 'EPIPE', 'EAI_AGAIN', 'EPROTO'] as const,
   // 无稳定 code、但 Node 会写入 message 的瞬时网络故障短语
   RETRYABLE_ERROR_MESSAGES: ['socket hang up'] as const,
-  // 可重试的 HTTP 状态码（服务端临时错误）
-  RETRYABLE_STATUS_CODES: [500, 502, 503, 529] as readonly number[]
+  // 可重试的 HTTP 状态码（服务端/网关临时错误，含 504 网关超时、Cloudflare 520-524 连接/超时类错误与 529 过载）
+  RETRYABLE_STATUS_CODES: [500, 502, 503, 504, 520, 521, 522, 523, 524, 529] as readonly number[]
+}
+
+/** 是否为可自动重试的服务端/网关临时 HTTP 状态码 */
+export function isRetryableHttpStatus(statusCode?: number): boolean {
+  return statusCode !== undefined && AI_RETRY.RETRYABLE_STATUS_CODES.includes(statusCode)
 }
 
 /** 网络错误判定输入：字符串（兼容 'ETIMEDOUT'）或带 code/message 的 Error */
@@ -291,7 +297,7 @@ async function withApiRetry<T>(
       }
 
       // 5xx 服务端错误
-      if (apiErr.statusCode && AI_RETRY.RETRYABLE_STATUS_CODES.includes(apiErr.statusCode) &&
+      if (isRetryableHttpStatus(apiErr.statusCode) &&
           serverErrorAttempt < AI_RETRY.SERVER_ERROR_MAX_RETRIES) {
         serverErrorAttempt++
         const delay = calculateBackoff(AI_RETRY.SERVER_ERROR_BASE_DELAY, serverErrorAttempt - 1)
@@ -489,8 +495,9 @@ function parseApiResponseJson(raw: string): unknown {
  * 解析 API 返回的错误响应体，提取结构化的错误信息
  * 避免将原始 JSON（如 {"error":{"message":"...","type":"...","param":null,...}}）直接展示给用户
  */
-export function parseApiError(rawBody: string): { message: string; code?: string } {
+export function parseApiError(rawBody: string, statusCode?: number): { message: string; code?: string } {
   const body = normalizeApiResponseBody(rawBody)
+  const isServerError = statusCode !== undefined && statusCode >= 500 && statusCode < 600
   try {
     const parsed = JSON.parse(body)
     if (parsed?.error) {
@@ -524,10 +531,10 @@ export function parseApiError(rawBody: string): { message: string; code?: string
     // 非 JSON
   }
   if (!body) {
-    return { message: t('error.ai_empty_response') }
+    return { message: t(isServerError ? 'error.api_server_error' : 'error.ai_empty_response') }
   }
   if (looksLikeMarkupDocument(body)) {
-    return { message: t('error.ai_invalid_response') }
+    return { message: t(isServerError ? 'error.api_server_error' : 'error.ai_invalid_response') }
   }
   return { message: toSafeErrorMessage(body, 200) }
 }
@@ -578,14 +585,29 @@ function withoutUserContextParts(messages: readonly AiMessage[]): AiMessage[] {
   })
 }
 
-interface ToolParameterSchema {
+export interface ToolParameterSchema {
   /** 省略时表示值可以是任意 JSON（配置项、比较值等） */
-  type?: string
+  type?: string | string[]
+  title?: string
   description?: string
-  enum?: string[]
+  enum?: unknown[]
+  const?: unknown
+  default?: unknown
   items?: ToolParameterSchema
   properties?: Record<string, ToolParameterSchema>
   required?: string[]
+  additionalProperties?: boolean | ToolParameterSchema
+  anyOf?: ToolParameterSchema[]
+  oneOf?: ToolParameterSchema[]
+  allOf?: ToolParameterSchema[]
+  minimum?: number
+  maximum?: number
+  minLength?: number
+  maxLength?: number
+  minItems?: number
+  maxItems?: number
+  pattern?: string
+  format?: string
 }
 
 // Tool Calling 相关类型
@@ -679,7 +701,9 @@ export interface ChatStreamOptions {
   onContent?: (delta: string) => void
   /** 在模型请求缓冲池里排哪一档；不传按前台优先排队，同样遵守窗口和冷却 */
   bufferPriority?: ModelRequestPriority
-  getModelSelection?: () => { profileId?: string; signal: AbortSignal }
+  getModelSelection?: () => { profileId?: string; thinkingMode?: ThinkingMode; signal: AbortSignal }
+  /** 本次请求显式指定的思考模式（未提供 getModelSelection 时作为兜底覆盖） */
+  thinkingMode?: ThinkingMode
   onRequestState?: (state: 'queued' | 'cooldown' | 'retry' | 'sending') => void
   onApiFailure?: (detail: ApiFailureDetail) => void
   /** 在缓冲池里排队等名额：开始等 true，拿到或放弃 false */
@@ -688,8 +712,15 @@ export interface ChatStreamOptions {
   rateLimitMaxRetries?: number
 }
 
-import type { AiModelType, AiProfile, FetchedAiModel } from '@shared/types'
-export type { AiModelType, AiProfile, FetchedAiModel }
+import type { AiModelType, AiProfile, FetchedAiModel, ThinkingMode } from '@shared/types'
+export type { AiModelType, AiProfile, FetchedAiModel, ThinkingMode }
+
+import {
+  applyAnthropicThinking,
+  applyExtraBody,
+  applyOpenAiThinking,
+  resolveEffectiveThinkingMode,
+} from './ai-thinking'
 
 export { DEFAULT_MAX_OUTPUT_TOKENS } from './ai-request-budget'
 import { resolveRequestBudget } from './ai-request-budget'
@@ -1163,7 +1194,10 @@ function sanitizeBodyStrings(value: unknown): unknown {
   return value
 }
 
-function convertToAnthropicBody(body: Record<string, unknown>): Record<string, unknown> {
+export function convertToAnthropicBody(
+  body: Record<string, unknown>,
+  options?: { thinkingMode?: ThinkingMode; extraBody?: Record<string, unknown> }
+): Record<string, unknown> {
   const rawMessages = body.messages as Array<Record<string, unknown>>
   let system = ''
   const messages: Array<Record<string, unknown>> = []
@@ -1306,6 +1340,11 @@ function convertToAnthropicBody(body: Record<string, unknown>): Record<string, u
       result.tool_choice = { type: 'any' }
     }
   }
+
+  if (options?.thinkingMode) {
+    applyAnthropicThinking(result, options.thinkingMode)
+  }
+  applyExtraBody(result, options?.extraBody, { isAnthropic: true })
 
   return result
 }
@@ -1797,10 +1836,16 @@ export class AiService {
    * 发送单次 HTTP 请求（支持代理，带超时处理）
    * 抛出 ApiRequestError 携带 statusCode / retryAfter / apiErrorCode，供 withApiRetry 分类重试
    */
-  private async performRequestOnce<T>(profile: AiProfile, body: object, signal?: AbortSignal): Promise<T> {
+  private async performRequestOnce<T>(
+    profile: AiProfile,
+    body: object,
+    signal?: AbortSignal,
+    bodyOptions?: { thinkingMode?: ThinkingMode; includeExtraBody?: boolean }
+  ): Promise<T> {
     if (signal?.aborted) {
       throw toApiRequestError(new Error(t('error.request_aborted')))
     }
+    await prepareApiTokenUsage()
     const headers = await resolveRequestHeaders(profile)
     if (signal?.aborted) {
       throw toApiRequestError(new Error(t('error.request_aborted')))
@@ -1860,6 +1905,8 @@ export class AiService {
                 if (isAnthropicApi(profile)) {
                   parsed = convertFromAnthropicResponse(parsed as Record<string, unknown>)
                 }
+                const usage = (parsed as { usage?: Partial<TokenUsageInfo> }).usage
+                if (usage) recordApiTokenUsage({ ...usage, ...extractCacheStats(usage as Record<string, unknown>) })
                 resolve(parsed as T)
               } catch (err) {
                 const msg = err instanceof Error ? err.message : t('error.ai_invalid_response')
@@ -1867,7 +1914,7 @@ export class AiService {
               }
             })
           } else {
-            const parsed = parseApiError(data)
+            const parsed = parseApiError(data, res.statusCode)
             const headers = res.headers as Record<string, string | string[] | undefined>
             complete(() => reject(toApiRequestError(
               new Error(parsed.message),
@@ -1897,7 +1944,20 @@ export class AiService {
         })
       }
 
-      const finalBody = isAnthropicApi(profile) ? convertToAnthropicBody(body as Record<string, unknown>) : body
+      const extraBody = bodyOptions?.includeExtraBody === false ? undefined : profile.extraBody
+      let finalBody: Record<string, unknown>
+      if (isAnthropicApi(profile)) {
+        finalBody = convertToAnthropicBody(body as Record<string, unknown>, {
+          thinkingMode: bodyOptions?.thinkingMode,
+          extraBody,
+        })
+      } else {
+        finalBody = { ...(body as Record<string, unknown>) }
+        if (bodyOptions?.thinkingMode) {
+          applyOpenAiThinking(finalBody, bodyOptions.thinkingMode)
+        }
+        applyExtraBody(finalBody, extraBody)
+      }
       req.write(JSON.stringify(sanitizeBodyStrings(finalBody)))
       req.end()
     })
@@ -1924,12 +1984,22 @@ export class AiService {
     } finally { permit.release() }
   }
 
-  private async makeRequestOnce<T>(profile: AiProfile, body: object, signal?: AbortSignal): Promise<T> {
-    return this.withModelPermit(profile, () => this.performRequestOnce<T>(profile, body, signal), signal)
+  private async makeRequestOnce<T>(
+    profile: AiProfile,
+    body: object,
+    signal?: AbortSignal,
+    bodyOptions?: { thinkingMode?: ThinkingMode; includeExtraBody?: boolean }
+  ): Promise<T> {
+    return this.withModelPermit(profile, () => this.performRequestOnce<T>(profile, body, signal, bodyOptions), signal)
   }
 
-  private async makeRequest<T>(profile: AiProfile, body: object, signal?: AbortSignal): Promise<T> {
-    return withApiRetry(() => this.makeRequestOnce<T>(profile, body, signal), { signal })
+  private async makeRequest<T>(
+    profile: AiProfile,
+    body: object,
+    signal?: AbortSignal,
+    bodyOptions?: { thinkingMode?: ThinkingMode; includeExtraBody?: boolean }
+  ): Promise<T> {
+    return withApiRetry(() => this.makeRequestOnce<T>(profile, body, signal, bodyOptions), { signal })
   }
 
   /**
@@ -1966,7 +2036,7 @@ export class AiService {
     tools: ToolDefinition[],
     profileId?: string,
     signal?: AbortSignal,
-    options?: { toolChoice?: 'auto' | 'none'; maxOutputTokens?: number }
+    options?: { toolChoice?: 'auto' | 'none'; maxOutputTokens?: number; thinkingMode?: ThinkingMode }
   ): Promise<ChatWithToolsResult> {
     const profile = this.getCurrentProfile(profileId)
     if (!profile) {
@@ -1977,7 +2047,12 @@ export class AiService {
     for (const provider of this.pluginProviders) {
       if (provider.match(profile)) {
         log.info(`Delegating to plugin provider "${provider.id}" for model=${profile.model}`)
-        return this.withModelPermit(profile, async () => await provider.chatWithTools({ messages: withoutUserContextParts(messages) as ProviderChatParams['messages'], tools, model: profile.model, apiUrl: profile.apiUrl, apiKey: profile.apiKey }) as ChatWithToolsResult, signal)
+        await prepareApiTokenUsage()
+        return this.withModelPermit(profile, async () => {
+          const result = await provider.chatWithTools({ messages: withoutUserContextParts(messages) as ProviderChatParams['messages'], tools, model: profile.model, apiUrl: profile.apiUrl, apiKey: profile.apiKey }) as ChatWithToolsResult
+          recordApiTokenUsage(result.usage)
+          return result
+        }, signal)
       }
     }
 
@@ -2034,7 +2109,9 @@ export class AiService {
       }
 
       try {
-        data = await this.makeRequest(profile, body, signal)
+        data = await this.makeRequest(profile, body, signal, {
+          thinkingMode: resolveEffectiveThinkingMode(profile, options?.thinkingMode),
+        })
       } catch (err) {
         if (signal?.aborted) throw new Error('Aborted')
         if (!stripImages && hasImages && err instanceof Error &&
@@ -2271,6 +2348,10 @@ export class AiService {
     let toolCalls: ToolCall[] = []
     let finishReason: string | undefined
     let streamUsage: ChatWithToolsResult['usage'] | undefined
+    const flushUsage = () => {
+      recordApiTokenUsage(streamUsage)
+      streamUsage = undefined
+    }
     // reasoning 输出状态（需跨重试可见，以便重试前关闭未闭合的 <details> 块）
     let hasReasoningOutput = false
     let hasContentOutput = false
@@ -2280,6 +2361,7 @@ export class AiService {
     const complete = (fn: () => void) => {
       if (settled) return
       settled = true
+      recordApiTokenUsage(streamUsage)
       requestInFlight = false
       acquiring?.abort()
       selectionSignal?.removeEventListener('abort', selectionChanged)
@@ -2311,6 +2393,7 @@ export class AiService {
     // retryInfo 由具体重试分支提供：网络错误 / 429 / 5xx 各自构造后通过 resetForRetry 透传
     let pendingRetryInfo: RetryInfo | undefined
     const resetForRetry = () => {
+      flushUsage()
       clearTimeout(totalTimeoutId)
       clearTimeout(idleTimeoutId)
       onRetry?.(pendingRetryInfo)
@@ -2357,6 +2440,16 @@ export class AiService {
     let stripImages = false
     const hasImages = messagesContainImages(messages)
 
+    let failedOver = false
+
+    const resolveCurrentThinkingMode = (): ThinkingMode =>
+      resolveEffectiveThinkingMode(
+        profile,
+        failedOver ? undefined : (streamOptions?.getModelSelection?.().thinkingMode ?? streamOptions?.thinkingMode)
+      )
+
+    let lastOpenAiThinkingMode: ThinkingMode = resolveCurrentThinkingMode()
+
     const rebuildRequestBody = () => {
       const fmtMsgs = messages.map(msg => formatMessageForApi(msg, stripImages))
       const body: Record<string, unknown> = {
@@ -2370,6 +2463,9 @@ export class AiService {
       }
       if (!isAnthropic) {
         body.stream_options = { include_usage: true }
+        lastOpenAiThinkingMode = resolveCurrentThinkingMode()
+        applyOpenAiThinking(body, lastOpenAiThinkingMode)
+        applyExtraBody(body, profile.extraBody)
       }
       return body
     }
@@ -2414,6 +2510,7 @@ export class AiService {
       onModelFailover?.(notice)
 
       profile = next
+      failedOver = true
       isAnthropic = isAnthropicApi(profile)
       retryCount = 0
       rateLimitRetryCount = 0
@@ -2461,6 +2558,8 @@ export class AiService {
     }
 
     const doRequest = async () => {
+      await prepareApiTokenUsage()
+      if (settled) return
       requestInFlight = true
       streamOptions?.onRequestState?.('sending')
     if (settled) return
@@ -2552,7 +2651,7 @@ export class AiService {
               }))
               return
             }
-            const parsed = parseApiError(errorData)
+            const parsed = parseApiError(errorData, res.statusCode)
             const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
             log.error(`Request HTTP error: model=${profile.model}, status=${res.statusCode}, duration=${elapsed}s, error=${parsed.message.slice(0, 200)}`)
             requestInFlight = false
@@ -2597,7 +2696,7 @@ export class AiService {
                 return
               }
               complete(() => onError(t('error.context_length_exceeded')))
-            } else if (res.statusCode && !streamOptions?.disableRetry && AI_RETRY.RETRYABLE_STATUS_CODES.includes(res.statusCode) && serverErrorRetryCount < AI_RETRY.SERVER_ERROR_MAX_RETRIES) {
+            } else if (!streamOptions?.disableRetry && isRetryableHttpStatus(res.statusCode) && serverErrorRetryCount < AI_RETRY.SERVER_ERROR_MAX_RETRIES) {
               serverErrorRetryCount++
               const delay = calculateBackoff(AI_RETRY.SERVER_ERROR_BASE_DELAY, serverErrorRetryCount - 1)
               const delaySec = (delay / 1000).toFixed(0)
@@ -2617,7 +2716,7 @@ export class AiService {
               const status = res.statusCode
               const exhaustedTransient =
                 (status === 429 && rateLimitRetryCount >= rateLimitMaxRetries) ||
-                (status !== undefined && AI_RETRY.RETRYABLE_STATUS_CODES.includes(status)
+                (isRetryableHttpStatus(status)
                   && serverErrorRetryCount >= AI_RETRY.SERVER_ERROR_MAX_RETRIES)
               if (tryModelFailover(classifyFailoverTrigger({
                 statusCode: status,
@@ -2944,7 +3043,16 @@ export class AiService {
         req?.destroy()
       })
 
-      const toolStreamBody = isAnthropic ? convertToAnthropicBody(requestBody as Record<string, unknown>) : requestBody
+      const currentThinkingMode = resolveCurrentThinkingMode()
+      if (!isAnthropic && currentThinkingMode !== lastOpenAiThinkingMode) {
+        requestBody = rebuildRequestBody()
+      }
+      const toolStreamBody = isAnthropic
+        ? convertToAnthropicBody(requestBody as Record<string, unknown>, {
+            thinkingMode: currentThinkingMode,
+            extraBody: profile.extraBody,
+          })
+        : requestBody
       req.write(JSON.stringify(sanitizeBodyStrings(toolStreamBody)))
       req.end()
     } catch (error) {
@@ -2986,6 +3094,7 @@ export class AiService {
         if (!next) { complete(() => onError(t('error.ai_no_config'))); return }
         requestGeneration++
         profile = next
+        failedOver = false
         bufferKey = modelRequestKey(profile)
         isAnthropic = isAnthropicApi(profile)
         rateLimitRetryCount = retryCount = serverErrorRetryCount = 0

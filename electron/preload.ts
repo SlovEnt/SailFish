@@ -1006,6 +1006,18 @@ const electronAPI = {
     setNotifyEnabled: (enabled: boolean) => ipcRenderer.invoke('diagnostics:setNotifyEnabled', enabled) as Promise<void>
   },
 
+  // 应用内问题反馈
+  feedback: {
+    getDiagnosticsPreview: () =>
+      ipcRenderer.invoke('feedback:getDiagnosticsPreview') as Promise<import('@sailfish/shared-types').FeedbackDiagnosticsPreview>,
+    submit: (request: import('@sailfish/shared-types').FeedbackSubmitRequest) =>
+      ipcRenderer.invoke('feedback:submit', request) as Promise<import('@sailfish/shared-types').FeedbackSubmitResult>,
+    exportOfflinePackage: (request: import('@sailfish/shared-types').FeedbackSubmitRequest) =>
+      ipcRenderer.invoke('feedback:exportOfflinePackage', request) as Promise<import('@sailfish/shared-types').FeedbackExportResult>,
+    revealFile: (filePath: string) =>
+      ipcRenderer.invoke('feedback:revealFile', filePath) as Promise<void>
+  },
+
   // Xshell 导入操作
   xshell: {
     selectFiles: () => ipcRenderer.invoke('xshell:selectFiles') as Promise<{ canceled: boolean; filePaths: string[] }>,
@@ -1026,6 +1038,7 @@ const electronAPI = {
       context: AgentContext
       config?: Partial<AgentConfig>
       profileId?: string
+      thinkingMode?: import('@shared/types').ThinkingMode | null
     }) => ipcRenderer.invoke('agent:say', params) as Promise<import('@shared/types').SayResult>,
 
     // 后台助手会话快照：联络交办的任务 tab 未激活期间 AiPanel 未挂载（agent:step 无人接收），
@@ -1155,6 +1168,16 @@ const electronAPI = {
       newRecord: import('@shared/types').AgentRecord
     } | null>,
 
+    truncateBeforeStep: (opts: {
+      agentKey: string
+      stepId: string
+      sessionId?: string
+      surface: 'assistant' | 'terminal'
+    }) => ipcRenderer.invoke('agent:truncateBeforeStep', opts) as Promise<
+      | { success: true; sessionId: string; steps: import('@shared/types').AgentStep[] }
+      | { success: false; error: string }
+    >,
+
     // Extract Task From Companion（companion → task 异质转化）：从 companion 关系线
     // 抽取一段开新任务。与 forkTask 的区别：源是 N 条 record 合并的关系线，不是单条会话。
     // anchorTaskIndex = 用户点的 group 在合并视图里的 0-based 索引；后端以此为锚向前取
@@ -1191,7 +1214,7 @@ const electronAPI = {
       ipcRenderer.invoke('agent:adoptPane', agentKey, ptyId) as Promise<boolean>,
 
     // 更新 Agent 配置（如执行模式、超时时间、模型配置，使用 ptyId）
-    updateConfig: (ptyId: string, config: { executionMode?: ExecutionMode; autoApprovalReview?: boolean; commandTimeout?: number; profileId?: string }) =>
+    updateConfig: (ptyId: string, config: { executionMode?: ExecutionMode; autoApprovalReview?: boolean; commandTimeout?: number; profileId?: string; thinkingMode?: import('@shared/types').ThinkingMode | null }) =>
       ipcRenderer.invoke('agent:updateConfig', ptyId, config) as Promise<boolean>,
 
     // 添加用户补充消息（Agent 执行过程中，使用 ptyId）
@@ -1310,6 +1333,7 @@ const electronAPI = {
         result: string
         pendingUserMessages?: Array<string | import('@shared/types').PendingUserHandoff>
         aborted?: boolean
+        ledBy?: import('@shared/types').AssignedBy
         newBondMilestones?: string[]
         bondMetrics?: BondMetrics
       }) => callback(data)
@@ -1320,8 +1344,8 @@ const electronAPI = {
     },
 
     // 监听 Agent 错误（携带 ptyId 用于可靠匹配 tab）
-    onError: (callback: (data: { agentId: string; ptyId?: string; error: string; aborted?: boolean }) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, data: { agentId: string; ptyId?: string; error: string; aborted?: boolean }) => callback(data)
+    onError: (callback: (data: { agentId: string; ptyId?: string; error: string; aborted?: boolean; ledBy?: import('@shared/types').AssignedBy }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { agentId: string; ptyId?: string; error: string; aborted?: boolean; ledBy?: import('@shared/types').AssignedBy }) => callback(data)
       ipcRenderer.on('agent:error', handler)
       return () => {
         ipcRenderer.removeListener('agent:error', handler)
@@ -1697,9 +1721,9 @@ const electronAPI = {
     abortSearchAgentRecords: () =>
       ipcRenderer.invoke('history:abortSearchAgentRecords') as Promise<void>,
 
-    // 按 ID 获取单条 Agent 记录
-    getAgentRecordById: (id: string) =>
-      ipcRenderer.invoke('history:getAgentRecordById', id),
+    // 按 ID 获取单条 Agent 记录（前端默认不回传 messages/archives/workingContext；omitSteps 仅读元数据）
+    getAgentRecordById: (id: string, options?: { omitSteps?: boolean }) =>
+      ipcRenderer.invoke('history:getAgentRecordById', id, options),
 
     // 取某 agentKey 最近 N 条完整会话记录（联络常驻 tab 合并恢复历史对话）
     getRecentByAgentKey: (agentKey: string, limit?: number) =>
@@ -1740,13 +1764,7 @@ const electronAPI = {
     }>,
 
     // 获取 Token 用量统计
-    getTokenUsageStats: () => ipcRenderer.invoke('history:getTokenUsageStats') as Promise<{
-      total: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-      today: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-      last7Days: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-      last30Days: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }
-      daily: Array<{ date: string; prompt_tokens: number; completion_tokens: number; total_tokens: number; cache_hit_tokens: number; cache_miss_tokens: number; taskCount: number }>
-    }>,
+    getTokenUsageStats: () => ipcRenderer.invoke('history:getTokenUsageStats') as Promise<import('@shared/types').TokenUsageStatsResult>,
 
     // 清理旧记录
     cleanup: (daysToKeep: number) => ipcRenderer.invoke('history:cleanup', daysToKeep) as Promise<{
@@ -2398,9 +2416,15 @@ const electronAPI = {
     connectEnabledServers: () =>
       ipcRenderer.invoke('mcp:connectEnabledServers') as Promise<Array<{
         id: string
+        name?: string
         success: boolean
         error?: string
+        errorKind?: import('@shared/types').McpConnectErrorKind
       }>>,
+
+    // 通知主进程网络已恢复，触发因网络中断失败的 MCP 连接器自动重连
+    notifyNetworkOnline: () =>
+      ipcRenderer.invoke('mcp:notifyNetworkOnline') as Promise<void>,
 
     // 断开所有连接
     disconnectAll: () =>
@@ -2439,6 +2463,50 @@ const electronAPI = {
       ipcRenderer.on('mcp:refreshed', handler)
       return () => {
         ipcRenderer.removeListener('mcp:refreshed', handler)
+      }
+    },
+
+    // 监听网络恢复后自动重连成功事件
+    onAutoRecovered: (callback: (recovered: Array<{ id: string; name: string }>) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        recovered: Array<{ id: string; name: string }>
+      ) => callback(recovered)
+      ipcRenderer.on('mcp:autoRecovered', handler)
+      return () => {
+        ipcRenderer.removeListener('mcp:autoRecovered', handler)
+      }
+    },
+
+    // OAuth 授权状态查询与清除
+    hasOAuthTokens: (serverId: string) =>
+      ipcRenderer.invoke('mcp:hasOAuthTokens', serverId) as Promise<boolean>,
+    clearOAuthCredentials: (serverId: string) =>
+      ipcRenderer.invoke('mcp:clearOAuthCredentials', serverId) as Promise<{ success: boolean }>,
+
+    // Elicitation 交互弹窗
+    respondElicitation: (
+      requestId: string,
+      response: import('@shared/types').McpElicitationResponse
+    ) =>
+      ipcRenderer.invoke('mcp:respondElicitation', requestId, response) as Promise<{ success: boolean }>,
+    onElicitationRequest: (
+      callback: (request: import('@shared/types').McpElicitationRequest) => void
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        request: import('@shared/types').McpElicitationRequest
+      ) => callback(request)
+      ipcRenderer.on('mcp:elicitationRequest', handler)
+      return () => {
+        ipcRenderer.removeListener('mcp:elicitationRequest', handler)
+      }
+    },
+    onElicitationCancel: (callback: (requestId: string) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, requestId: string) => callback(requestId)
+      ipcRenderer.on('mcp:elicitationCancel', handler)
+      return () => {
+        ipcRenderer.removeListener('mcp:elicitationCancel', handler)
       }
     }
   },
@@ -3269,6 +3337,23 @@ const electronAPI = {
       ipcRenderer.invoke('artifact-preview:guest-preload-url') as Promise<string>
   },
 
+  // Word / WPS 内置审阅模式（列出与接受/拒绝原生修订）
+  wordReview: {
+    list: (filePath: string) =>
+      ipcRenderer.invoke('wordReview:list', filePath) as Promise<{
+        success: boolean
+        revisions: import('@shared/types').WordRevisionItem[]
+        error?: string
+      }>,
+    apply: (filePath: string, target: string, action: 'accept' | 'reject') =>
+      ipcRenderer.invoke('wordReview:apply', filePath, target, action) as Promise<{
+        success: boolean
+        previewHtml?: string | null
+        revisions: import('@shared/types').WordRevisionItem[]
+        error?: string
+      }>
+  },
+
   // 菜单命令监听
   menu: {
     // 监听菜单命令
@@ -3407,7 +3492,58 @@ const electronAPI = {
       username: string
       provider?: string
       serverUrl?: string
-    }) => ipcRenderer.invoke('calendar:verifyAccount', account) as Promise<{ success: boolean; message: string }>
+    }) => ipcRenderer.invoke('calendar:verifyAccount', account) as Promise<{ success: boolean; message: string }>,
+
+    // 获取/设置日历后台同步频率与手动立即同步
+    getSyncStatus: () =>
+      ipcRenderer.invoke('calendar:getSyncStatus') as Promise<{ intervalMinutes: number; lastSyncedAt: number | null }>,
+    setSyncInterval: (minutes: number) =>
+      ipcRenderer.invoke('calendar:setSyncInterval', minutes) as Promise<{ intervalMinutes: number }>,
+    syncNow: () =>
+      ipcRenderer.invoke('calendar:syncNow') as Promise<{ syncedAccounts: number; syncedAt: number }>,
+
+    // 日程面板结构化读写与变更推送
+    listAccounts: () =>
+      ipcRenderer.invoke('calendar:listAccounts'),
+    listEvents: (params: Record<string, unknown>) =>
+      ipcRenderer.invoke('calendar:listEvents', params),
+    createEvent: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke('calendar:createEvent', input),
+    updateEvent: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke('calendar:updateEvent', input),
+    deleteEvent: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke('calendar:deleteEvent', input),
+    onChanged: (callback: () => void) => {
+      const handler = () => { callback() }
+      ipcRenderer.on('calendar:changed', handler)
+      return () => { ipcRenderer.removeListener('calendar:changed', handler) }
+    },
+    openWindow: (params?: { view?: 'schedule' | 'todos' }) =>
+      ipcRenderer.invoke('calendar:openWindow', params) as Promise<{ ok: boolean }>,
+    getWindowInitView: () =>
+      ipcRenderer.invoke('calendar:getWindowInitView') as Promise<'schedule' | 'todos' | null>,
+    onWindowViewChange: (callback: (view: 'schedule' | 'todos') => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, view: 'schedule' | 'todos') => { callback(view) }
+      ipcRenderer.on('calendarWindow:viewChange', handler)
+      return () => { ipcRenderer.removeListener('calendarWindow:viewChange', handler) }
+    },
+    openSettingsInMain: (params?: { tab?: string; section?: string }) =>
+      ipcRenderer.invoke('calendar:openSettingsInMain', params) as Promise<{ ok: boolean }>,
+    handoffToMain: (params: { kind: 'assistant' | 'companion'; title?: string; initialMessage?: string }) =>
+      ipcRenderer.invoke('calendar:handoffToMain', params) as Promise<{ ok: boolean }>,
+    onMainOpenSettings: (callback: (params: { tab?: string; section?: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, params: { tab?: string; section?: string }) => { callback(params) }
+      ipcRenderer.on('calendarWindow:openSettings', handler)
+      return () => { ipcRenderer.removeListener('calendarWindow:openSettings', handler) }
+    },
+    onMainHandoff: (callback: (params: { kind: 'assistant' | 'companion'; title?: string; initialMessage?: string }) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        params: { kind: 'assistant' | 'companion'; title?: string; initialMessage?: string }
+      ) => { callback(params) }
+      ipcRenderer.on('calendarWindow:handoff', handler)
+      return () => { ipcRenderer.removeListener('calendarWindow:handoff', handler) }
+    }
   },
 
   // 语音识别
@@ -3674,6 +3810,10 @@ const electronAPI = {
       ipcRenderer.invoke('todo:countOverdue') as Promise<number>,
     appendJournal: (id: string, entry: Record<string, unknown>) =>
       ipcRenderer.invoke('todo:appendJournal', id, entry),
+    updateJournal: (id: string, entryId: string, patch: Record<string, unknown>) =>
+      ipcRenderer.invoke('todo:updateJournal', id, entryId, patch),
+    removeJournal: (id: string, entryId: string) =>
+      ipcRenderer.invoke('todo:removeJournal', id, entryId),
     addSource: (id: string, source: Record<string, unknown>) =>
       ipcRenderer.invoke('todo:addSource', id, source),
     buildHandoffPrompt: (id: string, kind: 'handle' | 'schedule', minutes?: number) =>
@@ -3755,6 +3895,17 @@ const electronAPI = {
       ipcRenderer.on('watch:task-completed', handler)
       return () => { ipcRenderer.removeListener('watch:task-completed', handler) }
     },
+    onChanged: (callback: (data?: { watchId?: string; action?: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: unknown) => {
+        if (data && typeof data === 'object') {
+          callback(data as { watchId?: string; action?: string })
+        } else {
+          callback()
+        }
+      }
+      ipcRenderer.on('watch:changed', handler)
+      return () => { ipcRenderer.removeListener('watch:changed', handler) }
+    },
     onEnsureTab: (callback: (data: { agentId: string }) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, data: unknown) => {
         if (data && typeof data === 'object' && 'agentId' in data) {
@@ -3832,6 +3983,40 @@ const electronAPI = {
       ipcRenderer.invoke('bond:getMilestones'),
     recalculate: () =>
       ipcRenderer.invoke('bond:recalculate'),
+  },
+
+  // 首页旗鱼对话气泡
+  welcome: {
+    generateMascotLine: (params?: {
+      trigger?: 'open' | 'click' | 'event'
+      eventSummary?: string
+      tipHint?: string
+      clickStreak?: number
+    }) =>
+      ipcRenderer.invoke('welcome:generateMascotLine', params) as Promise<{
+        success: boolean
+        text?: string
+        skipped?: boolean
+        error?: string
+        source?: 'ai' | 'preset'
+        contextHint?: string
+      }>,
+    recordMascotReply: (params: { quoteText: string; contextHint?: string }) =>
+      ipcRenderer.invoke('welcome:recordMascotReply', params) as Promise<{
+        success: boolean
+        noticeId?: string
+        timestamp?: number
+      }>,
+    onMascotEvent: (callback: (data: { kind: string; summary: string }) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        data: { kind: string; summary: string }
+      ) => callback(data)
+      ipcRenderer.on('welcome:mascotEvent', handler)
+      return () => {
+        ipcRenderer.removeListener('welcome:mascotEvent', handler)
+      }
+    },
   },
 
   // 文件工具
@@ -4286,6 +4471,32 @@ const electronAPI = {
       ipcRenderer.on('browserBridge:held', handler)
       return () => {
         ipcRenderer.removeListener('browserBridge:held', handler)
+      }
+    },
+  },
+
+  cua: {
+    getStatus: () =>
+      ipcRenderer.invoke('cua:getStatus') as Promise<import('@shared/types/cua').CuaOverviewStatus>,
+    setEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke('cua:setEnabled', enabled) as Promise<import('@shared/types/cua').CuaOperationResult>,
+    setWorkMode: (mode: import('@shared/types/cua').CuaWorkMode) =>
+      ipcRenderer.invoke('cua:setWorkMode', mode) as Promise<import('@shared/types/cua').CuaOperationResult>,
+    install: () =>
+      ipcRenderer.invoke('cua:install') as Promise<import('@shared/types/cua').CuaOperationResult>,
+    importLocal: () =>
+      ipcRenderer.invoke('cua:importLocal') as Promise<import('@shared/types/cua').CuaOperationResult>,
+    uninstall: () =>
+      ipcRenderer.invoke('cua:uninstall') as Promise<import('@shared/types/cua').CuaOperationResult>,
+    checkPermissions: () =>
+      ipcRenderer.invoke('cua:checkPermissions') as Promise<import('@shared/types/cua').CuaPermissionsStatus>,
+    openPermissionSettings: (kind: 'screen' | 'accessibility') =>
+      ipcRenderer.invoke('cua:openPermissionSettings', kind) as Promise<boolean>,
+    onInstallProgress: (callback: (progress: import('@shared/types/cua').CuaInstallProgress) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, progress: import('@shared/types/cua').CuaInstallProgress) => callback(progress)
+      ipcRenderer.on('cua:install-progress', handler)
+      return () => {
+        ipcRenderer.removeListener('cua:install-progress', handler)
       }
     },
   }

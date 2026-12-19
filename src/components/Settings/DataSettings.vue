@@ -2,12 +2,12 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { marked } from 'marked'
-import { Bot, HardDrive, CalendarRange, History, Download, Upload, Clock, AlertTriangle, Search, X, ChevronDown, ChevronRight, ExternalLink, Monitor, Server, Coins, ArrowUpRight, ArrowDownLeft, Zap, FolderSymlink, RotateCcw, Terminal } from 'lucide-vue-next'
+import { Bot, HardDrive, CalendarRange, History, Download, Upload, Clock, AlertTriangle, Search, X, ChevronDown, ChevronRight, ExternalLink, Monitor, Server, Coins, Zap, FolderSymlink, RotateCcw, Terminal } from 'lucide-vue-next'
 import { applyCjkFriendlyMarkdown } from '../../utils/cjk-friendly-marked'
 
 applyCjkFriendlyMarkdown()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const shellCommand = oemResolved.identity.cliName
 const isSteamBuild = __STEAM_BUILD__
 
@@ -244,39 +244,31 @@ const getStatusText = (status: string) => {
 }
 
 // ========== Token 用量统计 ==========
-interface TokenPeriodStats {
-  prompt_tokens: number
-  completion_tokens: number
-  total_tokens: number
-  cache_hit_tokens: number
-  cache_miss_tokens: number
-  taskCount: number
-}
-
-interface TokenUsageStatsData {
-  total: TokenPeriodStats
-  today: TokenPeriodStats
-  last7Days: TokenPeriodStats
-  last30Days: TokenPeriodStats
-  daily: Array<{ date: string } & TokenPeriodStats>
-}
+type TokenPeriodStats = import('@shared/types').TokenUsagePeriodStats
+type TokenUsageStatsData = import('@shared/types').TokenUsageStatsResult
 
 const tokenUsageStats = ref<TokenUsageStatsData | null>(null)
 const showDailyDetail = ref(false)
+const tokenStatsLoadError = ref(false)
 
 const loadTokenUsageStats = async () => {
   try {
+    tokenStatsLoadError.value = false
     tokenUsageStats.value = await window.electronAPI.history.getTokenUsageStats()
   } catch (e) {
+    tokenStatsLoadError.value = true
     console.error('Failed to load token usage stats:', e)
   }
 }
 
-const formatTokenCount = (count: number): string => {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}K`
-  return count.toString()
-}
+const tokenNumberFormatter = computed(() => new Intl.NumberFormat(locale.value, {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+}))
+const formatTokenCount = (count: number): string => tokenNumberFormatter.value.format(count)
+
+const isPeriodUnavailable = (key: string): boolean =>
+  tokenUsageStats.value?.unavailablePeriods.some(period => period === key) ?? false
 
 const hasTokenData = computed(() => {
   return tokenUsageStats.value && tokenUsageStats.value.total.total_tokens > 0
@@ -707,8 +699,9 @@ onUnmounted(() => {
       v-if="!isSteamBuild"
       variant="plain"
       :title="t('dataSettings.tokenUsage')"
-      :footnote="t('dataSettings.tokenUsageHint')"
+      :footnote="tokenUsageStats ? t('dataSettings.tokenAccountingHint', { since: new Date(tokenUsageStats.preciseSince).toLocaleString(), days: tokenUsageStats.recoveredDays }) : t('dataSettings.tokenUsageHint')"
     >
+      <p v-if="tokenStatsLoadError || tokenUsageStats?.recordingError" role="alert">{{ t('dataSettings.tokenRecordingError') }}</p>
       <div v-if="tokenUsageStats && hasTokenData" class="token-usage-section">
         <div class="token-period-grid">
           <div v-for="period in [
@@ -721,11 +714,20 @@ onUnmounted(() => {
               <span class="token-period-label">{{ t(`dataSettings.token${period.key.charAt(0).toUpperCase() + period.key.slice(1)}`) }}</span>
               <component :is="period.key === 'total' ? Coins : Zap" :size="14" :class="['token-period-icon', period.iconClass]" />
             </div>
-            <div class="token-period-value">{{ formatTokenCount(period.data.total_tokens) }}</div>
+            <div class="token-period-value">{{ isPeriodUnavailable(period.key) ? '—' : formatTokenCount(period.data.total_tokens) }}</div>
             <div class="token-period-detail">
-              <span class="token-in"><ArrowUpRight :size="10" /> {{ formatTokenCount(period.data.prompt_tokens) }}</span>
-              <span class="token-out"><ArrowDownLeft :size="10" /> {{ formatTokenCount(period.data.completion_tokens) }}</span>
-              <span v-if="getCacheHitRate(period.data) !== null" class="token-cache">Cache {{ getCacheHitRate(period.data) }}%</span>
+              <div class="token-detail-row token-in">
+                <span>{{ t('dataSettings.tokenInput') }}</span>
+                <span class="token-detail-value">{{ isPeriodUnavailable(period.key) ? '—' : formatTokenCount(period.data.prompt_tokens) }}</span>
+              </div>
+              <div class="token-detail-row token-out">
+                <span>{{ t('dataSettings.tokenOutput') }}</span>
+                <span class="token-detail-value">{{ isPeriodUnavailable(period.key) ? '—' : formatTokenCount(period.data.completion_tokens) }}</span>
+              </div>
+              <div class="token-detail-row token-cache">
+                <span>{{ t('dataSettings.tokenCacheHit') }}</span>
+                <span class="token-detail-value">{{ getCacheHitRate(period.data) !== null ? getCacheHitRate(period.data) + '%' : '—' }}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -746,8 +748,8 @@ onUnmounted(() => {
                     <th class="num">{{ t('dataSettings.tokenInput') }}</th>
                     <th class="num">{{ t('dataSettings.tokenOutput') }}</th>
                     <th class="num">{{ t('dataSettings.tokenTotalCol') }}</th>
-                    <th class="num">Cache</th>
-                    <th class="num">{{ t('dataSettings.tokenTaskCount') }}</th>
+                    <th class="num">{{ t('dataSettings.tokenCacheHit') }}</th>
+                    <th class="num">{{ t('dataSettings.tokenRequestCount') }}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -757,7 +759,7 @@ onUnmounted(() => {
                     <td class="num">{{ formatTokenCount(day.completion_tokens) }}</td>
                     <td class="num total-cell">{{ formatTokenCount(day.total_tokens) }}</td>
                     <td class="num cache-cell">{{ getCacheHitRate(day) !== null ? getCacheHitRate(day) + '%' : '-' }}</td>
-                    <td class="num">{{ day.taskCount }}</td>
+                    <td class="num">{{ day.requestCount }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -1264,11 +1266,12 @@ onUnmounted(() => {
 
 .token-period-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 
 .token-period-card {
+  min-width: 0;
   padding: 14px;
   background: var(--bg-secondary);
   border-radius: 8px;
@@ -1306,37 +1309,38 @@ onUnmounted(() => {
 .token-period-icon.total { color: #a855f7; }
 
 .token-period-value {
-  font-size: 20px;
+  font-size: 24px;
   font-weight: 700;
   color: var(--text-primary);
   line-height: 1.2;
-  margin-bottom: 6px;
+  margin-bottom: 16px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .token-period-detail {
-  display: flex;
-  gap: 10px;
+  display: grid;
+  gap: 6px;
   font-size: 11px;
 }
 
-.token-in {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
+.token-detail-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
-.token-out {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  color: var(--text-muted);
+.token-detail-value {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
-.token-cache {
-  font-size: 10px;
+.token-cache .token-detail-value {
   color: var(--color-success);
-  margin-left: auto;
 }
 
 .token-empty {

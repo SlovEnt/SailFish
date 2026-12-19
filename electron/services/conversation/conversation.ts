@@ -39,7 +39,7 @@ import { settleOrphanedSubAgents } from '@shared/utils/sub-agent-settle'
 import type { AiMessage } from '../ai.service'
 import { TaskMemoryStore, type LookupToolMeta } from '../agent/task-memory'
 import { GoalContract } from '../agent/goal/goal-contract'
-import { splitMessagesIntoTasks, splitStepsIntoTasks, stepRecordToStep, chunkStepsByUserTask, chunkStepsForCompanionExtract, restoreSpokenRepliesMissingFromMessages } from './messages'
+import { splitMessagesIntoTasks, splitStepsIntoTasks, stepRecordToStep, chunkStepsByUserTask, chunkStepsForCompanionExtract, restoreSpokenRepliesMissingFromMessages, truncateMessagesBeforeStep } from './messages'
 
 /** 读盘边界：两个数都得是正的整数 / 有限数，否则当没有 */
 function parsePromptUsageMark(raw: PromptUsageMark | undefined): PromptUsageMark | undefined {
@@ -211,6 +211,8 @@ export class Conversation {
   /** 恢复任务 id 的实例级单调序号，避免同毫秒多次 split 生成的 task id 碰撞（原 _restoreTaskSeq） */
   private _restoreTaskSeq = 0
   private _dirty = false
+  /** 本进程内最近一次成功落盘的条数水位，供增量保存跳过重扫 jsonl 行数 */
+  private _persistedCounts?: { steps: number; messages: number }
 
   private constructor(
     id: string,
@@ -396,7 +398,7 @@ export class Conversation {
       ...(this._scope ? { scope: this._scope } : {}),
       ...(this._assignedBy ? { assignedBy: this._assignedBy } : {}),
       steps: serializableSteps,
-      messages: this._messages.map(m => JSON.parse(JSON.stringify(m))),
+      messages: [...this._messages],
       finalResult: lastFinalResult?.content,
       duration: Date.now() - this.createdAt,
       status,
@@ -457,7 +459,7 @@ export class Conversation {
       ...(this._scope ? { scope: this._scope } : {}),
       ...(this._assignedBy ? { assignedBy: this._assignedBy } : {}),
       steps: mergedSteps.map(s => Conversation.stepToStepRecord(s)),
-      messages: mergedMessages.map(m => JSON.parse(JSON.stringify(m))),
+      messages: mergedMessages,
       duration: Date.now() - this.createdAt,
       status: 'completed',
       tokenUsage: checkpointTokenUsage,
@@ -638,10 +640,11 @@ export class Conversation {
       const userTask = chunk.find(s => s.type === 'user_task')
       if (!userTask?.id) continue
       const result = [...chunk].reverse().find(s => s.type === 'final_result')
+      const spoken = userTask.content?.trim() ? userTask.content : ''
       candidates.push({
         stepId: userTask.id,
         timestamp: userTask.timestamp ?? chunk[0]?.timestamp ?? 0,
-        userText: userTask.content ?? '',
+        userText: spoken || Conversation.labelForWordlessUserTurn(userTask),
         resultText: result?.content ?? ''
       })
     }
@@ -668,17 +671,12 @@ export class Conversation {
 
     const ordered = [...records].sort((a, b) => a.timestamp - b.timestamp)
 
-    // 合并 steps：优先用前端传来的展示态（与用户点击的 group 同源）；否则磁盘合并
-    let mergedSteps: AgentStep[]
-    if (opts?.sourceSteps && opts.sourceSteps.length > 0) {
-      mergedSteps = opts.sourceSteps.map(s => stepRecordToStep(s))
-    } else {
-      const seen = new Set<string>()
-      mergedSteps = ordered
-        .flatMap(r => (r.steps ?? []).map(s => stepRecordToStep(s)))
-        .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
-        .filter(s => (s.id && !seen.has(s.id) ? (seen.add(s.id), true) : !s.id))
-    }
+    // 合并 steps：优先用前端传来的展示态（与用户点击的 group 同源）；否则磁盘合并。
+    // 前端为避开 IPC 克隆，不传图片和附件。展示顺序仍以屏幕为准，图和附件从记录里按 step id 补回。
+    const recordedSteps = Conversation.stepsFromRecords(ordered)
+    const mergedSteps = opts?.sourceSteps && opts.sourceSteps.length > 0
+      ? Conversation.withRecordedMedia(opts.sourceSteps.map(s => stepRecordToStep(s)), recordedSteps)
+      : recordedSteps
 
     // 合并 messages：只取真实对话 record（非 __proactive__），按 timestamp 升序拼接
     const realRecords = ordered.filter(r => r.userTask !== '__proactive__')
@@ -750,6 +748,60 @@ export class Conversation {
     return stepChunks.length - 1
   }
 
+  /** 同一条 step 在多条 record 里各有一份时，留下带图 / 带附件的那份。 */
+  private static stepsFromRecords(records: AgentRecord[]): AgentStep[] {
+    const byId = new Map<string, AgentStep>()
+    const noId: AgentStep[] = []
+    for (const record of records) {
+      for (const raw of record.steps ?? []) {
+        const step = stepRecordToStep(raw)
+        if (!step.id) {
+          noId.push(step)
+          continue
+        }
+        const prev = byId.get(step.id)
+        byId.set(step.id, prev ? Conversation.preferRecordedMedia(prev, step) : step)
+      }
+    }
+    return [...byId.values(), ...noId].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
+  }
+
+  /** 屏幕上的步骤决定有哪些、什么顺序；记录里才有的图片和附件补回去。 */
+  private static withRecordedMedia(uiSteps: AgentStep[], recorded: AgentStep[]): AgentStep[] {
+    const byId = new Map<string, AgentStep>()
+    for (const step of recorded) {
+      if (step.id) byId.set(step.id, step)
+    }
+    return uiSteps.map(step => {
+      const rich = step.id ? byId.get(step.id) : undefined
+      return rich ? Conversation.preferRecordedMedia(step, rich) : step
+    })
+  }
+
+  /** 后一份有图或附件时用后一份的，文字以先有字的那份为准。 */
+  private static preferRecordedMedia(base: AgentStep, extra: AgentStep): AgentStep {
+    return {
+      ...base,
+      content: base.content?.trim() ? base.content : (extra.content?.trim() ? extra.content : base.content),
+      images: base.images?.length ? base.images : extra.images,
+      docPreviewImages: base.docPreviewImages?.length ? base.docPreviewImages : extra.docPreviewImages,
+      attachments: base.attachments?.length ? base.attachments : extra.attachments,
+    }
+  }
+
+  /**
+   * 用户没打字、只发了图或文件时，侧栏和挑选简述用的短标注。
+   * 不写回气泡：气泡仍是空文字加那张图。
+   */
+  private static labelForWordlessUserTurn(step: AgentStep): string {
+    // 与同函数里「主动消息」一样写在这里：侧栏短标注，不进用户气泡。
+    if (step.images?.length) return '[图片]'
+    const filename = step.attachments?.find(a => a.filename?.trim())?.filename?.trim()
+    if (filename) return filename
+    if (step.docPreviewImages?.length) return '[图片]'
+    return ''
+  }
+
   /** 锚点 chunk 的展示标题（侧栏 / tab 用）。proactive 取摘要，不用 __proactive__。 */
   private static chunkDisplayTitle(chunk: AgentStep[]): string {
     const ut = chunk.find(s => s.type === 'user_task')
@@ -760,7 +812,8 @@ export class Conversation {
         if (!text) return '主动消息'
         return text.length > 80 ? text.slice(0, 80) + '…' : text
       }
-      return ut.content
+      if (ut.content?.trim()) return ut.content
+      return Conversation.labelForWordlessUserTurn(ut)
     }
     // 没有用户开口的段：独立主动消息（前端 isProactive group）或回执那一轮（isReceipt group）
     const notice = chunk.find(s => s.type === 'proactive_notice')
@@ -957,6 +1010,9 @@ export class Conversation {
 
     const lastFinalResult = [...steps].reverse().find(s => s.type === 'final_result')
     const serializableSteps: AgentStepRecord[] = steps.map(s => Conversation.stepToStepRecord(s))
+    const titleBase = firstUserTask.content?.trim()
+      ? firstUserTask.content
+      : Conversation.labelForWordlessUserTurn(firstUserTask)
 
     return {
       id: newSessionId,
@@ -967,7 +1023,7 @@ export class Conversation {
       terminalId: '',
       terminalType: source.terminalType || 'local',
       sshHost: source.sshHost,
-      userTask: firstUserTask.content + (opts?.titleSuffix ?? ''),
+      userTask: titleBase + (opts?.titleSuffix ?? ''),
       steps: serializableSteps,
       messages,
       finalResult: lastFinalResult?.content,
@@ -1198,19 +1254,20 @@ export class Conversation {
     this.accumulate(persistable, taskLog)
   }
 
-  /** 从落盘的交接检查点恢复工作上下文，并接上 cache 前缀。 */
+  /** 从落盘的交接检查点恢复工作上下文，并接上 cache 前缀（剥离旧 system，重启首轮由 preserveCheckpoint 重建最新系统提示词）。 */
   restoreWorkingContext(messages: AiMessage[] | undefined): void {
-    if (!messages?.length) return
+    const nonSystem = messages?.filter(m => m.role !== 'system')
+    if (!nonSystem?.length) return
     this._hasHandoff = true
-    this._workingContext = messages.map(m => JSON.parse(JSON.stringify(m)))
+    this._workingContext = nonSystem.map(m => JSON.parse(JSON.stringify(m)))
     this.setCachePrefix(this._workingContext)
   }
 
   private workingContextField(): { workingContext?: AiMessage[] } {
     if (!this._hasHandoff) return {}
-    const src = this._workingContext ?? this._cachePrefix
+    const src = (this._workingContext ?? this._cachePrefix)?.filter(m => m.role !== 'system')
     if (!src?.length) return {}
-    return { workingContext: src.map(m => JSON.parse(JSON.stringify(m))) }
+    return { workingContext: [...src] }
   }
 
   getCompressedArchives(): Array<{
@@ -1258,7 +1315,20 @@ export class Conversation {
 
   private compressedArchivesField(): { compressedArchives?: AgentRecord['compressedArchives'] } {
     if (this._compressedArchives.length === 0) return {}
-    return { compressedArchives: this.getCompressedArchives() }
+    return { compressedArchives: [...this._compressedArchives] }
+  }
+
+  /** 本进程内最近一次成功落盘的条数水位（重开会话首次保存前为空） */
+  get persistedCounts(): { steps: number; messages: number } | undefined {
+    return this._persistedCounts
+  }
+
+  notePersistedCounts(counts: { steps: number; messages: number }): void {
+    this._persistedCounts = { steps: counts.steps, messages: counts.messages }
+  }
+
+  clearPersistedCounts(): void {
+    this._persistedCounts = undefined
   }
 
   /** 当前钉死事实（深拷贝，调用方改不动会话里的那份）。 */
@@ -1412,8 +1482,75 @@ export class Conversation {
     this._lastCacheHitRate = undefined
     this._tokenLedger = []
     this._savedPromptUsage = undefined
+    this._persistedCounts = undefined
     this._taskMemory.clear()
     this._dirty = true
+  }
+
+  /**
+   * 原地截断到指定用户消息（`user_task` 或 `user_supplement`）之前，用于「编辑历史消息并重新发送」。
+   * 仅允许普通任务会话（`kind === 'task'`）；联络 / 关切 / 唤醒拒绝修改。
+   * 截断后清空 cache 前缀、交接工作上下文与用量锚点，并用截断后的 transcript 重建 taskMemory，
+   * 同时清除持久化水位迫使下次写盘走全量重写。
+   */
+  truncateBeforeStep(stepId: string): { ok: true; steps: AgentStep[] } | { ok: false; error: string } {
+    if (this.kind !== 'task') {
+      return { ok: false, error: '仅支持在普通任务会话中编辑历史消息' }
+    }
+    const targetIdx = this._steps.findIndex(s => s.id === stepId)
+    if (targetIdx < 0) {
+      return { ok: false, error: '未找到要编辑的消息步骤' }
+    }
+    const targetStep = this._steps[targetIdx]
+    if (targetStep.type !== 'user_task' && targetStep.type !== 'user_supplement') {
+      return { ok: false, error: '只能编辑用户发出的消息' }
+    }
+    if (
+      targetStep.type === 'user_task' &&
+      (targetStep.content === '__proactive__' || targetStep.content === '__onboarding__')
+    ) {
+      return { ok: false, error: '系统消息不支持编辑' }
+    }
+
+    const nextSteps = this._steps.slice(0, targetIdx)
+    const nextMessages = truncateMessagesBeforeStep(this._messages, this._steps, targetIdx)
+
+    this._steps = nextSteps
+    this._messages = nextMessages
+    this._cachePrefix = undefined
+    this._workingContext = undefined
+    this._hasHandoff = false
+    this._lastPromptTokens = undefined
+    this._lastCacheHitRate = undefined
+    this._tokenLedger = []
+    this._savedPromptUsage = undefined
+    this._persistedCounts = undefined
+
+    if (nextSteps.length === 0 && !this._titleLocked) {
+      this._title = undefined
+    }
+
+    // 重建 L1 任务记忆，与截断后的 transcript 保持一致
+    this._taskMemory.clear()
+    if (nextMessages.length > 0) {
+      const tasks = splitMessagesIntoTasks(
+        nextMessages,
+        () => `restored_${Date.now()}_${this._restoreTaskSeq++}`
+      )
+      for (const task of tasks) {
+        this._taskMemory.saveTask(task.id, task.userTask, [], 'success', task.finalResult, task.messages)
+      }
+    } else if (nextSteps.length > 0) {
+      const stepRecords = nextSteps.map(s => Conversation.stepToStepRecord(s))
+      const baseTs = nextSteps[0]?.timestamp || Date.now()
+      const tasks = splitStepsIntoTasks(stepRecords, i => `restored_${baseTs}_${i}`)
+      for (const task of tasks) {
+        this._taskMemory.saveTask(task.id, task.userTask, task.steps, 'success', task.finalResult)
+      }
+    }
+
+    this._dirty = true
+    return { ok: true, steps: [...this._steps] }
   }
 
   // ==================== token 账 setter（API 调用后由 Agent 回填） ====================

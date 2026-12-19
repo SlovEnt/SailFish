@@ -134,4 +134,17 @@ describe('assessCommandRisk userData forbidden paths', () => {
     const level = await assessCommandRisk(`cat "${target}"`)
     expect(level).not.toBe('blocked')
   })
+
+  it('cp 从 history 粘贴图到 scratch 不硬拒，写入 history 仍硬拒', async () => {
+    const scratch = getScratchPath()
+    const src = path.join(mockUserData, 'history', 'images', 'pasted', 'pasted.png')
+    expect(await assessCommandRisk(`cd "${scratch}" && cp "${src}" ./frames/user_dog_raw.png`)).not.toBe('blocked')
+    expect(await assessCommandRisk(`cp "${path.join(scratch, 'a.png')}" "${src}"`)).toBe('blocked')
+  })
+
+  it('cp -t 指向 history 仍硬拒', async () => {
+    const dest = path.join(mockUserData, 'history', 'images', 'pasted')
+    const src = path.join(getScratchPath(), 'a.png')
+    expect(await assessCommandRisk(`cp -t "${dest}" "${src}"`)).toBe('blocked')
+  })
 })

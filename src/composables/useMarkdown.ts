@@ -2,6 +2,7 @@
  * Markdown 渲染 composable
  * 处理 Markdown 解析、代码块交互和文件路径点击
  */
+import { getCurrentScope, onScopeDispose, ref } from 'vue'
 import { marked, type Token } from 'marked'
 import { applyCjkFriendlyMarkdown } from '../utils/cjk-friendly-marked'
 import { useTerminalStore } from '../stores/terminal'
@@ -598,40 +599,80 @@ export function useMarkdown() {
     return html
   }
 
-  // ── 流式解析节流（长会话性能） ─────────────────────────────
-  // 流式中的消息每 ~100ms 长一截，文本一变 renderMarkdown 的缓存就永远
-  // 未命中，每次都要对已生成的全文重跑 marked + 两轮正则扫描，整段回复的
-  // 总成本随长度平方涨（巡检报告全文这类长文本最明显）。
-  // renderMarkdownStreaming 只服务流式中的那一条：正文较长时，两次完整
-  // 解析之间至少隔 STREAMING_MARKDOWN_INTERVAL_MS，窗口内先回上次的 HTML
-  // （内容最多旧一个节流间隔，流式事件 100ms 一拍、很快会刷到新解析）。
-  // 流式定稿后调用方改走 renderMarkdown，最终 HTML 与全量解析完全一致；
-  // 中间快照不进 markdownCache，免得把历史消息的缓存挤掉。
-  let streamingParseState: { text: string; html: string; parsedAt: number } | null = null
+  // ── 流式解析节流（leading + trailing，长文性能） ─────────────
+  // 流式中的消息每 ~100ms 长一截，文本一变 renderMarkdown 缓存就永远未命中，
+  // 每次都对全文重跑 marked + 两轮正则扫描，总成本随长度平方增长。
+  // renderMarkdownStreaming 对长正文做 leading + trailing 节流：
+  // - 窗口内先返回上次 HTML，并安排一次尾帧定时器，避免模型停顿时最后一批字滞留不显示；
+  // - 窗口到期（无论由后续 token 还是尾帧触发）立刻解析最新全文；
+  // - 流式定稿后调用方改走 renderMarkdown，最终 HTML 与全量解析完全一致；
+  // - 中间快照不写进 markdownCache，避免挤掉历史消息缓存。
+  const streamingVersion = ref(0)
+  let streamingParseState: {
+    key?: string
+    text: string
+    html: string
+    parsedAt: number
+  } | null = null
+  let trailingTimer: ReturnType<typeof setTimeout> | null = null
 
-  const renderMarkdownStreaming = (text: string): string => {
+  const clearTrailingTimer = () => {
+    if (trailingTimer !== null) {
+      clearTimeout(trailingTimer)
+      trailingTimer = null
+    }
+  }
+
+  if (getCurrentScope()) {
+    onScopeDispose(clearTrailingTimer)
+  }
+
+  const renderMarkdownStreaming = (text: string, key?: string): string => {
     if (!text) return ''
+    // 读取响应式版本号，确保尾帧定时器触发时 Vue 自动重绘调用方
+    void streamingVersion.value
 
     const cached = markdownCache.get(text)
-    if (cached) return cached
+    if (cached) {
+      clearTrailingTimer()
+      return cached
+    }
 
     const state = streamingParseState
-    if (state && text === state.text) return state.html
-
-    const now = Date.now()
-    // 同一条消息还在生长（新文本是上次文本的延续）且在节流窗口内 → 回旧 HTML。
-    // 换了别的文本（不是延续）一律立即全量解析，不会串到上一条的内容。
-    const stillGrowing = state !== null && text.startsWith(state.text)
-    if (
-      stillGrowing &&
-      text.length > STREAMING_MARKDOWN_THROTTLE_CHARS &&
-      now - state.parsedAt < STREAMING_MARKDOWN_INTERVAL_MS
-    ) {
+    const sameKey = state !== null && (
+      key !== undefined ? state.key === key : state.key === undefined
+    )
+    if (sameKey && text === state.text) {
+      clearTrailingTimer()
       return state.html
     }
 
+    const stillGrowing = sameKey && (
+      key !== undefined
+        ? text.length >= state.text.length
+        : text.startsWith(state.text)
+    )
+    const now = Date.now()
+    const elapsed = state ? now - state.parsedAt : STREAMING_MARKDOWN_INTERVAL_MS
+    if (
+      stillGrowing &&
+      text.length > STREAMING_MARKDOWN_THROTTLE_CHARS &&
+      elapsed >= 0 &&
+      elapsed < STREAMING_MARKDOWN_INTERVAL_MS
+    ) {
+      if (trailingTimer === null) {
+        const remaining = Math.max(1, STREAMING_MARKDOWN_INTERVAL_MS - elapsed)
+        trailingTimer = setTimeout(() => {
+          trailingTimer = null
+          streamingVersion.value++
+        }, remaining)
+      }
+      return state.html
+    }
+
+    clearTrailingTimer()
     const html = parseMarkdownFull(text)
-    streamingParseState = { text, html, parsedAt: now }
+    streamingParseState = { key, text, html, parsedAt: now }
     return html
   }
 

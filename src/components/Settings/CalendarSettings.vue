@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Plus, Pencil, Trash2, X, Calendar, CheckCircle, AlertCircle, ShieldCheck, Loader2 } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, X, Calendar, CheckCircle, AlertCircle, ShieldCheck, Loader2, RefreshCw } from 'lucide-vue-next'
 import { useConfigStore, type CalendarAccount, type CalendarProvider, type AccountTestStatus, CALENDAR_PROVIDER_CONFIGS } from '../../stores/config'
 import { showConfirm, showAlert } from '../../composables/useConfirm'
 import AppSelect from '../common/AppSelect.vue'
+import { SettingsPage, SettingsGroup, SettingRow } from './kit'
 import { v4 as uuidv4 } from 'uuid'
 
 const { t } = useI18n()
@@ -18,8 +19,17 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   document.addEventListener('keydown', handleKeydown, true)
+  try {
+    const status = await window.electronAPI.calendar?.getSyncStatus()
+    if (status) {
+      syncIntervalMinutes.value = status.intervalMinutes
+      lastSyncedAt.value = status.lastSyncedAt
+    }
+  } catch {
+    // ignore
+  }
 })
 
 onUnmounted(() => {
@@ -31,6 +41,84 @@ const showForm = ref(false)
 const editingAccount = ref<CalendarAccount | null>(null)
 const testingConnection = ref(false)
 const testResult = ref<{ success: boolean; message: string } | null>(null)
+
+// 后台自动同步设置
+const syncIntervalMinutes = ref(15)
+const lastSyncedAt = ref<number | null>(null)
+const syncingNow = ref(false)
+
+const syncIntervalOptions = computed(() => [
+  { value: '5', label: t('calendarSettings.syncInterval5m') },
+  { value: '15', label: t('calendarSettings.syncInterval15m') },
+  { value: '30', label: t('calendarSettings.syncInterval30m') },
+  { value: '60', label: t('calendarSettings.syncInterval60m') },
+  { value: '0', label: t('calendarSettings.syncIntervalManual') },
+])
+
+// 新建日程默认时长设置
+const defaultDurationOptions = computed(() => [
+  { value: '15', label: t('calendarSettings.duration15m') },
+  { value: '30', label: t('calendarSettings.duration30m') },
+  { value: '45', label: t('calendarSettings.duration45m') },
+  { value: '60', label: t('calendarSettings.duration60m') },
+  { value: '90', label: t('calendarSettings.duration90m') },
+  { value: '120', label: t('calendarSettings.duration120m') },
+])
+
+const onDefaultDurationChange = async (val: string | number) => {
+  const minutes = Number(val)
+  if (Number.isFinite(minutes)) {
+    await configStore.setCalendarDefaultDurationMinutes(minutes)
+  }
+}
+
+// 每日显示时段设置（开始时间 00:00~23:00，结束时间 01:00~24:00）
+const formatHourLabel = (hour: number) => `${String(hour).padStart(2, '0')}:00`
+const dayStartHourOptions = Array.from({ length: 24 }, (_, h) => ({
+  value: String(h),
+  label: formatHourLabel(h),
+}))
+const dayEndHourOptions = Array.from({ length: 24 }, (_, idx) => {
+  const h = idx + 1
+  return { value: String(h), label: formatHourLabel(h) }
+})
+
+const onDayStartHourChange = async (val: string | number) => {
+  const start = Number(val)
+  if (!Number.isFinite(start)) return
+  const end = configStore.calendarDayEndHour <= start ? Math.min(24, start + 1) : configStore.calendarDayEndHour
+  await configStore.setCalendarVisibleHours(start, end)
+}
+
+const onDayEndHourChange = async (val: string | number) => {
+  const end = Number(val)
+  if (!Number.isFinite(end)) return
+  const start = configStore.calendarDayStartHour >= end ? Math.max(0, end - 1) : configStore.calendarDayStartHour
+  await configStore.setCalendarVisibleHours(start, end)
+}
+
+const onSyncIntervalChange = async (val: string | number) => {
+  const minutes = Number(val)
+  syncIntervalMinutes.value = minutes
+  try {
+    await window.electronAPI.calendar?.setSyncInterval(minutes)
+  } catch {
+    // ignore
+  }
+}
+
+const syncCalendarNow = async () => {
+  if (syncingNow.value) return
+  syncingNow.value = true
+  try {
+    const res = await window.electronAPI.calendar?.syncNow()
+    if (res?.syncedAt) {
+      lastSyncedAt.value = res.syncedAt
+    }
+  } finally {
+    syncingNow.value = false
+  }
+}
 
 // 表单数据
 const formData = ref<Partial<CalendarAccount> & { password?: string }>({
@@ -115,6 +203,11 @@ const saveAccount = async () => {
 
   try {
     if (editingAccount.value) {
+      // 若输入了新密码，先写入密钥链，再同步账户配置（避免传感器热重连时读不到新密码）
+      if (formData.value.password) {
+        await window.electronAPI.calendar?.setCredential(editingAccount.value.id, formData.value.password)
+      }
+
       // 更新账户
       const updatedAccount: CalendarAccount = {
         ...editingAccount.value,
@@ -124,13 +217,8 @@ const saveAccount = async () => {
         serverUrl: formData.value.serverUrl
       }
       await configStore.updateCalendarAccount(updatedAccount)
-
-      // 如果输入了新密码，更新密钥链中的凭据
-      if (formData.value.password) {
-        await window.electronAPI.calendar?.setCredential(editingAccount.value.id, formData.value.password)
-      }
     } else {
-      // 新建账户
+      // 新建账户：先写凭据再同步账户，确保传感器首次连接就能读到密码
       const newAccount: CalendarAccount = {
         id: uuidv4(),
         name: formData.value.name!,
@@ -138,11 +226,16 @@ const saveAccount = async () => {
         provider: formData.value.provider!,
         serverUrl: formData.value.serverUrl
       }
-      await configStore.addCalendarAccount(newAccount)
-
-      // 保存密码到密钥链
       if (formData.value.password) {
         await window.electronAPI.calendar?.setCredential(newAccount.id, formData.value.password)
+      }
+      try {
+        await configStore.addCalendarAccount(newAccount)
+      } catch (err) {
+        if (formData.value.password) {
+          await window.electronAPI.calendar?.deleteCredential(newAccount.id).catch(() => {})
+        }
+        throw err
       }
     }
 
@@ -263,98 +356,172 @@ const formatRelativeTime = (timestamp?: number): string => {
   const days = Math.floor(hours / 24)
   return t('calendarSettings.daysAgo', { n: days })
 }
+
+const syncDesc = computed(() => {
+  const status = lastSyncedAt.value
+    ? t('calendarSettings.lastSynced', { time: formatRelativeTime(lastSyncedAt.value) })
+    : t('calendarSettings.neverSynced')
+  return `${t('calendarSettings.syncHint')} · ${status}`
+})
 </script>
 
 <template>
   <div class="calendar-settings">
-    <div class="settings-section">
-      <div class="section-header">
-        <h4>{{ t('calendarSettings.title') }}</h4>
-        <button class="btn btn-primary btn-sm" @click="openNewAccount">
+    <SettingsPage
+      :title="t('calendarSettings.title')"
+      :desc="t('calendarSettings.description')"
+    >
+      <template #actions>
+        <button class="btn btn-primary btn-sm calendar-action-btn" @click="openNewAccount">
           <Plus :size="14" />
           {{ t('calendarSettings.addAccount') }}
         </button>
-      </div>
+      </template>
 
-      <p class="section-desc">
-        {{ t('calendarSettings.description') }}
-      </p>
-
-      <!-- 账户概览 -->
-      <div v-if="accounts.length > 0" class="status-summary">
-        <span class="summary-count">{{ t('calendarSettings.accountCount', { n: accounts.length }) }}</span>
-        <button class="btn btn-outline btn-sm" @click="verifyAllAccounts" :disabled="verifyingAccounts.size > 0">
-          <ShieldCheck :size="14" />
-          {{ t('calendarSettings.verifyAll') }}
-        </button>
-      </div>
-
-      <!-- 账户列表 -->
-      <div class="account-list">
-      <div v-if="accounts.length === 0" class="empty-state">
-        <Calendar :size="48" class="empty-icon" />
-        <p>{{ t('calendarSettings.noAccounts') }}</p>
-        <button class="btn btn-outline" @click="openNewAccount">
-          <Plus :size="16" />
-          {{ t('calendarSettings.addFirstAccount') }}
-        </button>
-      </div>
-
-      <div
-        v-for="account in accounts"
-        :key="account.id"
-        class="account-card"
+      <!-- 上组：账户列表 -->
+      <SettingsGroup
+        :title="accounts.length > 0 ? t('calendarSettings.accountCount', { n: accounts.length }) : undefined"
+        variant="plain"
       >
-        <div class="account-icon">
-          {{ getProviderIcon(account.provider) }}
-        </div>
-        <div class="account-info">
-          <div class="account-name">
-            {{ account.name }}
-            <span
-              v-if="account.lastTestStatus"
-              class="status-dot"
-              :class="account.lastTestStatus"
-              :title="account.lastTestMessage || ''"
-            ></span>
-          </div>
-          <div class="account-username">{{ account.username }}</div>
-          <div class="account-meta">
-            <span class="provider-tag">{{ getProviderLabel(account.provider) }}</span>
-            <span v-if="account.lastTestStatus === 'success'" class="status-tag success">
-              {{ t('calendarSettings.statusOk') }}
-            </span>
-            <span v-else-if="account.lastTestStatus === 'failed'" class="status-tag error" :title="account.lastTestMessage">
-              {{ t('calendarSettings.statusFailed') }}
-            </span>
-            <span v-else class="status-tag unknown">
-              {{ t('calendarSettings.statusUnknown') }}
-            </span>
-            <span v-if="account.lastTestTime" class="test-time">
-              {{ formatRelativeTime(account.lastTestTime) }}
-            </span>
-          </div>
-        </div>
-        <div class="account-actions">
+        <template v-if="accounts.length > 0" #actions>
           <button
-            class="btn-icon"
-            @click="verifyAccount(account)"
-            :disabled="verifyingAccounts.has(account.id)"
-            :title="t('calendarSettings.verify')"
+            class="btn btn-outline btn-sm calendar-action-btn"
+            @click="verifyAllAccounts"
+            :disabled="verifyingAccounts.size > 0"
           >
-            <Loader2 v-if="verifyingAccounts.has(account.id)" :size="16" class="spin" />
-            <ShieldCheck v-else :size="16" />
+            <ShieldCheck :size="14" />
+            {{ t('calendarSettings.verifyAll') }}
           </button>
-          <button class="btn-icon" @click="openEditAccount(account)" :title="t('common.edit')">
-            <Pencil :size="16" />
-          </button>
-          <button class="btn-icon danger" @click="deleteAccount(account)" :title="t('common.delete')">
-            <Trash2 :size="16" />
-          </button>
+        </template>
+
+        <div class="account-list">
+          <div v-if="accounts.length === 0" class="empty-state">
+            <Calendar :size="40" class="empty-icon" />
+            <p>{{ t('calendarSettings.noAccounts') }}</p>
+            <button class="btn btn-outline btn-sm calendar-action-btn" @click="openNewAccount">
+              <Plus :size="14" />
+              {{ t('calendarSettings.addFirstAccount') }}
+            </button>
+          </div>
+
+          <div
+            v-for="account in accounts"
+            :key="account.id"
+            class="account-card"
+          >
+            <div class="account-icon">
+              {{ getProviderIcon(account.provider) }}
+            </div>
+            <div class="account-info">
+              <div class="account-name">
+                {{ account.name }}
+                <span
+                  v-if="account.lastTestStatus"
+                  class="status-dot"
+                  :class="account.lastTestStatus"
+                  :title="account.lastTestMessage || ''"
+                ></span>
+              </div>
+              <div class="account-username">{{ account.username }}</div>
+              <div class="account-meta">
+                <span class="provider-tag">{{ getProviderLabel(account.provider) }}</span>
+                <span v-if="account.lastTestStatus === 'success'" class="status-tag success">
+                  {{ t('calendarSettings.statusOk') }}
+                </span>
+                <span v-else-if="account.lastTestStatus === 'failed'" class="status-tag error" :title="account.lastTestMessage">
+                  {{ t('calendarSettings.statusFailed') }}
+                </span>
+                <span v-else class="status-tag unknown">
+                  {{ t('calendarSettings.statusUnknown') }}
+                </span>
+                <span v-if="account.lastTestTime" class="test-time">
+                  {{ formatRelativeTime(account.lastTestTime) }}
+                </span>
+              </div>
+            </div>
+            <div class="account-actions">
+              <button
+                class="btn-icon"
+                @click="verifyAccount(account)"
+                :disabled="verifyingAccounts.has(account.id)"
+                :title="t('calendarSettings.verify')"
+              >
+                <Loader2 v-if="verifyingAccounts.has(account.id)" :size="16" class="spin" />
+                <ShieldCheck v-else :size="16" />
+              </button>
+              <button class="btn-icon" @click="openEditAccount(account)" :title="t('common.edit')">
+                <Pencil :size="16" />
+              </button>
+              <button class="btn-icon danger" @click="deleteAccount(account)" :title="t('common.delete')">
+                <Trash2 :size="16" />
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
-    </div>
-    </div>
+      </SettingsGroup>
+
+      <!-- 下组：显示与同步设置 -->
+      <SettingsGroup :title="t('calendarSettings.preferencesGroupTitle')">
+        <SettingRow
+          :label="t('calendarSettings.defaultDurationTitle')"
+          :desc="t('calendarSettings.defaultDurationHint')"
+        >
+          <div class="control-slot">
+            <AppSelect
+              class="slot-select"
+              :modelValue="String(configStore.calendarDefaultDurationMinutes)"
+              :options="defaultDurationOptions"
+              @update:modelValue="onDefaultDurationChange"
+            />
+          </div>
+        </SettingRow>
+
+        <SettingRow
+          :label="t('calendarSettings.visibleHoursTitle')"
+          :desc="t('calendarSettings.visibleHoursHint')"
+        >
+          <div class="control-slot control-slot-range">
+            <AppSelect
+              class="slot-select-half"
+              :modelValue="String(configStore.calendarDayStartHour)"
+              :options="dayStartHourOptions"
+              @update:modelValue="onDayStartHourChange"
+            />
+            <span class="hour-range-sep">{{ t('calendarSettings.visibleHoursTo') }}</span>
+            <AppSelect
+              class="slot-select-half"
+              :modelValue="String(configStore.calendarDayEndHour)"
+              :options="dayEndHourOptions"
+              @update:modelValue="onDayEndHourChange"
+            />
+          </div>
+        </SettingRow>
+
+        <SettingRow
+          v-if="accounts.length > 0"
+          :label="t('calendarSettings.syncTitle')"
+          :desc="syncDesc"
+        >
+          <div class="control-slot">
+            <AppSelect
+              class="slot-select-flex"
+              :modelValue="String(syncIntervalMinutes)"
+              :options="syncIntervalOptions"
+              @update:modelValue="onSyncIntervalChange"
+            />
+            <button
+              class="btn btn-outline btn-sm calendar-action-btn"
+              @click="syncCalendarNow"
+              :disabled="syncingNow"
+            >
+              <Loader2 v-if="syncingNow" :size="14" class="spin" />
+              <RefreshCw v-else :size="14" />
+              {{ syncingNow ? t('calendarSettings.syncing') : t('calendarSettings.syncNow') }}
+            </button>
+          </div>
+        </SettingRow>
+      </SettingsGroup>
+    </SettingsPage>
 
     <!-- 添加/编辑表单弹窗 -->
     <div v-if="showForm" class="form-overlay">
@@ -458,80 +625,78 @@ const formatRelativeTime = (timestamp?: number): string => {
 .calendar-settings {
   display: flex;
   flex-direction: column;
-  gap: 20px;
 }
 
-
-.section-header {
-  display: flex;
+/* 统一操作按钮尺寸（与下拉框同高） */
+.calendar-action-btn {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  min-height: 28px;
-  margin-bottom: 8px;
-}
-
-.section-header h4 {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.section-desc {
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
   font-size: 12px;
-  color: var(--text-muted);
-  line-height: 1.5;
-  margin-bottom: 16px;
+  line-height: 1;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-sizing: border-box;
 }
 
 /* 账户列表 */
 .account-list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .empty-state {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 40px 20px;
+  padding: 28px 20px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   color: var(--text-muted);
   text-align: center;
 }
 
 .empty-icon {
-  opacity: 0.3;
-  margin-bottom: 16px;
+  opacity: 0.35;
+  margin-bottom: 10px;
 }
 
 .empty-state p {
-  margin-bottom: 16px;
+  margin: 0 0 14px;
+  font-size: 13px;
 }
 
 .account-card {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 12px;
-  background: var(--bg-secondary);
+  padding: 12px 14px;
+  background: var(--bg-surface);
   border: 1px solid var(--border-color);
-  border-radius: 8px;
-  transition: all 0.2s ease;
+  border-radius: var(--radius-md);
+  transition: border-color 0.2s ease;
 }
 
 .account-card:hover {
-  border-color: var(--accent-primary);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+  border-color: color-mix(in srgb, var(--accent-primary) 50%, var(--border-color));
 }
 
 .account-icon {
-  font-size: 28px;
-  width: 48px;
-  height: 48px;
+  font-size: 24px;
+  width: 44px;
+  height: 44px;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--bg-primary);
-  border-radius: 10px;
+  border-radius: 8px;
+  flex-shrink: 0;
 }
 
 .account-info {
@@ -547,7 +712,7 @@ const formatRelativeTime = (timestamp?: number): string => {
 }
 
 .account-username {
-  font-size: 13px;
+  font-size: 12px;
   color: var(--text-secondary);
   margin-bottom: 6px;
   overflow: hidden;
@@ -557,32 +722,53 @@ const formatRelativeTime = (timestamp?: number): string => {
 
 .account-meta {
   display: flex;
+  align-items: center;
   gap: 8px;
 }
 
 .provider-tag {
   font-size: 11px;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: 4px;
   background: var(--bg-primary);
   color: var(--text-muted);
 }
 
-/* 账户概览 */
-.status-summary {
+/* 设置行右侧控件槽：统一宽 256px、高 30px，三行左缘与右缘对齐 */
+.control-slot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  margin-bottom: 12px;
+  gap: 8px;
+  width: 256px;
+  flex-shrink: 0;
 }
 
-.summary-count {
-  font-size: 13px;
-  color: var(--text-secondary);
+.control-slot-range {
+  gap: 6px;
+}
+
+.slot-select {
+  width: 100%;
+}
+
+.slot-select-half,
+.slot-select-flex {
+  flex: 1;
+  min-width: 0;
+}
+
+.control-slot :deep(.app-select-trigger) {
+  height: 30px;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.hour-range-sep {
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 /* 状态圆点 */

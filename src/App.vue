@@ -15,6 +15,7 @@ import AppSidebar from './components/AppSidebar.vue'
 import ReviewLaneBadge from './components/ReviewLaneBadge.vue'
 import TerminalPlaceEmpty from './components/TerminalPlaceEmpty.vue'
 import SettingsModal from './components/Settings/SettingsModal.vue'
+import FeedbackModal from './components/FeedbackModal.vue'
 import FileExplorer from './components/FileExplorer/FileExplorer.vue'
 import Awaken from './components/Awaken.vue'
 import WatchPanel from './components/Awaken/WatchPanel.vue'
@@ -23,12 +24,13 @@ import WindowControls from './components/WindowControls.vue'
 import SetupWizard from './components/SetupWizard.vue'
 import WelcomePage from './components/WelcomePage.vue'
 import SmartPatrolPage from './components/SmartPatrolPage.vue'
-import TodoPanel from './components/Todo/TodoPanel.vue'
 import ContactPanel from './components/Contact/ContactPanel.vue'
+import CalendarPanel from './components/Calendar/CalendarPanel.vue'
 import MemoryPanel from './components/Memory/MemoryPanel.vue'
 import Toast from './components/common/Toast.vue'
 import UpdateNotifyCard from './components/common/UpdateNotifyCard.vue'
 import ConfirmDialog from './components/common/ConfirmDialog.vue'
+import McpElicitationModal from './components/McpElicitationModal.vue'
 import SsoLoginGate from './components/Auth/SsoLoginGate.vue'
 import { useConfirm, showConfirm } from './composables/useConfirm'
 import { toast } from './composables/useToast'
@@ -38,7 +40,16 @@ import { registerGlobalScreenshotFallback } from './composables/useScreenshotCap
 import type { SftpConnectionConfig } from './composables/useSftp'
 import { uiThemes } from './themes/ui-themes'
 import { createLogger } from './utils/logger'
+import { isMcpNetworkOutageKind } from './utils/mcp-connect-error'
 import { matchAccelerator, formatAccelerator } from './utils/shortcut'
+import {
+  isBrokenDocumentSelection,
+  readSelectableText,
+  selectAllHost,
+  selectControlContents,
+  selectElementContents,
+  visibleMessageList,
+} from './utils/conversation-select-all'
 import { closeFocusedArtifact } from '@sailfish/workbench-assistant/artifact'
 import { isAssistantConversationSurfaceVisible } from './utils/agent-tab-ui-meta'
 import { useAppUpdaterPrompts } from './composables/useAppUpdaterPrompts'
@@ -255,6 +266,7 @@ const pendingInstallSkillId = ref<string | undefined>(undefined)
 const showFileExplorer = ref(false)
 const sftpConfig = ref<SftpConnectionConfig | null>(null)
 const showSetupWizard = ref(false)
+const showFeedback = ref(false)
 /** 启动流程（配置加载、向导判定）结束后才允许欢迎页入场动画 */
 const welcomeUiReady = ref(false)
 
@@ -307,10 +319,62 @@ watch([currentUiTheme, currentColorScheme], ([theme, colorScheme]) => {
 let altPressedAlone = false
 
 // 是否有全屏 overlay 盖住主 header（汉堡按钮、自绘标题栏按钮均被遮住）
-// SetupWizard / Awaken / WatchPanel / SettingsModal 都是 position:fixed inset:0 全屏覆盖
+// SetupWizard / Awaken / WatchPanel / SettingsModal / CalendarPanel 都是 position:fixed inset:0 全屏覆盖
 const isFullScreenOverlayOpen = computed(() =>
-  showAwaken.value || showWatchPanel.value || showSettings.value || showSetupWizard.value
+  showAwaken.value || showWatchPanel.value || showSettings.value || showSetupWizard.value || terminalStore.calendarActive
 )
+
+function messageListForSelectAll(): HTMLElement | null {
+  if (isFullScreenOverlayOpen.value) return null
+  return visibleMessageList()
+}
+
+/** 全选：对话只框消息列表；输入框、终端、文件列表各自处理。 */
+function runSelectAll(): void {
+  const active = document.activeElement instanceof Element ? document.activeElement : null
+  const messages = messageListForSelectAll()
+  const host = selectAllHost(active, !!messages)
+  switch (host) {
+    case 'terminal':
+    case 'files':
+      window.dispatchEvent(new CustomEvent('menu:select-all'))
+      return
+    case 'text-control':
+      if (active) selectControlContents(active)
+      return
+    case 'messages':
+      if (messages) selectElementContents(messages)
+      return
+    default:
+      document.execCommand('selectAll')
+  }
+}
+
+/** 全选已经框住整个窗口、文字却是空的：复制时改写消息列表里的字。 */
+function handleBrokenSelectAllCopy(event: ClipboardEvent): void {
+  if (event.defaultPrevented) return
+  const selection = window.getSelection()
+  const messages = messageListForSelectAll()
+  if (!selection || !messages || !event.clipboardData) return
+  if (!isBrokenDocumentSelection(selection, messages)) return
+  const text = readSelectableText(messages)
+  if (!text) return
+  event.preventDefault()
+  event.clipboardData.setData('text/plain', text)
+}
+
+function handleSelectAllKeydown(event: KeyboardEvent): void {
+  if (event.repeat || event.isComposing) return
+  if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return
+  if (event.key.toLowerCase() !== 'a') return
+  const active = document.activeElement instanceof Element ? document.activeElement : null
+  const host = selectAllHost(active, !!messageListForSelectAll())
+  if (host === 'text-control' || host === 'document') return
+  event.preventDefault()
+  // 文件列表自己还听着 window 上的全选；对话和终端在这里截住，避免两处一起选。
+  if (host === 'messages' || host === 'terminal') event.stopPropagation()
+  runSelectAll()
+}
 
 // 全局快捷键处理
 const handleGlobalKeydown = (event: KeyboardEvent) => {
@@ -460,6 +524,10 @@ const handleCloseShortcut = async () => {
     showSmartPatrol.value = false
     return
   }
+  if (terminalStore.calendarActive) {
+    closeSecretaryPanel()
+    return
+  }
 
   // 产出物有焦点：先关当前页签，不关对话
   if (closeFocusedArtifact()) return
@@ -494,6 +562,8 @@ const handleCloseShortcut = async () => {
 // macOS ⌘Q 防误触提示
 const quitToastVisible = ref(false)
 let cleanupQuitToast: (() => void) | null = null
+let cleanupCalendarOpenSettings: (() => void) | null = null
+let cleanupCalendarHandoff: (() => void) | null = null
 
 // 清理函数存储
 let cleanupTerminalCountListener: (() => void) | null = null
@@ -508,6 +578,11 @@ let cleanupWeChatHeld: (() => void) | null = null
 let cleanupBrowserBridgeHeld: (() => void) | null = null
 let heldNoticeQueue: Promise<void> = Promise.resolve()
 let cleanupAiProfileFallback: (() => void) | null = null
+let cleanupMcpAutoRecovered: (() => void) | null = null
+
+const handleNetworkOnline = () => {
+  void window.electronAPI?.mcp?.notifyNetworkOnline?.()
+}
 let cleanupRunTask: (() => void) | null = null
 let cleanupInstallSkill: (() => void) | null = null
 let cleanupWatchEnsureTab: (() => void) | null = null
@@ -531,6 +606,8 @@ function showHeldNotice(title: string, message: string) {
 
 onMounted(async () => {
   // 注册全局快捷键
+  document.addEventListener('keydown', handleSelectAllKeydown, true)
+  document.addEventListener('copy', handleBrokenSelectAllCopy, true)
   document.addEventListener('keydown', handleGlobalKeydown)
   document.addEventListener('keyup', handleGlobalKeyup)
   window.addEventListener('mouseup', handleMouseNav)
@@ -733,6 +810,33 @@ onMounted(async () => {
   if (window.electronAPI.quit) {
     cleanupQuitToast = window.electronAPI.quit.onToast(({ show }) => {
       quitToastVisible.value = show
+    })
+  }
+
+  // 日程独立窗口跨窗口联动：打开设置或交给秘书处理
+  if (window.electronAPI.calendar?.onMainOpenSettings) {
+    cleanupCalendarOpenSettings = window.electronAPI.calendar.onMainOpenSettings(({ tab, section }) => {
+      settingsInitialTab.value = tab || undefined
+      settingsInitialSection.value = section || undefined
+      showSettings.value = true
+    })
+  }
+  if (window.electronAPI.calendar?.onMainHandoff) {
+    cleanupCalendarHandoff = window.electronAPI.calendar.onMainHandoff((payload) => {
+      if (payload.kind === 'companion') {
+        const companion = terminalStore.tabs.find(t => t.agentId === COMPANION_TAB_AGENT_ID)
+        if (companion) terminalStore.setActiveTab(companion.id)
+        return
+      }
+      if (payload.kind === 'assistant' && payload.initialMessage) {
+        const tabId = terminalStore.createAssistantTab({
+          activate: false,
+          title: payload.title || undefined,
+          initialMessage: payload.initialMessage,
+        })
+        terminalStore.markAssistantSkipOnboarding(tabId)
+        terminalStore.focusHubConversation(tabId)
+      }
     })
   }
 
@@ -991,12 +1095,13 @@ onMounted(async () => {
     ptyId?: string
     pendingUserMessages?: Array<string | import('@shared/types').PendingUserHandoff>
     aborted?: boolean
+    ledBy?: import('@shared/types').AssignedBy
     newBondMilestones?: string[]
     bondMetrics?: BondMetrics
   }) => {
     const completeTabId = resolveAgentEventTabId(data)
     const completeTab = completeTabId ? terminalStore.tabs.find(t => t.id === completeTabId) : undefined
-    notifyAgentCompleteCue([data.agentId, data.ptyId, completeTab?.agentId], data.aborted)
+    notifyAgentCompleteCue([data.agentId, data.ptyId, completeTab?.agentId], data.aborted, data.ledBy)
 
     if (data.newBondMilestones?.length && data.bondMetrics) {
       void showBondMilestoneToasts(t, data.newBondMilestones, data.bondMetrics)
@@ -1014,6 +1119,8 @@ onMounted(async () => {
 
     queueMicrotask(() => {
       if (!foundTabId) return
+      // 联络派出的这一轮走回执送回联络，不在任务侧亮完成未读提示
+      if (data.ledBy === 'companion') return
       // 用户正在看这个对话（活跃 Tab 或任务区内 Hub 焦点），无需标记未读
       const isVisible = isAssistantConversationSurfaceVisible(
         foundTabId,
@@ -1028,17 +1135,18 @@ onMounted(async () => {
   })
 
   // 后台 tab Agent 报错：收口运行状态 + 点亮标签栏（与 complete 兜底一致）
-  cleanupAgentErrorForTabAttention = window.electronAPI.agent.onError((data: { agentId: string; ptyId?: string; aborted?: boolean }) => {
+  cleanupAgentErrorForTabAttention = window.electronAPI.agent.onError((data: { agentId: string; ptyId?: string; aborted?: boolean; ledBy?: import('@shared/types').AssignedBy }) => {
     const foundTabId = resolveAgentEventTabId(data)
     const errorTab = foundTabId ? terminalStore.tabs.find(t => t.id === foundTabId) : undefined
     if (!data.aborted) {
-      notifyAgentFailedCue([data.agentId, data.ptyId, errorTab?.agentId])
+      notifyAgentFailedCue([data.agentId, data.ptyId, errorTab?.agentId], data.ledBy)
     }
     if (foundTabId) {
       terminalStore.finalizeAgentRunState(foundTabId)
     }
     queueMicrotask(() => {
       if (!foundTabId) return
+      if (data.ledBy === 'companion') return
       const isVisible = isAssistantConversationSurfaceVisible(
         foundTabId,
         terminalStore.conversationSurface
@@ -1143,6 +1251,16 @@ onMounted(async () => {
     toast.warning(t('ai.profileFallback', { name: notice.usedName }), 6000)
   })
 
+  // 网络恢复后通知主进程立即尝试重连因网络中断未连上的 MCP 连接器
+  window.addEventListener('online', handleNetworkOnline)
+  cleanupMcpAutoRecovered = window.electronAPI.mcp.onAutoRecovered((recovered) => {
+    if (recovered.length === 1) {
+      toast.success(t('mcp.autoRecoveredOne', { name: recovered[0].name }), 4000)
+    } else if (recovered.length > 1) {
+      toast.success(t('mcp.autoRecoveredMany', { count: recovered.length }), 4000)
+    }
+  })
+
   // 加载配置
   await configStore.loadConfig()
 
@@ -1194,6 +1312,22 @@ const initializeApp = async () => {
       }
       if (failed.length > 0) {
         log.warn('[MCP] 部分服务器连接失败:', failed)
+        const networkOutage =
+          !navigator.onLine || failed.every(r => isMcpNetworkOutageKind(r.errorKind))
+        if (networkOutage) {
+          const msg = failed.length === 1
+            ? t('mcp.startupFailedNetworkOne', { name: failed[0].name || failed[0].id })
+            : t('mcp.startupFailedNetworkMany', { count: failed.length })
+          toast.warning(msg, 6000)
+        } else {
+          const msg = failed.length === 1
+            ? t('mcp.startupFailedOne', { name: failed[0].name || failed[0].id })
+            : t('mcp.startupFailedMany', { count: failed.length })
+          toast.show(msg, 'warning', 6000, true, {
+            action: t('mcp.openSettings'),
+            onClick: () => openConnectionSettings('mcp'),
+          })
+        }
       }
     } catch (error) {
       log.error('[MCP] 自动连接服务器失败:', error)
@@ -1254,13 +1388,13 @@ const showWelcomePage = computed(() =>
   !activeSurfaceTabId.value
 )
 /**
- * 主区要不要壳层顶条：欢迎页 / 空终端 / 秘书面板自己没有第一排，需要一条透明区兜住窗口拖拽。
- * 终端页 / 助手 / 巡检各栏自己的顶栏贴窗口上沿，窗口按钮浮在第一排右侧，由该排让位。
+ * 主区要不要壳层顶条：欢迎页 / 空终端自己没有第一排，需要一条透明区兜住窗口拖拽。
+ * 终端页 / 助手 / 巡检 / 待办 / 联系人 / 记忆由各栏自己的顶栏贴窗口上沿，窗口按钮浮在第一排左右，由该排让位。
+ * 日程面板是独立全屏覆盖层（与关切 / 控制面板同级）。
  */
 const needsShellTop = computed(() =>
   showWelcomePage.value ||
-  showTerminalEmpty.value ||
-  !!terminalStore.secretaryPanel
+  showTerminalEmpty.value
 )
 /** 主工作区显示某个 tab 工作台（欢迎页 / 智能巡检 / 秘书面板 / 空终端时隐藏，但 tab 组件保持挂载） */
 const showTabWorkbench = computed(
@@ -1595,7 +1729,7 @@ const handleMenuCommand = async (command: string) => {
     'newLocalTerminal', 'newAssistantTab', 'newSshConnection', 'manageHosts',
     'openFileManager', 'importXshell', 'closeTab',
     'toggleSidebar', 'toggleAiPanel',
-    'clearTerminal', 'selectAll', 'batchCommand',
+    'clearTerminal', 'batchCommand',
     'splitHorizontal', 'splitVertical', 'closePane',
     'navBack', 'navForward',
   ]
@@ -1676,6 +1810,9 @@ const handleMenuCommand = async (command: string) => {
     case 'openSettings':
       showSettings.value = true
       break
+    case 'openFeedback':
+      showFeedback.value = true
+      break
     case 'showAbout':
       settingsInitialTab.value = 'about'
       showSettings.value = true
@@ -1694,7 +1831,7 @@ const handleMenuCommand = async (command: string) => {
       window.dispatchEvent(new CustomEvent('menu:clear-terminal'))
       break
     case 'selectAll':
-      window.dispatchEvent(new CustomEvent('menu:select-all'))
+      runSelectAll()
       break
     case 'batchCommand':
       window.dispatchEvent(new CustomEvent('toggle-batch-panel'))
@@ -1709,6 +1846,8 @@ const handleMenuCommand = async (command: string) => {
 }
 
 onUnmounted(() => {
+  document.removeEventListener('keydown', handleSelectAllKeydown, true)
+  document.removeEventListener('copy', handleBrokenSelectAllCopy, true)
   document.removeEventListener('keydown', handleGlobalKeydown)
   document.removeEventListener('keyup', handleGlobalKeyup)
   window.removeEventListener('mouseup', handleMouseNav)
@@ -1730,6 +1869,8 @@ onUnmounted(() => {
   cleanupRestoreCompleted?.()
   cleanupMenuCommand?.()
   cleanupQuitToast?.()
+  cleanupCalendarOpenSettings?.()
+  cleanupCalendarHandoff?.()
   cleanupSchedulerTaskStarted?.()
   cleanupGatewayRemoteTab?.()
   cleanupGatewayRemoteTask?.()
@@ -1738,6 +1879,8 @@ onUnmounted(() => {
   cleanupWeChatHeld?.()
   cleanupBrowserBridgeHeld?.()
   cleanupAiProfileFallback?.()
+  window.removeEventListener('online', handleNetworkOnline)
+  cleanupMcpAutoRecovered?.()
   cleanupRunTask?.()
   cleanupInstallSkill?.()
   cleanupWatchEnsureTab?.()
@@ -1789,12 +1932,14 @@ onUnmounted(() => {
             :awakened="isAwakened"
             @open-todos="terminalStore.openTodos()"
             @open-contacts="terminalStore.openContacts()"
+            @open-calendar="terminalStore.openCalendar()"
             @open-memory="terminalStore.openMemory()"
             @open-watch="openWatchesFromWelcome"
             @open-inspection="openInspectionPanel"
             @open-awaken="showWatchPanel = false; showAwaken = true"
             @open-connection="openConnectionSettings"
             @open-settings="openConnectionSettings"
+            @open-feedback="showFeedback = true"
             @logout="onSsoSoftLogout"
           />
         </div>
@@ -1834,8 +1979,8 @@ onUnmounted(() => {
 
       <!-- 终端区域 / 欢迎页 / 智能巡检 -->
       <main class="terminal-area">
-        <!-- 主区顶条只在页面没有自己的第一排时出现（欢迎页 / 空终端 / 待办）。
-             终端页 / 助手 / 巡检由各栏自己的顶栏顶到窗口上沿。 -->
+        <!-- 主区顶条只在页面没有自己的第一排时出现（欢迎页 / 空终端）。
+             终端页 / 助手 / 巡检 / 秘书面板由各栏自己的顶栏顶到窗口上沿。 -->
         <div
           v-if="needsShellTop"
           class="shell-top shell-top--main"
@@ -1854,6 +1999,7 @@ onUnmounted(() => {
           v-show="showWelcomePage"
           :active="showWelcomePage"
           :ready="welcomePageReady"
+          :awakened="isAwakened"
           class="main-surface"
           @open-assistant="openAssistantFromWelcome"
           @open-local="openLocalFromWelcome"
@@ -1867,11 +2013,6 @@ onUnmounted(() => {
           v-if="showSmartPatrol && !terminalStore.secretaryPanel"
           class="main-surface"
           @back="backFromSmartPatrol"
-        />
-        <TodoPanel
-          v-if="terminalStore.todosActive"
-          class="main-surface"
-          @close="closeSecretaryPanel"
         />
         <ContactPanel
           v-if="terminalStore.contactsActive"
@@ -2034,6 +2175,12 @@ onUnmounted(() => {
       </div>
     </Transition>
 
+    <!-- 日程面板（独立全屏工作台；置于控制面板之前，点击「去设置接入日历」时控制面板可叠在其上） -->
+    <CalendarPanel
+      v-if="terminalStore.calendarActive"
+      @close="closeSecretaryPanel"
+    />
+
     <!-- 控制面板 -->
     <SettingsModal 
       v-if="showSettings" 
@@ -2042,6 +2189,13 @@ onUnmounted(() => {
       :pending-install-skill-id="pendingInstallSkillId"
       @close="closeSettings"
       @restart-setup="restartSetup"
+      @open-feedback="closeSettings(); showFeedback = true"
+    />
+
+    <!-- 应用内问题反馈弹窗 -->
+    <FeedbackModal
+      v-if="showFeedback"
+      @close="showFeedback = false"
     />
 
     <!-- SFTP 文件管理器弹窗 -->
@@ -2105,6 +2259,7 @@ onUnmounted(() => {
       @neutral="handleNeutral"
       @close="handleClose"
     />
+    <McpElicitationModal />
   </div>
 </template>
 

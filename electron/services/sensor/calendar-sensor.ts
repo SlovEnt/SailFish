@@ -14,6 +14,8 @@ import * as fs from 'fs'
 import * as path from 'path'
 import type { Sensor, SensorEvent, EventBus } from './types'
 import { createLogger } from '../../utils/logger'
+import { getAccountLastSyncedAt, getCachedCalendars, setCachedCalendars } from '../agent/skills/calendar/cache'
+import { expandICalEventsInRange, syncCalendarViaPropfindCache } from '../agent/skills/calendar/executor'
 
 const log = createLogger('CalendarSensor')
 
@@ -46,12 +48,13 @@ export type CalendarCredentialGetter = (accountId: string) => Promise<string | n
 interface AccountState {
   account: CalendarAccountInfo
   client: any
+  authHeader: string
   calendars: any[]
   lastKnownUids: Set<string>
   connected: boolean
 }
 
-const CHECK_INTERVAL_MS = 5 * 60 * 1000
+export const DEFAULT_CALENDAR_SYNC_INTERVAL_MINUTES = 15
 const ALREADY_NOTIFIED_TTL_MS = 24 * 60 * 60 * 1000
 const LOOKAHEAD_MS = 24 * 60 * 60 * 1000
 
@@ -72,11 +75,13 @@ export class CalendarSensor implements Sensor {
   private eventBus: EventBus
   private targets: Map<string, CalendarTarget> = new Map()
   private checkTimer: NodeJS.Timeout | null = null
+  private syncIntervalMinutes = DEFAULT_CALENDAR_SYNC_INTERVAL_MINUTES
   private notifiedEvents: Map<string, number> = new Map()
 
   private accounts: CalendarAccountInfo[] = []
   private getCredential: CalendarCredentialGetter | null = null
   private accountStates: Map<string, AccountState> = new Map()
+  private accountGenerations: Map<string, number> = new Map()
 
   get running(): boolean {
     return this._running
@@ -86,18 +91,31 @@ export class CalendarSensor implements Sensor {
     this.eventBus = eventBus
   }
 
+  private isAccountConfigChanged(prev: CalendarAccountInfo, next: CalendarAccountInfo): boolean {
+    return (
+      prev.name !== next.name ||
+      prev.provider !== next.provider ||
+      prev.username !== next.username ||
+      (prev.serverUrl || '') !== (next.serverUrl || '')
+    )
+  }
+
   /**
    * 配置日历账户列表（CalDAV）。
-   * 如果 Sensor 已运行，会热更新连接。
+   * 如果 Sensor 已运行，会热更新连接（停掉移除的、重连修改过的、连接新增的）。
    */
   async configureAccounts(accounts: CalendarAccountInfo[], getCredential: CalendarCredentialGetter): Promise<void> {
     this.getCredential = getCredential
 
-    const oldIds = new Set(this.accounts.map(a => a.accountId))
+    const oldMap = new Map(this.accounts.map(a => [a.accountId, a]))
     const newIds = new Set(accounts.map(a => a.accountId))
 
     const removed = this.accounts.filter(a => !newIds.has(a.accountId))
-    const added = accounts.filter(a => !oldIds.has(a.accountId))
+    const added = accounts.filter(a => !oldMap.has(a.accountId))
+    const updated = accounts.filter(a => {
+      const prev = oldMap.get(a.accountId)
+      return prev ? this.isAccountConfigChanged(prev, a) : false
+    })
 
     this.accounts = accounts
 
@@ -105,12 +123,25 @@ export class CalendarSensor implements Sensor {
       for (const acct of removed) {
         this.disconnectAccount(acct.accountId)
       }
+      for (const acct of updated) {
+        this.disconnectAccount(acct.accountId)
+        await this.connectAccount(acct)
+      }
       for (const acct of added) {
         await this.connectAccount(acct)
       }
     }
 
-    log.info(`Configured ${accounts.length} account(s) (added=${added.length}, removed=${removed.length})`)
+    log.info(`Configured ${accounts.length} account(s) (added=${added.length}, updated=${updated.length}, removed=${removed.length})`)
+  }
+
+  /** 凭据更新后热重连单个账户 */
+  async reconnectAccount(accountId: string): Promise<void> {
+    if (!this._running) return
+    const acct = this.accounts.find(a => a.accountId === accountId)
+    if (!acct) return
+    this.disconnectAccount(accountId)
+    await this.connectAccount(acct)
   }
 
   addTarget(watchId: string, target: Omit<CalendarTarget, 'watchId'>): void {
@@ -133,15 +164,63 @@ export class CalendarSensor implements Sensor {
     if (this._running) return
     this._running = true
 
-    // 连接所有已配置的 CalDAV 账户
-    for (const acct of this.accounts) {
-      await this.connectAccount(acct)
+    // 并行连接所有已配置的 CalDAV 账户，避免单个超时阻塞其他账户
+    await Promise.allSettled(this.accounts.map(acct => this.connectAccount(acct)))
+
+    this.restartSyncTimer()
+    if (this.syncIntervalMinutes > 0) {
+      await this.checkUpcomingEvents()
     }
 
-    this.checkTimer = setInterval(() => this.checkUpcomingEvents(), CHECK_INTERVAL_MS)
-    await this.checkUpcomingEvents()
+    log.info(`Started with ${this.accounts.length} CalDAV account(s), ${this.targets.size} target(s), interval=${this.syncIntervalMinutes}min`)
+  }
 
-    log.info(`Started with ${this.accounts.length} CalDAV account(s), ${this.targets.size} target(s)`)
+  /** 动态调整后台同步间隔（分钟；0 表示仅手动同步） */
+  setSyncIntervalMinutes(minutes: number): void {
+    const normalized = Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes) : DEFAULT_CALENDAR_SYNC_INTERVAL_MINUTES
+    this.syncIntervalMinutes = normalized
+    if (this._running) {
+      this.restartSyncTimer()
+    }
+    log.info(`Sync interval updated to ${normalized} min`)
+  }
+
+  getSyncIntervalMinutes(): number {
+    return this.syncIntervalMinutes
+  }
+
+  getLastSyncedAt(): number | null {
+    let latest = 0
+    for (const acct of this.accounts) {
+      const ts = getAccountLastSyncedAt(acct.accountId)
+      if (ts && ts > latest) latest = ts
+    }
+    return latest > 0 ? latest : null
+  }
+
+  /** 立即执行一次全账户增量同步（供设置页「立即同步」按钮调用） */
+  async syncNow(): Promise<{ syncedAccounts: number; syncedAt: number }> {
+    for (const acct of this.accounts) {
+      if (!this.accountStates.has(acct.accountId)) {
+        await this.connectAccount(acct)
+      }
+    }
+    await this.checkCalDAVEvents()
+    const syncedAt = this.getLastSyncedAt() || Date.now()
+    return { syncedAccounts: this.accountStates.size, syncedAt }
+  }
+
+  private restartSyncTimer(): void {
+    if (this.checkTimer) {
+      clearInterval(this.checkTimer)
+      this.checkTimer = null
+    }
+    if (this.syncIntervalMinutes > 0) {
+      this.checkTimer = setInterval(
+        () => this.checkUpcomingEvents(),
+        this.syncIntervalMinutes * 60 * 1000
+      )
+    }
   }
 
   async stop(): Promise<void> {
@@ -170,18 +249,50 @@ export class CalendarSensor implements Sensor {
 
   // ==================== CalDAV 账户管理 ====================
 
+  private bumpGeneration(accountId: string): number {
+    const next = (this.accountGenerations.get(accountId) || 0) + 1
+    this.accountGenerations.set(accountId, next)
+    return next
+  }
+
+  private isGenerationCurrent(accountId: string, gen: number): boolean {
+    return this._running && this.accountGenerations.get(accountId) === gen
+  }
+
   private async connectAccount(account: CalendarAccountInfo): Promise<void> {
-    if (!this.getCredential) return
+    if (!this.getCredential || !this._running) return
     if (this.accountStates.has(account.accountId)) return
 
+    const gen = this.bumpGeneration(account.accountId)
+
     const credential = await this.getCredential(account.accountId)
+    if (!this.isGenerationCurrent(account.accountId, gen)) return
     if (!credential) {
       log.error(`No credential for ${account.name}`)
       return
     }
 
+    const authHeader = `Basic ${Buffer.from(`${account.username}:${credential}`).toString('base64')}`
+
+    // 优先使用本地已缓存的日历列表，避免启动时重复执行 login + fetchCalendars
+    const cachedCals = getCachedCalendars(account.accountId)
+    if (cachedCals && cachedCals.length > 0) {
+      if (!this.isGenerationCurrent(account.accountId, gen)) return
+      this.accountStates.set(account.accountId, {
+        account,
+        client: null,
+        authHeader,
+        calendars: cachedCals.map(c => ({ url: c.url || c.id, displayName: c.name })),
+        lastKnownUids: new Set(),
+        connected: true
+      })
+      log.info(`Connected to ${account.name} using cached calendar list (${cachedCals.length} calendars)`)
+      return
+    }
+
     try {
       const tsdav = await loadTsdav()
+      if (!this.isGenerationCurrent(account.accountId, gen)) return
 
       const serverUrl = this.resolveServerUrl(account)
       if (!serverUrl) {
@@ -201,11 +312,28 @@ export class CalendarSensor implements Sensor {
       })
 
       await client.login()
+      if (!this.isGenerationCurrent(account.accountId, gen)) return
       const calendars = await client.fetchCalendars()
+      if (!this.isGenerationCurrent(account.accountId, gen)) return
+
+      if (calendars.length > 0) {
+        setCachedCalendars(
+          account.accountId,
+          calendars.map(cal => ({
+            id: cal.url || '',
+            name: typeof cal.displayName === 'string' ? cal.displayName : (cal.url || ''),
+            description: typeof cal.description === 'string' ? cal.description : undefined,
+            color: typeof cal.calendarColor === 'string' ? cal.calendarColor : undefined,
+            readonly: false,
+            url: cal.url
+          }))
+        )
+      }
 
       this.accountStates.set(account.accountId, {
         account,
         client,
+        authHeader,
         calendars,
         lastKnownUids: new Set(),
         connected: true
@@ -213,11 +341,13 @@ export class CalendarSensor implements Sensor {
 
       log.info(`Connected to ${account.name} (${calendars.length} calendars)`)
     } catch (err) {
+      if (!this.isGenerationCurrent(account.accountId, gen)) return
       log.error(`Failed to connect ${account.name}:`, err)
     }
   }
 
   private disconnectAccount(accountId: string): void {
+    this.bumpGeneration(accountId)
     this.accountStates.delete(accountId)
   }
 
@@ -289,8 +419,37 @@ export class CalendarSensor implements Sensor {
   }
 
   private async fetchCalDAVEvents(state: AccountState, timeMin: string, timeMax: string): Promise<CalendarEvent[]> {
-    const tsdav = await loadTsdav()
     const events: CalendarEvent[] = []
+    const preferPropfindCache = state.account.provider === 'wecom' || !state.client
+
+    if (preferPropfindCache) {
+      const perCal = await Promise.all(
+        state.calendars.map(async (calendar) => {
+          const calUrl = calendar?.url
+          if (!calUrl) return [] as CalendarEvent[]
+          try {
+            const syncRes = await syncCalendarViaPropfindCache(
+              state.account.accountId,
+              calUrl,
+              state.authHeader,
+              { forceRefresh: false, swrMs: 0 }
+            )
+            const list: CalendarEvent[] = []
+            for (const obj of syncRes.objects) {
+              list.push(...this.parseVCalendarData(obj.data, state.account.name))
+            }
+            return list
+          } catch (err) {
+            log.warn(`Failed to sync calendar via PROPFIND cache:`, err instanceof Error ? err.message : err)
+            return [] as CalendarEvent[]
+          }
+        })
+      )
+      for (const list of perCal) events.push(...list)
+      return events
+    }
+
+    const tsdav = await loadTsdav()
 
     for (const calendar of state.calendars) {
       try {
@@ -305,40 +464,45 @@ export class CalendarSensor implements Sensor {
           events.push(...parsed)
         }
       } catch (err) {
-        log.warn(`Failed to fetch calendar objects:`, err instanceof Error ? err.message : err)
+        // 标准 fetchCalendarObjects 失败时降级到 PROPFIND + ETag 增量缓存
+        const calUrl = calendar?.url
+        if (calUrl) {
+          const syncRes = await syncCalendarViaPropfindCache(
+            state.account.accountId,
+            calUrl,
+            state.authHeader
+          )
+          for (const obj of syncRes.objects) {
+            events.push(...this.parseVCalendarData(obj.data, state.account.name))
+          }
+        } else {
+          log.warn(`Failed to fetch calendar objects:`, err instanceof Error ? err.message : err)
+        }
       }
     }
 
     return events
   }
 
-  /** 从 VCALENDAR data 字符串中提取 VEVENT */
+  /** 从 VCALENDAR data 字符串中精确展开未来 LOOKAHEAD 窗口内的场次（支持 RRULE/EXDATE/RECURRENCE-ID） */
   private parseVCalendarData(data: string, accountName?: string): CalendarEvent[] {
     if (!data) return []
 
+    const nowMs = Date.now()
+    const maxMs = nowMs + LOOKAHEAD_MS
+    const expanded = expandICalEventsInRange(data, nowMs, maxMs)
     const events: CalendarEvent[] = []
-    const now = new Date()
-    const maxTime = new Date(now.getTime() + LOOKAHEAD_MS)
-    const blocks = data.split('BEGIN:VEVENT')
 
-    for (let i = 1; i < blocks.length; i++) {
-      const block = blocks[i].split('END:VEVENT')[0]
-      if (!block) continue
-
-      const uid = this.extractField(block, 'UID')
-      const summary = this.extractField(block, 'SUMMARY')
-      const dtstart = this.parseIcsDate(this.extractField(block, 'DTSTART'))
-
-      if (!uid || !summary || !dtstart) continue
-      if (dtstart < now || dtstart > maxTime) continue
-
+    for (const ev of expanded) {
+      const startMs = ev.start.getTime()
+      if (startMs < nowMs || startMs > maxMs) continue
       events.push({
-        uid,
-        summary,
-        description: this.extractField(block, 'DESCRIPTION'),
-        location: this.extractField(block, 'LOCATION'),
-        dtstart,
-        dtend: this.parseIcsDate(this.extractField(block, 'DTEND')),
+        uid: ev.uid,
+        summary: ev.title,
+        description: ev.description,
+        location: ev.location,
+        dtstart: ev.start,
+        dtend: ev.end,
         account: accountName
       })
     }
@@ -534,41 +698,6 @@ export class CalendarSensor implements Sensor {
   }
 
   // ==================== 工具方法 ====================
-
-  private extractField(block: string, fieldName: string): string | undefined {
-    const regex = new RegExp(`^${fieldName}(?:;[^:]*)?:(.+)$`, 'm')
-    const match = block.match(regex)
-    return match?.[1]?.trim()
-  }
-
-  private parseIcsDate(value?: string): Date | undefined {
-    if (!value) return undefined
-
-    const cleaned = value.replace(/[^0-9TZ]/g, '')
-
-    if (cleaned.length >= 15) {
-      const year = parseInt(cleaned.substring(0, 4))
-      const month = parseInt(cleaned.substring(4, 6)) - 1
-      const day = parseInt(cleaned.substring(6, 8))
-      const hour = parseInt(cleaned.substring(9, 11))
-      const minute = parseInt(cleaned.substring(11, 13))
-      const second = parseInt(cleaned.substring(13, 15))
-
-      if (cleaned.endsWith('Z')) {
-        return new Date(Date.UTC(year, month, day, hour, minute, second))
-      }
-      return new Date(year, month, day, hour, minute, second)
-    }
-
-    if (cleaned.length >= 8) {
-      const year = parseInt(cleaned.substring(0, 4))
-      const month = parseInt(cleaned.substring(4, 6)) - 1
-      const day = parseInt(cleaned.substring(6, 8))
-      return new Date(year, month, day)
-    }
-
-    return undefined
-  }
 
   private cleanupOldNotifications(): void {
     const now = Date.now()

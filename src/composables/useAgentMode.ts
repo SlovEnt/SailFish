@@ -18,13 +18,9 @@ import type { MessageScrollerHandle } from '../types/message-scroller'
 import { createLogger } from '../utils/logger'
 import { isAssistantConversationSurfaceVisible } from '../utils/agent-tab-ui-meta'
 import { useTts } from './useTts'
-import { shouldShowToolResultStep } from '../utils/tool-display'
 import { PinnedDispatchTracker } from '../utils/pinned-dispatch'
-import { foldProcessSteps, type ProcessFoldView, type ProcessStepRef, type StepPart } from '../utils/process-fold'
-import { findTaskCompleteFooterIndex, groupAgentSteps, groupNeedsProcessCompleteFooter } from '../utils/agent-task-groups'
-import { withChatTimeMarkers } from '../utils/chat-time-marker'
-import { estimateMessageStepVirtualSize } from '../utils/thinking-block'
-import { FlattenGroupCache } from '../utils/flatten-group-cache'
+import type { ProcessFoldView, StepPart } from '../utils/process-fold'
+import { IncrementalAgentListCache } from '../utils/agent-virtual-items'
 import { resolveWorkbenchAgentPrompt, resolveWorkbenchKind } from '../workbench'
 import { showConfirm, showAlert } from './useConfirm'
 import { toast } from './useToast'
@@ -35,6 +31,8 @@ import { formatAccelerator } from '../utils/shortcut'
 import { toIpcPlain } from '../utils/ipc-plain'
 import { coalescePendingHandoff, decideFollowUpDrain, mergePendingIntoQueue, optimisticPlaceholderConfirmedBy, turnFailureAlreadyVisible, withFailedAtHead, withRetried } from './follow-up-drain'
 import { stepWarrantsNewMessageHint } from './new-message-hint'
+import { scrollDeltaToReveal, type SendScrollPlan } from '../utils/message-send-transition'
+import { NEW_TURN_ANCHOR_RATIO, turnAnchorScrollOffset, turnMinHeightForAnchor } from '../utils/message-turn-anchor'
 
 const log = createLogger('Agent')
 
@@ -92,6 +90,8 @@ export interface AgentTaskGroup {
   finalResult?: string
   /** 收场时间。有它时，这场过程行不再转圈计时 */
   endedAt?: number
+  /** 用户按下发送的时间。开头那段过程的秒数从这里算 */
+  askedAt?: number
   isCurrentTask: boolean
   isProactive?: boolean
   isOnboarding?: boolean
@@ -126,6 +126,21 @@ export interface FollowUpQueueViewItem {
   message: string
   editing?: boolean
   failed?: { reason: string }
+}
+
+/** 编辑历史消息并重新发送的快照负载（不读写输入框、不进排队队列） */
+export interface ResendMessagePayload {
+  message: string
+  images?: string[]
+  previewImages?: string[]
+  docPreviewImages?: string[]
+  attachments?: AttachmentInfo[]
+  documentContext?: string
+  /** 截断后保留的前缀步骤（与新乐观 user_task 在同一帧同步写入，避免空档闪烁） */
+  truncatedSteps?: AgentStep[]
+  sessionId?: string
+  /** 编辑的消息原本已在视口内，原地保持滚动位置，不再强制滚到黄金分割锚点 */
+  keepInPlace?: boolean
 }
 
 /** 没送出去、要还给输入框的一句话（文字 + 图片 + 附件） */
@@ -182,7 +197,21 @@ export function useAgentMode(
   scrollerRef?: Ref<MessageScrollerHandle | null>,
   tabActive?: Ref<boolean | undefined>,
   /** 普通发送没送达时，把这句话放回输入框（文字接在已有文字前，图和附件追加） */
-  handBackToComposer?: (draft: HandBackDraft) => void
+  handBackToComposer?: (draft: HandBackDraft) => void,
+  onNewTurnPositioned?: (container: HTMLElement, scroll?: SendScrollPlan) => void,
+  /** 运行中补充：先标出即将飞入的那条，滚进视口后再播放；传 null 表示这句没送到，取消动画 */
+  onSupplementFlight?: (stepId: string | null) => void,
+  onSupplementPositioned?: (container: HTMLElement, scroll?: SendScrollPlan) => void,
+  /** 输入已捕获、飞入还没开始。 */
+  sendMotionPending?: () => boolean,
+  /** 新一轮已经上墙、飞入还没开画。先隐藏气泡并暂缓本轮回复，避免先闪一帧。 */
+  onNewTurnHeld?: () => void,
+  /** 发送同步动画正在准备或播放中，阻止跟底 observer/重测抢占 scrollTop。 */
+  isSendMotionActive?: () => boolean,
+  /** 同步滚动途中虚拟列表重测导致锚点微调时，无缝更新终点 scrollTop。 */
+  onSendScrollTargetUpdated?: (targetScrollTop: number) => void,
+  /** 面板宽度变化等需立即取消发送动画的场景。 */
+  onSendMotionCancel?: () => void,
 ) {
   const { t } = useI18n()
   const terminalStore = useTerminalStore()
@@ -225,9 +254,27 @@ export function useAgentMode(
   const hasNewMessage = ref(false)
   // 阅读中收到内容更新后，随虚拟列表重测复核提示；单纯重排不产生新消息。
   let newMessageHintRequested = false
-  // 新一轮保留一屏空间；输出填满后列表自然超过该最小高度，继续原有跟底。
+  let readingHintFrame: number | null = null
+  let readingHintDirty = false
+  const cancelReadingHint = () => {
+    if (readingHintFrame !== null) {
+      cancelAnimationFrame(readingHintFrame)
+      readingHintFrame = null
+    }
+    readingHintDirty = false
+  }
+  // 新一轮把提问锚在视口靠上的黄金分割处；这条最小高度让「贴底」正好落在那里，输出超过后再跟底。
   const turnMinHeight = ref(0)
-  watch(currentTabId, () => { turnMinHeight.value = 0 })
+  let activeTurnAnchorRatio = NEW_TURN_ANCHOR_RATIO
+  const listCache = new IncrementalAgentListCache()
+  watch(currentTabId, () => {
+    turnMinHeight.value = 0
+    activeTurnAnchorRatio = NEW_TURN_ANCHOR_RATIO
+    hasNewMessage.value = false
+    newMessageHintRequested = false
+    cancelReadingHint()
+    listCache.reset()
+  })
   
   // 标志：是否跳过 scroll 事件的状态更新（用于避免强制滚动时被 scroll 事件覆盖）
   let skipScrollUpdate = false
@@ -283,6 +330,7 @@ export function useAgentMode(
   const channelApproval = ref<ApprovalMode>('relaxed')
   const commandTimeout = ref(10)     // 命令超时时间（秒），默认 10 秒
   const activeProfileId = ref<string>(configStore.activeAiProfileId || '')  // 当前终端选择的 AI 配置档案 ID（每个终端独立，初始值继承全局设置）
+  const activeThinkingMode = ref<import('@shared/types').ThinkingMode | undefined>(undefined) // 本场对话临时思考模式覆盖；undefined 表示跟随模型配置
   const collapsedTaskIds = ref<Set<string>>(new Set())  // 已折叠的任务 ID
   const expandedProcessFoldIds = ref<Set<string>>(new Set())
 
@@ -359,16 +407,45 @@ export function useAgentMode(
     return scrollHeight - scrollTop - clientHeight < SCROLL_THRESHOLD
   }
 
-  /** 置顶留白不算未读内容：按最后一项的真实位置判断，而非滚动条离底距离。 */
+  /** 锚点留白不算未读内容：按最后一项的真实位置判断，而非滚动条离底距离。 */
   const hasContentBelowViewport = () => {
     const el = messagesRef.value
     const lastIndex = flattenedItems.value.length - 1
     if (!el || lastIndex < 0) return false
     const lastRow = el.querySelector<HTMLElement>(`[data-index="${lastIndex}"]`)
-    // 最后一项未挂载时仍在虚拟列表的视区之外，不能把它当作已读。
+    // 重测后仍未挂载，说明最后一项在虚拟列表渲染范围外，即视口下方。
     if (!lastRow) return true
     const viewportBottom = el.getBoundingClientRect().top + el.clientTop + el.clientHeight
     return lastRow.getBoundingClientRect().bottom > viewportBottom + 1
+  }
+
+  /**
+   * 复核阅读态下的「新消息」提示：
+   * 跨过一整帧布局与 ResizeObserver 重测再判，避免新行未挂载或估算偏移瞬闪；
+   * 期间重复触发只合批并标记 dirty，绝不无限重置，防止高速流式输出把提示饿死。
+   */
+  const scheduleReadingHint = () => {
+    newMessageHintRequested = true
+    if (readingHintFrame !== null) {
+      readingHintDirty = true
+      return
+    }
+    const tabId = currentTabId.value
+    readingHintFrame = requestAnimationFrame(() => {
+      readingHintFrame = requestAnimationFrame(() => {
+        readingHintFrame = null
+        const needsFollowUp = readingHintDirty
+        readingHintDirty = false
+        if (
+          currentTabId.value !== tabId
+          || tabActive?.value === false
+          || !newMessageHintRequested
+          || shouldFollowBottom()
+        ) return
+        hasNewMessage.value = hasContentBelowViewport()
+        if (needsFollowUp) scheduleReadingHint()
+      })
+    })
   }
 
   /**
@@ -601,6 +678,7 @@ export function useAgentMode(
     setIsUserNearBottom(true)
     hasNewMessage.value = false
     newMessageHintRequested = false
+    cancelReadingHint()
     extendScrollGrace()
   }
 
@@ -761,14 +839,17 @@ export function useAgentMode(
     cancelFollowScrollAnimation()
     const el = messagesRef.value
     if (!el) return
+    // 直接写 el.scrollTop 钉底，不调用 virtua.scrollTo(scrollSize)：
+    // 后者会挂起随每次 UPDATE_SIZE_EVENT 续期的 150ms 重试订阅，
+    // 在随后发新消息增大 turnMinHeight 时会把视口强行瞬移到底部，破坏历史与新气泡的同步上移。
     el.scrollTop = el.scrollHeight
-    scrollerRef?.value?.scrollToBottom?.()
     lastKnownScrollTop = el.scrollTop
     lastKnownScrollHeight = el.scrollHeight
   }
 
   /** 跟底态：指数逼近底部；历史冷加载窗口内改硬钉，避免打开时露滑动 */
   const animateFollowBottom = () => {
+    if (isSendMotionActive?.()) return
     if (isHistoryScrollPending.value || Date.now() < suppressFollowAnimUntil) {
       pinFollowBottom()
       return
@@ -782,7 +863,7 @@ export function useAgentMode(
     followAnimLastTs = 0
     const tick = (now: number) => {
       const box = messagesRef.value
-      if (!box || !shouldFollowBottom()) {
+      if (!box || !shouldFollowBottom() || isSendMotionActive?.()) {
         followAnimRaf = null
         followAnimLastTs = 0
         return
@@ -838,29 +919,64 @@ export function useAgentMode(
     requestAnimationFrame(() => saveScrollTop())
   }
 
+  const computeTurnAnchorScrollTop = (index: number): number | null => {
+    const el = messagesRef.value
+    const scroller = scrollerRef?.value
+    if (!el || !scroller) return null
+    const paddingTop = parseFloat(getComputedStyle(el).paddingTop) || 0
+    const offset = turnAnchorScrollOffset(paddingTop, el.clientHeight, activeTurnAnchorRatio)
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+    return Math.min(maxScroll, Math.max(0, scroller.getItemOffset(index) + offset))
+  }
+
+  const computeTurnTargetScrollTop = (index: number): number | null => {
+    const el = messagesRef.value
+    const scroller = scrollerRef?.value
+    if (!el || !scroller) return null
+    if (scroller.scrollSize <= turnMinHeight.value) {
+      return computeTurnAnchorScrollTop(index)
+    }
+    return Math.max(0, el.scrollHeight - el.clientHeight)
+  }
+
+  const syncSendScrollFrame = (el: HTMLElement) => {
+    lastKnownScrollTop = el.scrollTop
+    lastKnownScrollHeight = el.scrollHeight
+    guardAfterAutoScroll()
+  }
+
+  const scrollTurnToAnchor = (index: number) => {
+    const el = messagesRef.value
+    const target = computeTurnAnchorScrollTop(index)
+    if (!el || target === null) return
+    // 直接写 scrollTop 并由 onMessageListResize 在跟底态下持续跟进重测，
+    // 不调用 virtua.scrollToIndex：后者会挂起随每次 resize 续期的 150ms 内部订阅，
+    // 在流式输出或刚落位时若用户立刻上滚，会绕过 shouldFollowBottom 把视口强行拽回锚点。
+    el.scrollTop = target
+    lastKnownScrollTop = el.scrollTop
+    lastKnownScrollHeight = el.scrollHeight
+  }
+
   const updateTurnMinHeight = (index: number) => {
     const el = messagesRef.value
     const scroller = scrollerRef?.value
     if (!el || !scroller) return false
-    const padding = getComputedStyle(el)
-    const height = scroller.getItemOffset(index) + el.clientHeight
-      - parseFloat(padding.paddingTop) - parseFloat(padding.paddingBottom)
+    const paddingBottom = parseFloat(getComputedStyle(el).paddingBottom) || 0
+    const height = turnMinHeightForAnchor(scroller.getItemOffset(index), el.clientHeight, paddingBottom, activeTurnAnchorRatio)
     if (Math.abs(height - turnMinHeight.value) < 0.5) return false
     turnMinHeight.value = height
     return true
   }
 
   // virtua 的 resize 表示列表项已重新测量；根节点 min-height 会掩盖内容收缩，
-  // 因此不能只靠根 ResizeObserver 的「变高」回调更新置顶留白。
+  // 因此不能只靠根 ResizeObserver 的「变高」回调更新锚点留白。
   const onMessageListResize = async () => {
     const resizeTabId = currentTabId.value
     await nextTick()
     if (currentTabId.value !== resizeTabId || tabActive?.value === false) return
     // step 更新时的 DOM 仍可能使用前一帧的行偏移；重测后以真实位置收口，
     // 不让可见内容沿用旧的「视口下方」判定，也不漏掉刚移出视口的新增内容。
-    if (newMessageHintRequested && !shouldFollowBottom()) {
-      hasNewMessage.value = hasContentBelowViewport()
-    }
+    if (newMessageHintRequested && !shouldFollowBottom()) scheduleReadingHint()
     if (!turnMinHeight.value) return
     let index = flattenedItems.value.length - 1
     while (index >= 0 && flattenedItems.value[index].type !== 'user_task') index--
@@ -869,6 +985,22 @@ export function useAgentMode(
     const anchor = id ? terminalStore.getAiScrollAnchor(id) : undefined
     const keepUserAnchor = isInContainerReflow() && anchor?.id === flattenedItems.value[index].id
     const changed = updateTurnMinHeight(index)
+    if (isSendMotionActive?.()) {
+      if (isInContainerReflow()) {
+        onSendMotionCancel?.()
+      } else {
+        if (changed) {
+          await nextTick()
+          if (currentTabId.value !== id) return
+        }
+        if (isSendMotionActive?.()) {
+          const nextTarget = computeTurnTargetScrollTop(index)
+          if (nextTarget !== null) onSendScrollTargetUpdated?.(nextTarget)
+          return
+        }
+        // 动画在等待 nextTick 期间刚结束：继续向下完成最终锚点对齐，不丢掉这次重测。
+      }
+    }
     if (!changed && !keepUserAnchor) return
     await nextTick()
     if (currentTabId.value !== id) return
@@ -884,9 +1016,9 @@ export function useAgentMode(
     if (!shouldFollowBottom()) return
     const scroller = scrollerRef?.value
     if (scroller && scroller.scrollSize <= turnMinHeight.value) {
-      // 仍在置顶留白阶段时，让虚拟列表保持这条提问的锚点，
-      // 避免与它尚未收口的高度修正同时争抢「滚到底部」。
-      scroller.scrollToIndex(index, { align: 'start' })
+      // 回答还没填满锚点下方时，按提问锚点对齐，
+      // 避免和尚未收口的高度修正同时争抢「滚到底部」。
+      scrollTurnToAnchor(index)
     } else {
       pinFollowBottom()
     }
@@ -905,16 +1037,159 @@ export function useAgentMode(
     let index = flattenedItems.value.length - 1
     while (index >= 0 && flattenedItems.value[index].type !== 'user_task') index--
     if (index < 0) return
-    // 先挂载新提问，让 virtua 测量它前面的项，再确定这一屏的起点。
-    scroller.scrollToIndex(index, { align: 'start' })
-    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
-    if (currentTabId.value !== tabId || messagesRef.value !== el) return
+
+    const animateWithHistory = !!sendMotionPending?.() && tabActive?.value !== false
+    if (!animateWithHistory) {
+      // 无发送动画（减少动态效果、排队执行、后台页签等）：直接对齐黄金分割处。
+      updateTurnMinHeight(index)
+      await nextTick()
+      if (currentTabId.value !== tabId || messagesRef.value !== el) return
+      scrollTurnToAnchor(index)
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+      if (currentTabId.value !== tabId || messagesRef.value !== el) return
+      if (updateTurnMinHeight(index)) await nextTick()
+      if (currentTabId.value !== tabId || messagesRef.value !== el) return
+      if (scroller.scrollSize <= turnMinHeight.value) {
+        scrollTurnToAnchor(index)
+      } else {
+        pinFollowBottom()
+      }
+      guardAfterAutoScroll()
+      saveScrollTop()
+      onNewTurnPositioned?.(el)
+      return
+    }
+
+    // 有发送动画：先留出底部锚点空间，保持 scrollTop 在发送前的位置，
+    // 让历史对话与新气泡在同一个动画循环里同步平滑向上运动到位。
+    const beforeScrollTop = el.scrollTop
     updateTurnMinHeight(index)
     await nextTick()
+    if (currentTabId.value !== tabId || messagesRef.value !== el) return
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    if (currentTabId.value !== tabId || messagesRef.value !== el) return
+    if (updateTurnMinHeight(index)) await nextTick()
+    if (currentTabId.value !== tabId || messagesRef.value !== el) return
+    if (!shouldFollowBottom()) return
+
+    const targetScrollTop = computeTurnTargetScrollTop(index)
+    if (targetScrollTop === null) return
+
+    const itemOffset = scroller.getItemOffset(index)
+    const maxSlide = Math.max(el.clientHeight * 1.5, 900)
+    // 保证新气泡在动画起点已处于 virtua 底部缓冲区（400px）内，可被直接测量挂载。
+    const minStartForMount = Math.max(0, itemOffset - el.clientHeight - 240)
+    let startScrollTop = beforeScrollTop
+
+    if (targetScrollTop < beforeScrollTop - 0.5) {
+      el.scrollTop = targetScrollTop
+      syncSendScrollFrame(el)
+      startScrollTop = targetScrollTop
+    } else if (targetScrollTop - beforeScrollTop > 0.5) {
+      const clampedStart = Math.min(
+        targetScrollTop,
+        Math.max(beforeScrollTop, targetScrollTop - maxSlide, minStartForMount),
+      )
+      if (clampedStart > el.scrollTop + 0.5) {
+        el.scrollTop = clampedStart
+        syncSendScrollFrame(el)
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+        if (currentTabId.value !== tabId || messagesRef.value !== el) return
+        if (!shouldFollowBottom()) return
+      }
+      startScrollTop = el.scrollTop
+    }
+
+    const scrollPlan: SendScrollPlan = {
+      startScrollTop,
+      targetScrollTop,
+      onScrollFrame: () => {
+        if (messagesRef.value === el) syncSendScrollFrame(el)
+      },
+      onScrollSettled: () => {
+        const settle = async () => {
+          if (currentTabId.value !== tabId || messagesRef.value !== el || !shouldFollowBottom()) return
+          let latestIdx = flattenedItems.value.length - 1
+          while (latestIdx >= 0 && flattenedItems.value[latestIdx].type !== 'user_task') latestIdx--
+          if (latestIdx >= 0) {
+            if (updateTurnMinHeight(latestIdx)) {
+              await nextTick()
+              if (currentTabId.value !== tabId || messagesRef.value !== el || !shouldFollowBottom()) return
+            }
+            const settled = computeTurnTargetScrollTop(latestIdx)
+            if (settled !== null) {
+              el.scrollTop = settled
+              lastKnownScrollTop = el.scrollTop
+              lastKnownScrollHeight = el.scrollHeight
+            }
+          }
+          guardAfterAutoScroll()
+          saveScrollTop()
+        }
+        void settle()
+      },
+    }
+
+    onNewTurnPositioned?.(el, scrollPlan)
+  }
+
+  const revealSupplement = async (tabId: string, stepId: string) => {
+    await nextTick()
     if (currentTabId.value !== tabId) return
-    pinFollowBottom()
-    guardAfterAutoScroll()
+    const el = messagesRef.value
+    const scroller = scrollerRef?.value
+    if (!el) return
+    const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    const findSupplementNode = () => {
+      const byStep = el.querySelector<HTMLElement>(`[data-agent-step-id="${CSS.escape(stepId)}"] .step-content`)
+      if (byStep) return byStep
+      const all = el.querySelectorAll<HTMLElement>('.send-flight-target .step-content')
+      return all.length ? all[all.length - 1] : null
+    }
+    let target = findSupplementNode()
+    if (!target && scroller) {
+      let index = flattenedItems.value.length - 1
+      while (index >= 0 && flattenedItems.value[index].step?.id !== stepId && flattenedItems.value[index].step?.type !== 'user_supplement') {
+        index--
+      }
+      if (index >= 0) {
+        scroller.scrollToIndex(index, { align: 'nearest' })
+        await frame()
+        if (currentTabId.value !== tabId || messagesRef.value !== el) return
+        target = findSupplementNode()
+      }
+    }
+    if (target) {
+      // 只滚动超出视口的那一小截，不把视口拽进新提问锚点下方的留白里。
+      const box = el.getBoundingClientRect()
+      const rect = target.getBoundingClientRect()
+      const delta = scrollDeltaToReveal(rect.top, rect.bottom, box.top, box.bottom)
+      if (Math.abs(delta) >= 0.5) {
+        const max = Math.max(0, el.scrollHeight - el.clientHeight)
+        const targetScrollTop = Math.min(max, Math.max(0, el.scrollTop + delta))
+        if (sendMotionPending?.() && tabActive?.value !== false && targetScrollTop > el.scrollTop + 0.5) {
+          const scrollPlan: SendScrollPlan = {
+            startScrollTop: el.scrollTop,
+            targetScrollTop,
+            onScrollFrame: () => {
+              if (messagesRef.value === el) syncSendScrollFrame(el)
+            },
+            onScrollSettled: () => {
+              if (currentTabId.value !== tabId || messagesRef.value !== el) return
+              guardAfterAutoScroll()
+              saveScrollTop()
+            },
+          }
+          onSupplementPositioned?.(el, scrollPlan)
+          return
+        }
+        el.scrollTop = targetScrollTop
+        await frame()
+        if (currentTabId.value !== tabId || messagesRef.value !== el) return
+      }
+    }
     saveScrollTop()
+    onSupplementPositioned?.(el)
   }
 
   // 实际执行滚动：跟底意图交给 sticky；平滑追底由 followResizeObserver 单点完成。
@@ -940,8 +1215,7 @@ export function useAgentMode(
         })
       }
     } else {
-      newMessageHintRequested = true
-      hasNewMessage.value = hasContentBelowViewport()
+      scheduleReadingHint()
     }
   }
 
@@ -986,7 +1260,7 @@ export function useAgentMode(
       const newH = entries[0]?.contentRect.height ?? target.offsetHeight
       const grew = newH > prevFollowContentHeight + 0.5
       prevFollowContentHeight = newH
-      if (!grew) return
+      if (!grew || isSendMotionActive?.()) return
 
       guardAfterAutoScroll()
       animateFollowBottom()
@@ -1254,48 +1528,46 @@ export function useAgentMode(
     }
   })
 
-  // 监听模型配置变化，实时同步到运行中的 Agent
-  watch(activeProfileId, async (newValue) => {
+  // 监听模型配置与临时思考模式变化，实时同步到 Agent
+  watch([activeProfileId, activeThinkingMode], async ([newProfileId, newThinkingMode]) => {
     const key = getAgentKey()
-    if (key && newValue) {
+    if (!key) return
+    const patch: { profileId?: string; thinkingMode: import('@shared/types').ThinkingMode | null } = {
+      thinkingMode: newThinkingMode ?? null,
+    }
+    if (newProfileId) {
       // 切模型即刻同步后端绑定：不再要求 Agent 正在运行——否则空闲时 IM 联络进来
       // 会沿用上一次的 profileId（表现为「联络一直粘滞 DeepSeek」）。详见 agent/SPEC.md。
-      await window.electronAPI.agent.updateConfig(key, { profileId: newValue })
+      patch.profileId = newProfileId
     }
+    await window.electronAPI.agent.updateConfig(key, patch)
   })
-  // 按任务分组的步骤（每个任务包含：用户任务 + 步骤块 + 最终结果）
-  const agentTaskGroups = computed((): AgentTaskGroup[] => {
+
+  const selectModelWithThinking = (
+    profileId: string,
+    thinkingMode: import('@shared/types').ThinkingMode | undefined
+  ) => {
+    activeProfileId.value = profileId
+    activeThinkingMode.value = thinkingMode
+  }
+  // 按任务分组的步骤（每个任务包含：用户任务 + 步骤块 + 最终结果；历史已完结组增量缓存）
+  const taskGroupsState = computed(() => {
     const allSteps = agentState.value?.steps || []
-    const { groups: drafts, orphanedStepCount } = groupAgentSteps(allSteps)
-    const groups: AgentTaskGroup[] = drafts.map(draft => ({
-      ...draft,
-      isCurrentTask: false,
-    }))
+    const result = listCache.computeTaskGroups(allSteps)
 
-    // 标记最后一个未完成的任务为当前任务
-    if (groups.length > 0) {
-      const lastGroup = groups[groups.length - 1]
-      if (!lastGroup.finalResult) {
-        lastGroup.isCurrentTask = true
-      }
-    }
-
-    
-    // 不再删除"跟 finalResult 重复"的最后一个 message step：
-    // 现在 message step 始终保留完整内容（思考块 + 正文），成功的 final_result 不再单独渲染卡片，
-    // 删除 message step 反而会让正文连同思考块一起消失。失败/中断的 final_result 才独立成卡。
-    
     // 诊断日志：仅在远程 tab 且有变化时打印
     const tab = currentTab.value
     if (tab?.isRemote) {
       const stepTypes = allSteps.map(s => s.type)
       const userTaskCount = stepTypes.filter(t => t === 'user_task').length
       const finalResultCount = stepTypes.filter(t => t === 'final_result').length
-      log.debug(`[Groups] tabId=${tab.id}, totalSteps=${allSteps.length}, groups=${groups.length}, userTasks=${userTaskCount}, finals=${finalResultCount}, orphaned=${orphanedStepCount}, stepTypes=[${stepTypes.join(',')}]`)
+      log.debug(`[Groups] tabId=${tab.id}, totalSteps=${allSteps.length}, groups=${result.groups.length}, userTasks=${userTaskCount}, finals=${finalResultCount}, orphaned=${result.orphanedStepCount}, stepTypes=[${stepTypes.join(',')}]`)
     }
-    
-    return groups
+
+    return result
   })
+
+  const agentTaskGroups = computed((): AgentTaskGroup[] => taskGroupsState.value.groups)
 
   const isStreamingOutput = (group: AgentTaskGroup): boolean => {
     if (group.steps.length === 0) return false
@@ -1309,201 +1581,21 @@ export function useAgentMode(
     return false
   }
 
-  /** 当前任务尚无 Agent 产出步骤时，在列表内注入虚拟「正在准备...」（非居中） */
-  const shouldInjectPreparingStep = (group: AgentTaskGroup): boolean => {
-    if (!group.isCurrentTask || group.finalResult || !isAgentRunning.value) return false
-    return !group.steps.some(s =>
-      s.type === 'thinking' || s.type === 'message' || s.type === 'tool_call' ||
-      s.type === 'waiting' || s.type === 'asking' || s.type === 'waiting_password' ||
-      s.type === 'error'
-    )
-  }
-
-  // ── 长会话流式性能：按组缓存拍平结果 ─────────────────────────────
-  // 流式期间每 ~100ms 一个步骤事件就重算一次 flattenedItems，而历史任务组
-  // 的拍平输入根本不变（步骤逐条不可变替换，未变的步骤对象引用不变）。
-  // 按组缓存：指纹（组字段 + 步骤引用序列 + 影响拍平的开关量）全一致才复用，
-  // 只有正在变化的组才真算，结果与无缓存全量计算完全一致（见
-  // utils/flatten-group-cache.ts 与其单测）。
-  const flattenGroupCache = new FlattenGroupCache<VirtualItem>()
-
-  /** 把一个任务组拍平成虚拟列表项（原 flattenedItems 的组内逻辑，行为不变） */
-  const emitGroupItems = (
-    group: AgentTaskGroup,
-    opts: { injectPreparing: boolean; preparingTimestamp: number },
-  ): VirtualItem[] => {
-    const groupItems: VirtualItem[] = []
-
-    if (group.isProactive) {
-      // 历史格式（user_task __proactive__ + final_result）走 proactive_message 虚拟项
-      if (group.finalResult) {
-        groupItems.push({ id: `proactive_${group.id}`, type: 'proactive_message', group, size: 80 })
-      }
-      return groupItems
-    }
-
-    if (!group.isOnboarding && !group.isReceipt && !group.isSystemInjected) {
-      groupItems.push({ id: `user_${group.id}`, type: 'user_task', group, size: 60 })
-    }
-
-    const debugMode = configStore.agentDebugMode
-    // 回执那一轮用户不在对话里：不看折叠设置，整轮收着（调试时照常摊开）
-    const foldEnabled = !debugMode && (
-      group.isReceipt || (configStore.foldAgentProcess && approvalTarget.current.value !== 'strict')
-    )
-    const emitProcessSteps = (processSteps: AgentStep[]) => {
-      if (processSteps.length === 0) return
-      const visibleSteps = processSteps.filter(s => shouldShowToolResultStep(s, debugMode))
-      const segments = foldProcessSteps(visibleSteps, {
-        enabled: foldEnabled,
-        desk: group.isReceipt,
-        endedAt: group.endedAt,
-      })
-
-      let emittedFirst = false
-      const toStepItem = (ref: ProcessStepRef<AgentStep>, isFirst: boolean): VirtualItem => {
-        const { step, part } = ref
-        if (step.type === 'proactive_notice') {
-          if (step.systemInjected) {
-            return { id: step.id, type: 'goal_notice', step, group, size: 36 }
-          }
-          return { id: step.id, type: 'proactive_notice', step, group, size: 80 }
-        }
-        const size = step.type === 'message'
-          ? estimateMessageStepVirtualSize(step)
-          : step.type === 'user_supplement' ? 60
-          : step.type === 'asking' ? 120 : isFirst ? 46 : 40
-        const id = part === 'thinking' ? `${step.id}#thinking` : step.id
-        return { id, type: 'step', step, part, group, size, isFirstStep: isFirst }
-      }
-      const pushStepItem = (ref: ProcessStepRef<AgentStep>) => {
-        const isFirst = !emittedFirst && ref.step.type !== 'proactive_notice'
-        emittedFirst = true
-        groupItems.push(toStepItem(ref, isFirst))
-      }
-
-      for (const seg of segments) {
-        if (seg.kind === 'open') {
-          for (const ref of seg.steps) pushStepItem(ref)
-          continue
-        }
-        const isFirst = !emittedFirst
-        emittedFirst = true
-        groupItems.push({
-          id: seg.fold.id,
-          type: 'folded_turn',
-          group,
-          fold: seg.fold,
-          expanded: expandedProcessFoldIds.value.has(seg.fold.id),
-          children: seg.steps.map(ref => toStepItem(ref, false)),
-          size: 30,
-          isFirstStep: isFirst,
-        })
-      }
-    }
-
-    const makePreparingStep = (): AgentStep => ({
-      id: `__preparing_${group.id}`,
-      type: 'thinking',
-      content: t('ai.preparing'),
-      isStreaming: true,
-      timestamp: opts.preparingTimestamp,
-    })
-
-    // 回执那一轮的「正在准备」收在那一行里，让那一行先转起来
-    emitProcessSteps(group.isReceipt && opts.injectPreparing ? [...group.steps, makePreparingStep()] : group.steps)
-
-    // 后端 initial thinking step 到达前，在步骤流末尾补虚拟「正在准备...」（左侧 ThinkingBlock）
-    if (opts.injectPreparing && !group.isReceipt) {
-      const preparingStep = makePreparingStep()
-      const hasPriorAgentStep = group.steps.some(s => s.type !== 'user_supplement')
-      groupItems.push({
-        id: preparingStep.id,
-        type: 'step',
-        step: preparingStep,
-        group,
-        size: 46,
-        isFirstStep: !hasPriorAgentStep,
-      })
-    }
-
-    if (group.finalResult) {
-      // 失败 / 中断的 final_result 才作为独立卡片渲染（包含错误信息）；
-      // 成功的 final_result 不再渲染——message step 已经完整呈现思考块 + 正文，
-      // 独立"任务完成"卡反而会引起列表跳动。
-      const isFailureFinal = group.finalResult.startsWith('❌') || group.finalResult.startsWith('⚠️')
-      if (isFailureFinal) {
-        // 若 group 没有其它步骤（典型的纯对话场景），让 final_result 承担"首条"标识，
-        // 以便渲染 standalone 头像，避免从流式 → 完成时头像消失
-        groupItems.push({ id: `final_${group.id}`, type: 'final_result', group, size: 80, isFirstStep: group.steps.length === 0 })
-      }
-    }
-
-    emitProcessSteps(group.afterEndSteps)
-
-    if (!group.isReceipt && groupNeedsProcessCompleteFooter(group)) {
-      const footerIndex = findTaskCompleteFooterIndex(groupItems, group.id)
-      if (footerIndex >= 0) {
-        const item = groupItems[footerIndex]
-        item.showTaskCompleteFooter = true
-        item.size += 28
-      }
-    }
-
-    return groupItems
-  }
-
   const flattenedItems = computed((): VirtualItem[] => {
-    const items: VirtualItem[] = []
-    const allSteps = agentState.value?.steps || []
-    const stepsById = new Map(allSteps.map(s => [s.id, s]))
-    const seenGroupIds = new Set<string>()
-
-    for (const group of agentTaskGroups.value) {
-      seenGroupIds.add(group.id)
-      const injectPreparing = shouldInjectPreparingStep(group)
-      const userTaskStep = injectPreparing ? stepsById.get(group.id) : undefined
-      // 「正在准备」的时间戳取不到来源步骤时原逻辑用 Date.now()（每轮都变），
-      // 这种组不进缓存，保证行为与原来一致。
-      const cacheable = !injectPreparing || userTaskStep !== undefined
-      // 指纹：拍平结果的全部输入。组对象每轮重建，所以比的是字段与步骤引用，
-      // 不是组对象本身。任一项变化都重算该组。
-      const key: unknown[] = [
-        group.index, group.userTask, group.images, group.docPreviewImages, group.attachments,
-        group.isProactive, group.isOnboarding, group.isReceipt, group.isSystemInjected,
-        group.isCurrentTask, group.finalResult, group.endedAt,
-        configStore.agentDebugMode, configStore.foldAgentProcess, approvalTarget.current.value,
-        expandedProcessFoldIds.value, isAgentRunning.value,
-        injectPreparing, userTaskStep ?? null,
-        group.steps.length, ...group.steps,
-        group.afterEndSteps.length, ...group.afterEndSteps,
-      ]
-      const cached = cacheable ? flattenGroupCache.get(group.id, key) : undefined
-      if (cached) {
-        items.push(...cached)
-        continue
-      }
-      const groupItems = emitGroupItems(group, {
-        injectPreparing,
-        preparingTimestamp: userTaskStep?.timestamp ?? Date.now(),
-      })
-      if (cacheable) flattenGroupCache.set(group.id, key, groupItems)
-      items.push(...groupItems)
-    }
-    flattenGroupCache.prune(seenGroupIds)
-
-    if (pendingConfirm.value) {
-      items.push({ id: '__confirm__', type: 'confirm', size: 280 })
-    }
-
-    if (pendingSecureInput.value) {
-      items.push({ id: '__secure_input__', type: 'waiting_input', size: 220 })
-    }
-
     const tab = currentTab.value
-    const companion = tab?.type === 'assistant' && tab.agentId === COMPANION_TAB_AGENT_ID
-    if (!companion) return items
-    return withChatTimeMarkers(items, agentState.value?.steps || [])
+    const isCompanion = tab?.type === 'assistant' && tab.agentId === COMPANION_TAB_AGENT_ID
+    return listCache.computeVirtualItems({
+      allSteps: agentState.value?.steps || [],
+      groupsResult: taskGroupsState.value,
+      debugMode: configStore.agentDebugMode,
+      foldProcessByUser: configStore.foldAgentProcess && approvalTarget.current.value !== 'strict',
+      isAgentRunning: isAgentRunning.value,
+      preparingText: t('ai.preparing'),
+      expandedFoldIds: expandedProcessFoldIds.value,
+      pendingConfirm: !!pendingConfirm.value,
+      pendingSecureInput: !!pendingSecureInput.value,
+      isCompanion,
+    })
   })
 
   // 运行 Agent 或发送补充消息
@@ -1513,13 +1605,17 @@ export function useAgentMode(
       workbenchContext?: WorkbenchContext
       enqueue?: boolean
       queuedPayload?: FollowUpQueueItem
+      /** 编辑历史消息并重新发送时的快照：不读写输入框，也不进排队队列 */
+      resendPayload?: ResendMessagePayload
       /** 目标已经挂好，这句只是上墙的那句话（带着 `/goal`）：照常开跑，不再当成新命令重设一遍 */
       goalArmed?: boolean
     }
   ) => {
     const queued = options?.queuedPayload
+    const resend = options?.resendPayload
+    const snapshotPayload = queued ?? resend
     const hasImageData = (
-      queued ? (queued.images?.length ?? 0) : (imageCallbacks?.getImages()?.length ?? 0)
+      snapshotPayload ? (snapshotPayload.images?.length ?? 0) : (imageCallbacks?.getImages()?.length ?? 0)
     ) > 0
     const message = overrideMessage ?? inputText.value
     const putBackQueued = () => {
@@ -1534,8 +1630,8 @@ export function useAgentMode(
       followUpQueue.value = withFailedAtHead(followUpQueue.value, queued, reason)
     }
     // attachments 含已落盘图片元信息，不只是文档
-    const hasAttachments = queued
-      ? ((queued.parsedDocs?.length ?? 0) > 0 || (queued.attachments?.length ?? 0) > 0)
+    const hasAttachments = snapshotPayload
+      ? (((queued?.parsedDocs?.length ?? 0) > 0) || ((snapshotPayload.attachments?.length ?? 0) > 0))
       : (
           (attachmentCallbacks?.getParsedDocs?.()?.length ?? 0) > 0 ||
           (attachmentCallbacks?.getAttachments()?.length ?? 0) > 0
@@ -1560,7 +1656,8 @@ export function useAgentMode(
     const agentKey = getAgentKey()
     // 联络常驻线：界面旗标可能落后于后端（IM 已开工、桌面 isRunning 还没置上）。
     // 这时再走「新开一轮」会撞上 already running，回车后字就没了。
-    const injectIntoCurrentRun = await checkInjectIntoCurrentRun()
+    // 编辑重发（resend）前已由 truncateBeforeStep 保证会话空闲，跳过异步检查以实现单帧原子替换、避免闪烁。
+    const injectIntoCurrentRun = resend ? false : await checkInjectIntoCurrentRun()
     const compactSlash = resolveExactSlash(message)
     if (injectIntoCurrentRun) {
       // 排队项是「上一轮结束后的下一轮」，不是插进当前这场。
@@ -1611,7 +1708,7 @@ export function useAgentMode(
         ]
         inputText.value = ''
         if (attachments.length > 0 || parsedDocs.length > 0) attachmentCallbacks?.clearAttachments()
-        if (images.length > 0) imageCallbacks?.clearImages()
+        if (images.length > 0 || attachments.some(a => a.imagePathOnly)) imageCallbacks?.clearImages()
         return
       }
 
@@ -1629,6 +1726,7 @@ export function useAgentMode(
       const parsedDocs = attachmentCallbacks?.getParsedDocs?.() || []
 
       // 输入框这边已经清掉了，先上墙，避免等 IPC / 步骤回调期间对话里什么都没有
+      onSupplementFlight?.(optimisticId)
       terminalStore.addAgentStep(tabId, {
         id: optimisticId,
         type: 'user_supplement',
@@ -1638,7 +1736,7 @@ export function useAgentMode(
         attachments: supplementAttachments.length > 0 ? supplementAttachments : undefined,
         timestamp: Date.now(),
       })
-      void scrollToBottom()
+      void revealSupplement(tabId, optimisticId)
 
       let documentContext = ''
       try {
@@ -1648,7 +1746,7 @@ export function useAgentMode(
       }
       // 这句话连同图和附件已经取走：送到了就在对话里，没送到就整份排到下一轮，输入框都不再留
       if (supplementAttachments.length > 0 || parsedDocs.length > 0) attachmentCallbacks?.clearAttachments()
-      if (images.length > 0) imageCallbacks?.clearImages()
+      if (images.length > 0 || supplementAttachments.some(a => a.imagePathOnly)) imageCallbacks?.clearImages()
 
       const said = await sayAsSupplement(tabId, {
         message,
@@ -1662,6 +1760,7 @@ export function useAgentMode(
 
       if (!said.delivered) {
         // 后台没收到：对话里不留一句 AI 没听见的话，连同图和附件还给输入框
+        onSupplementFlight?.(null)
         terminalStore.removeOptimisticAgentSteps(tabId, [optimisticId])
         handBackUndelivered(said.reason, {
           message,
@@ -1736,29 +1835,29 @@ export function useAgentMode(
       return
     }
 
-    if (!queued) {
+    if (!snapshotPayload) {
       inputText.value = ''
     }
 
-    // 同步收集附件/图片（不阻塞 UI）；排队项只认入队时的快照，绝不回读输入框
-    // ——否则排队期间用户新拖进来的图会被错挂到这条排队任务上
-    const images = queued ? (queued.images ?? []) : (imageCallbacks?.getImages() || [])
-    const previewImages = queued
-      ? (queued.previewImages ?? [])
+    // 同步收集附件/图片（不阻塞 UI）；排队项与编辑重发只认快照，绝不回读输入框
+    // ——否则排队/重发期间用户输入框里的草稿和图会被错挂到这条任务上
+    const images = snapshotPayload ? (snapshotPayload.images ?? []) : (imageCallbacks?.getImages() || [])
+    const previewImages = snapshotPayload
+      ? (snapshotPayload.previewImages ?? [])
       : (imageCallbacks?.getPreviewImages?.() || images)
-    const docPreviewImages = queued
-      ? (queued.docPreviewImages ?? [])
+    const docPreviewImages = snapshotPayload
+      ? (snapshotPayload.docPreviewImages ?? [])
       : (imageCallbacks?.getDocPreviewImages?.() || [])
     // 图片路径挂在待发预览上；必须先取附件再清预览，否则路径到不了模型
-    const attachments = queued ? (queued.attachments ?? []) : (attachmentCallbacks?.getAttachments() || [])
+    const attachments = snapshotPayload ? (snapshotPayload.attachments ?? []) : (attachmentCallbacks?.getAttachments() || [])
     // 没送达时要把输入框原样还回去：清掉之前先留一份待发图片和完整文档的快照
-    const pendingImagesSnapshot = queued
-      ? (queued.pendingImages ?? [])
+    const pendingImagesSnapshot = snapshotPayload
+      ? (queued?.pendingImages ?? previewImages)
       : (imageCallbacks?.getPendingImages?.() || [])
-    const parsedDocsSnapshot = queued
-      ? (queued.parsedDocs ?? [])
+    const parsedDocsSnapshot = snapshotPayload
+      ? (queued?.parsedDocs ?? [])
       : (attachmentCallbacks?.getParsedDocs?.() || [])
-    if (!queued && images.length > 0) {
+    if (!snapshotPayload && (images.length > 0 || attachments.some(a => a.imagePathOnly))) {
       imageCallbacks?.clearImages()
     }
     // getDocumentContext 依赖 uploadedDocs，须在其完成后再 clearAttachments
@@ -1776,13 +1875,20 @@ export function useAgentMode(
     // 立即进入运行态 + 乐观 user_task，用户消息与「正在准备...」零等待上墙
     // 上一轮的收尾若晚到，不能把这一轮的「正在跑」清掉，否则排队会以为又空了再开一条。
     const epoch = ++agentRunEpoch
-    terminalStore.clearAgentState(tabId, true)
+    if (resend?.truncatedSteps) {
+      terminalStore.replaceAgentSteps(tabId, resend.truncatedSteps, resend.sessionId)
+    } else {
+      activeTurnAnchorRatio = NEW_TURN_ANCHOR_RATIO
+      terminalStore.clearAgentState(tabId, true)
+    }
     const stableAgentKey = isAssistantMode
       ? currentTab.value?.agentId
       : tabId
     terminalStore.setAgentRunning(tabId, true, stableAgentKey, message)
     terminalStore.setPanelRunOpen(tabId, true)
     const optimisticUserStepId = `__optimistic_user_task_${startTime}`
+    // 先按住本轮回复，再写入提问。反过来的话「正在准备」会先占一行，历史抖 20 像素。
+    if (sendMotionPending?.()) onNewTurnHeld?.()
     terminalStore.addAgentStep(tabId, {
       id: optimisticUserStepId,
       type: 'user_task',
@@ -1792,7 +1898,19 @@ export function useAgentMode(
       attachments: attachments.length > 0 ? attachments : undefined,
       timestamp: startTime,
     })
-    void scrollNewTurnToTop(tabId)
+    if (resend?.keepInPlace) {
+      // 被编辑的消息已在视口中且 turnMinHeight 已提前撑住，原地保持滚动位置不跳动
+      guardAfterAutoScroll()
+      cancelFollowScrollAnimation()
+      const el = messagesRef.value
+      if (el) {
+        lastKnownScrollTop = el.scrollTop
+        lastKnownScrollHeight = el.scrollHeight
+      }
+      saveScrollTop()
+    } else {
+      void scrollNewTurnToTop(tabId)
+    }
 
     // 异步上下文在 UI 反馈之后并行获取，不阻塞首屏。
     // 放进同一段收尾里：这里失败也要把「正在跑」清掉，否则排队会一直等下去。
@@ -1816,12 +1934,12 @@ export function useAgentMode(
     try {
       const [hostId, documentContext] = await Promise.all([
         getHostIdByTabId(tabId),
-        queued
-          ? Promise.resolve(queued.documentContext || '')
+        snapshotPayload
+          ? Promise.resolve(snapshotPayload.documentContext || '')
           : getDocumentContext()
       ])
 
-      if (!queued && attachments.length > 0) {
+      if (!snapshotPayload && attachments.length > 0) {
         attachmentCallbacks?.clearAttachments()
       }
 
@@ -1912,6 +2030,216 @@ export function useAgentMode(
     if (epoch === agentRunEpoch) {
       await scrollToBottomIfNeeded()
     }
+  }
+
+  /** 为保留的本地文档/文件夹附件重新构建 documentContext 及嵌入图片（文件不存在时保留路径元信息） */
+  const buildResendDocumentAssets = async (attachments?: AttachmentInfo[]): Promise<{
+    documentContext: string
+    docPreviewImages: string[]
+    allDocImages: string[]
+  }> => {
+    if (!attachments?.length) {
+      return { documentContext: '', docPreviewImages: [], allDocImages: [] }
+    }
+    const targetFiles = attachments.filter(a => !!a.filePath && a.fileType !== 'image')
+    if (targetFiles.length === 0) {
+      return { documentContext: '', docPreviewImages: [], allDocImages: [] }
+    }
+    try {
+      const parsed: Array<{
+        filename: string
+        filePath?: string
+        fileType: string
+        content: string
+        fileSize: number
+        parseTime: number
+        pageCount?: number
+        totalPages?: number
+        images?: string[]
+        metadata?: Record<string, string>
+        error?: string
+      }> = []
+      for (const file of targetFiles) {
+        if (file.fileType === 'folder') {
+          parsed.push({
+            filename: file.filename,
+            filePath: file.filePath,
+            fileType: 'folder',
+            content: '',
+            fileSize: 0,
+            parseTime: 0,
+          })
+          continue
+        }
+        try {
+          const doc = await window.electronAPI.document.parse({
+            name: file.filename,
+            path: file.filePath!,
+            size: file.fileSize || 0,
+          })
+          if (doc) parsed.push(doc)
+        } catch (err) {
+          log.warn('重发消息时重新解析附件失败，降级为路径元信息:', file.filename, err)
+          parsed.push({
+            filename: file.filename,
+            filePath: file.filePath,
+            fileType: file.fileType || 'unknown',
+            content: '',
+            fileSize: file.fileSize || 0,
+            parseTime: 0,
+          })
+        }
+      }
+      if (parsed.length === 0) {
+        return { documentContext: '', docPreviewImages: [], allDocImages: [] }
+      }
+      const textContext = await window.electronAPI.document.formatAsContext(parsed)
+      const docPreviewImages: string[] = []
+      const allDocImages: string[] = []
+      const imageHints: string[] = []
+      for (const d of parsed) {
+        if (d.images && d.images.length > 0) {
+          allDocImages.push(...d.images)
+          if (d.fileType === 'pdf') {
+            docPreviewImages.push(...d.images)
+            const totalPages = d.totalPages || d.pageCount || 0
+            const pathHint = d.filePath ? `，路径: ${d.filePath}` : ''
+            const pageDesc = d.images.length >= totalPages
+              ? `全部 ${totalPages} 页已作为图片附上`
+              : `前 ${d.images.length} 页已作为图片附上（共 ${totalPages} 页）。如需查看更多页面，使用 pdf_view_page 工具`
+            imageHints.push(`[扫描版 PDF: ${d.filename}${pathHint}，${pageDesc}]`)
+          } else {
+            const pathHint = d.filePath ? `，路径: ${d.filePath}` : ''
+            imageHints.push(`[${d.filename}${pathHint}，文档正文中包含 ${d.images.length} 张图片已附上]`)
+          }
+        }
+      }
+      const documentContext = [textContext, imageHints.join('\n')].filter(Boolean).join('\n\n')
+      return { documentContext, docPreviewImages, allDocImages }
+    } catch (err) {
+      log.warn('构建重发文档上下文失败:', err)
+      return { documentContext: '', docPreviewImages: [], allDocImages: [] }
+    }
+  }
+
+  /**
+   * 编辑历史消息并重新发送：
+   * 1. 若会话运行中，后端先中止并等待收尾；
+   * 2. 原地截断该消息（user_task 或 user_supplement）及其之后的全部步骤与上下文；
+   * 3. 用编辑后的内容在同一会话中重新发送。
+   */
+  const editAndResendMessage = async (
+    stepId: string,
+    payload: {
+      message: string
+      images?: string[]
+      docPreviewImages?: string[]
+      attachments?: AttachmentInfo[]
+    }
+  ): Promise<boolean> => {
+    const tabId = currentTabId.value
+    const tab = currentTab.value
+    if (!tabId || !tab) return false
+
+    const trimmed = payload.message.trim()
+    const hasImages = (payload.images?.length ?? 0) > 0
+    const hasAttachments = (payload.attachments?.length ?? 0) > 0
+    if (!trimmed && !hasImages && !hasAttachments) return false
+
+    const agentKey = getAgentKey()
+    if (!agentKey) return false
+    if (!resolveSayTarget(tabId)?.hasWindowContext) return false
+
+    const surface: 'assistant' | 'terminal' = tab.type === 'assistant' ? 'assistant' : 'terminal'
+    tts.stop()
+
+    // 历史图片（含 sft-local://history-image/...）由主进程在 agent:say 中直接读盘转 dataURL，
+    // 渲染进程只需重新解析保留的本地文档/文件夹附件
+    const hasRetainedPdf = (payload.attachments ?? []).some(a => a.fileType === 'pdf')
+    const resolvedPreviewImages = (payload.images ?? []).filter(Boolean)
+    const fallbackDocPreviewImages = hasRetainedPdf ? (payload.docPreviewImages ?? []).filter(Boolean) : []
+    const docAssets = await buildResendDocumentAssets(payload.attachments)
+
+    const truncateRes = await window.electronAPI.agent.truncateBeforeStep({
+      agentKey,
+      stepId,
+      sessionId: agentState.value?.sessionId,
+      surface,
+    })
+
+    if (!truncateRes.success) {
+      toast.error(truncateRes.error || t('ai.editResend.failed'))
+      return false
+    }
+
+    // 尽量保留未截断前缀的原对象引用，避免未改动的历史步骤全量换引用触发重渲染
+    const prevSteps = agentState.value?.steps || []
+    let prefixMatches = prevSteps.length >= truncateRes.steps.length
+    if (prefixMatches) {
+      for (let i = 0; i < truncateRes.steps.length; i++) {
+        if (prevSteps[i].id !== truncateRes.steps[i].id) {
+          prefixMatches = false
+          break
+        }
+      }
+    }
+    const preservedSteps = prefixMatches
+      ? prevSteps.slice(0, truncateRes.steps.length)
+      : truncateRes.steps
+
+    // 在修改 steps 之前，根据被编辑消息当前的位置同步锁定 turnMinHeight，
+    // 防止截断瞬间 scrollHeight 骤降导致浏览器强行 clamp scrollTop（整屏闪跳）。
+    let keepInPlace = false
+    const el = messagesRef.value
+    const scroller = scrollerRef?.value
+    if (el && scroller) {
+      const targetItemIdx = flattenedItems.value.findIndex(item =>
+        (item.type === 'user_task' && item.group?.id === stepId)
+        || (item.type === 'step' && item.step?.id === stepId)
+      )
+      if (targetItemIdx >= 0) {
+        const style = getComputedStyle(el)
+        const paddingTop = parseFloat(style.paddingTop) || 0
+        const paddingBottom = parseFloat(style.paddingBottom) || 0
+        const itemOffset = scroller.getItemOffset(targetItemIdx)
+        const topInViewport = itemOffset + paddingTop - el.scrollTop
+        if (topInViewport >= 0 && topInViewport <= el.clientHeight - 160 && el.clientHeight > 0) {
+          keepInPlace = true
+          activeTurnAnchorRatio = Math.max(0, Math.min(0.8, topInViewport / el.clientHeight))
+        } else {
+          activeTurnAnchorRatio = NEW_TURN_ANCHOR_RATIO
+        }
+        turnMinHeight.value = turnMinHeightForAnchor(
+          itemOffset,
+          el.clientHeight,
+          paddingBottom,
+          activeTurnAnchorRatio,
+        )
+      }
+    }
+
+    const finalDocPreviewImages = docAssets.docPreviewImages.length > 0
+      ? docAssets.docPreviewImages
+      : fallbackDocPreviewImages
+    const finalAllDocImages = docAssets.allDocImages.length > 0
+      ? docAssets.allDocImages
+      : fallbackDocPreviewImages
+    const allImages = [...resolvedPreviewImages, ...finalAllDocImages]
+    const resendPayload: ResendMessagePayload = {
+      message: payload.message,
+      images: allImages.length > 0 ? allImages : undefined,
+      previewImages: resolvedPreviewImages.length > 0 ? resolvedPreviewImages : undefined,
+      docPreviewImages: finalDocPreviewImages.length > 0 ? finalDocPreviewImages : undefined,
+      attachments: payload.attachments?.length ? payload.attachments.map(a => ({ ...a })) : undefined,
+      documentContext: docAssets.documentContext || undefined,
+      truncatedSteps: preservedSteps,
+      sessionId: truncateRes.sessionId,
+      keepInPlace,
+    }
+
+    // 同步进入截断 + 新乐观 user_task 上墙，不阻塞关闭编辑态
+    void runAgent(payload.message, { resendPayload })
+    return true
   }
 
   const abortAgent = async () => {
@@ -2260,6 +2588,7 @@ export function useAgentMode(
         commandTimeout: commandTimeout.value * 1000,
       },
       profileId: activeProfileId.value || undefined,
+      thinkingMode: activeThinkingMode.value ?? null,
     })
   }
 
@@ -2569,6 +2898,21 @@ export function useAgentMode(
     const agentKey = confirm.ptyId ?? confirm.agentId ?? getAgentKey()
     if (!agentKey) return
 
+    const ownerTabId = terminalStore.findTabIdByPtyId(agentKey)
+      ?? terminalStore.findTabIdByAgentId(agentKey)
+      ?? currentTabId.value
+
+    // 先乐观清态，防止重负载或 IPC 延迟时卡片残留导致重复点击发出多条 stale confirm
+    if (ownerTabId) {
+      terminalStore.setAgentPendingConfirm(ownerTabId, undefined)
+    }
+    if (currentTabId.value && currentTabId.value !== ownerTabId) {
+      const curConfirm = terminalStore.getAgentState(currentTabId.value)?.pendingConfirm
+      if (curConfirm?.toolCallId === confirm.toolCallId) {
+        terminalStore.setAgentPendingConfirm(currentTabId.value, undefined)
+      }
+    }
+
     try {
       await window.electronAPI.agent.confirm({
         ptyId: agentKey,
@@ -2577,12 +2921,6 @@ export function useAgentMode(
         modifiedArgs: undefined,
         alwaysAllow: opts?.alwaysAllow,
       })
-      const ownerTabId = terminalStore.findTabIdByPtyId(agentKey)
-        ?? terminalStore.findTabIdByAgentId(agentKey)
-        ?? currentTabId.value
-      if (ownerTabId) {
-        terminalStore.setAgentPendingConfirm(ownerTabId, undefined)
-      }
     } catch (error) {
       log.error('确认工具调用失败:', error)
     }
@@ -2858,6 +3196,7 @@ export function useAgentMode(
       if (!isEventForThisTab(data.agentId, data.ptyId)) return
       if (data.notice.usedId) {
         activeProfileId.value = data.notice.usedId
+        activeThinkingMode.value = undefined
       }
       toast.warning(t('ai.modelFailover', { from: data.notice.fromName, name: data.notice.usedName }), 6000)
     })
@@ -3375,6 +3714,7 @@ export function useAgentMode(
     uninstallFollowResizeObserver()
     uninstallContainerWidthObserver()
     cancelPendingReveal()
+    cancelReadingHint()
     cleanupHistorySearchMatch?.()
     abortInFlightHistorySearch()
     cancelFollowUpDrain()
@@ -3412,6 +3752,8 @@ export function useAgentMode(
     effectiveExecutionMode,
     commandTimeout,
     activeProfileId,
+    activeThinkingMode,
+    selectModelWithThinking,
     collapsedTaskIds,
     agentState,
     isAgentRunning,
@@ -3427,6 +3769,7 @@ export function useAgentMode(
     isStepsCollapsed,
     toggleProcessFold,
     runAgent,
+    editAndResendMessage,
     compactContext,
     relayContext,
     handleGoalSlash,

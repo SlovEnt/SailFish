@@ -724,17 +724,36 @@ describe('Agent', () => {
           return Promise.resolve()
         }
       )
-      return { a, taskSupervisor }
+      return { a, taskSupervisor, aiService }
     }
 
     it('联络开的头：这一轮做完的事件带上归属；界面开的头没有', async () => {
       const { a, taskSupervisor } = withSupervisor()
+      const onComplete = vi.fn()
+      a.setCallbacks({ onComplete })
 
       await a.say('查一下', createMockContext(), { ledBy: 'companion' })
       expect(taskSupervisor.handleRunFinished.mock.calls[0][1]).toMatchObject({ status: 'success', ledBy: 'companion' })
+      expect(onComplete.mock.calls[0][3]).toMatchObject({ ledBy: 'companion' })
 
       await a.say('再看看', createMockContext())
       expect(taskSupervisor.handleRunFinished.mock.calls[1][1].ledBy).toBeUndefined()
+      expect(onComplete.mock.calls[1][3]?.ledBy).toBeUndefined()
+    })
+
+    it('联络开的头失败时：onError 回调也带上 ledBy', async () => {
+      const { a, aiService } = withSupervisor()
+      const onError = vi.fn()
+      a.setCallbacks({ onError })
+      aiService.chatWithToolsStream.mockImplementationOnce(
+        (_messages, _tools, _onChunk, _onToolCall, _onDone, onErrorCb) => {
+          onErrorCb('boom')
+          return Promise.resolve()
+        }
+      )
+
+      await expect(a.say('会炸的命令', createMockContext(), { ledBy: 'companion' })).rejects.toThrow('boom')
+      expect(onError.mock.calls[0][2]).toMatchObject({ ledBy: 'companion' })
     })
 
     it('补进正在跑的那一轮不改归属', async () => {
@@ -815,6 +834,94 @@ describe('Agent', () => {
       expect((a as unknown as { _deferredReceipts: unknown[] })._deferredReceipts).toEqual([
         { text: '回执一\n【不在场】', display: '甲做完了' },
       ])
+    })
+
+    it('回执轮写了最终正文且没调过 talk_to_user：收尾补 proactive_notice 并按上一次说话渠道回调 reply', async () => {
+      const { a } = withSupervisor()
+      const reply = vi.fn()
+      const steps: AgentStep[] = []
+      const onComplete = vi.fn()
+      const callbacks: AgentCallbacks = { onStep: (_id, step) => steps.push(step), onComplete }
+
+      // 模拟上一轮用户在微信跟联络说话
+      await a.run('在微信问一句', createMockContext({ terminalType: 'assistant', remoteChannel: 'wechat' }))
+      steps.length = 0
+      onComplete.mockReset()
+
+      a.deliverTaskReceipt(receipt, { callbacks, fallbackContext: createMockContext({ terminalType: 'assistant', remoteChannel: 'desktop' }), reply })
+      await vi.waitFor(() => expect(onComplete).toHaveBeenCalled())
+
+      const noticeIdx = steps.findIndex(s => s.type === 'proactive_notice')
+      const finalIdx = steps.findIndex(s => s.type === 'final_result')
+      expect(noticeIdx).toBeGreaterThan(-1)
+      expect(finalIdx).toBeGreaterThan(noticeIdx)
+      expect(steps[noticeIdx].content).toBe('收到')
+      expect(reply).toHaveBeenCalledTimes(1)
+      expect(reply).toHaveBeenCalledWith('收到', 'wechat')
+    })
+
+    it('回执轮已有 proactive_notice（已调过 talk_to_user）：不再重复补，也不调 reply', () => {
+      const { a } = withSupervisor()
+      const reply = vi.fn()
+      ;(a as unknown as { _receiptRunOptions: { fallbackContext: AgentContext; reply: typeof reply } })._receiptRunOptions = {
+        fallbackContext: createMockContext(),
+        reply,
+      }
+      a.injectCurrentRun({
+        id: 'run-r1',
+        isRunning: true,
+        internalNotice: true,
+        noticeKind: 'task_receipt',
+        steps: [{ id: 's1', type: 'proactive_notice', content: '已经说过啦', timestamp: 1 }],
+        pendingUserMessages: [],
+        messages: [],
+        taskMessageLog: [],
+        context: createMockContext({ remoteChannel: 'wechat' }),
+      })
+      const run = a.exposeCurrentRun()!
+
+      ;(a as unknown as { finalizeRun(r: unknown, res: string): void }).finalizeRun(run, '收尾总结')
+
+      expect(run.steps.filter(s => s.type === 'proactive_notice')).toHaveLength(1)
+      expect(reply).not.toHaveBeenCalled()
+    })
+
+    it('回执轮无正文 / 被中止 / 普通用户轮：都不补 proactive_notice，不调 reply', () => {
+      const { a } = withSupervisor()
+      const reply = vi.fn()
+      ;(a as unknown as { _receiptRunOptions: { fallbackContext: AgentContext; reply: typeof reply } })._receiptRunOptions = {
+        fallbackContext: createMockContext(),
+        reply,
+      }
+
+      // 1) 回执轮无正文
+      a.injectCurrentRun({
+        id: 'run-empty', isRunning: true, internalNotice: true, noticeKind: 'task_receipt',
+        steps: [], pendingUserMessages: [], messages: [], taskMessageLog: [], context: createMockContext(),
+      })
+      const emptyRun = a.exposeCurrentRun()!
+      ;(a as unknown as { finalizeRun(r: unknown, res: string): void }).finalizeRun(emptyRun, '   ')
+      expect(emptyRun.steps.some(s => s.type === 'proactive_notice')).toBe(false)
+
+      // 2) 回执轮被中止
+      a.injectCurrentRun({
+        id: 'run-abort', isRunning: true, aborted: true, internalNotice: true, noticeKind: 'task_receipt',
+        steps: [], pendingUserMessages: [], messages: [], taskMessageLog: [], context: createMockContext(),
+      })
+      const abortedRun = a.exposeCurrentRun()!
+      ;(a as unknown as { finalizeRun(r: unknown, res: string): void }).finalizeRun(abortedRun, '半截话')
+      expect(abortedRun.steps.some(s => s.type === 'proactive_notice')).toBe(false)
+
+      // 3) 普通用户轮
+      a.injectCurrentRun({
+        id: 'run-user', isRunning: true, internalNotice: false,
+        steps: [], pendingUserMessages: [], messages: [], taskMessageLog: [], context: createMockContext(),
+      })
+      const userRun = a.exposeCurrentRun()!
+      ;(a as unknown as { finalizeRun(r: unknown, res: string): void }).finalizeRun(userRun, '正常回复')
+      expect(userRun.steps.some(s => s.type === 'proactive_notice')).toBe(false)
+
+      expect(reply).not.toHaveBeenCalled()
     })
 
     it('查看步骤：会话里已收工的 + 正在跑这一轮已做过的；这一轮收工并进会话后不重复', () => {
@@ -1437,6 +1544,47 @@ describe('Agent', () => {
       const userMsg = run.messages.find((m: any) => m.role === 'user')
       expect(userMsg?._systemInjected).toBe(true)
     })
+
+    it('should prune older _systemInjected tool images to keep only the latest 3 while preserving user images', () => {
+      const run = makeRun()
+      // 用户自己发送的图片必须始终保留
+      run.messages.push({
+        role: 'user',
+        content: '帮我看一下这个界面',
+        images: ['data:image/png;base64,USER_IMG']
+      })
+
+      for (let i = 1; i <= 5; i++) {
+        run.messages.push({
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: `tc-${i}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }
+          ]
+        })
+        agent.testProcessToolResult(run, makeToolCall(`tc-${i}`, 'read_file'), {
+          success: true,
+          output: `shot-${i}`,
+          images: [`data:image/png;base64,SHOT_${i}`]
+        })
+        agent.testFlushPendingToolImages(run)
+      }
+
+      // 用户图片未被触碰
+      expect(run.messages[0].images).toEqual(['data:image/png;base64,USER_IMG'])
+
+      const injected = run.messages.filter((m: any) => m.role === 'user' && m._systemInjected)
+      expect(injected).toHaveLength(5)
+      // 前两张较早的工具截图已剥离
+      expect(injected[0].images).toBeUndefined()
+      expect(injected[0].content).toContain('[更早的工具截图已省略]')
+      expect(injected[1].images).toBeUndefined()
+      expect(injected[1].content).toContain('[更早的工具截图已省略]')
+      // 最近 3 张保留
+      expect(injected[2].images).toEqual(['data:image/png;base64,SHOT_3'])
+      expect(injected[3].images).toEqual(['data:image/png;base64,SHOT_4'])
+      expect(injected[4].images).toEqual(['data:image/png;base64,SHOT_5'])
+    })
   })
 
   describe('同一失败连着重复', () => {
@@ -1888,6 +2036,37 @@ describe('Agent run method', () => {
 
       expect(agent.exposeProfileId()).toBe('local-8081')
     })
+
+    it('watch follows the current default each run when none is passed', async () => {
+      completeImmediately()
+      const config = mockServices.configService as unknown as { getActiveAiProfile: ReturnType<typeof vi.fn> }
+      config.getActiveAiProfile.mockReturnValue('local-8081')
+      agent.setAgentId('__watch__:erp')
+      agent.updateConfig({ profileId: 'kimi' })
+
+      await agent.run('patrol', createMockContext())
+
+      expect(agent.exposeProfileId()).toBe('local-8081')
+      expect(mockAiService.chatWithToolsStream.mock.calls[0][6]).toBe('local-8081')
+
+      config.getActiveAiProfile.mockReturnValue('deepseek-v4-flash')
+      await agent.run('patrol again', createMockContext())
+
+      expect(agent.exposeProfileId()).toBe('deepseek-v4-flash')
+      expect(mockAiService.chatWithToolsStream.mock.calls[1][6]).toBe('deepseek-v4-flash')
+    })
+
+    it('watch keeps a model passed in for this run', async () => {
+      completeImmediately()
+      const config = mockServices.configService as unknown as { getActiveAiProfile: ReturnType<typeof vi.fn> }
+      config.getActiveAiProfile.mockReturnValue('local-8081')
+      agent.setAgentId('__watch__:erp')
+
+      await agent.run('patrol', createMockContext(), { profileId: 'kimi' })
+
+      expect(agent.exposeProfileId()).toBe('kimi')
+      expect(mockAiService.chatWithToolsStream.mock.calls[0][6]).toBe('kimi')
+    })
   })
 
   describe('task memory', () => {
@@ -2025,7 +2204,7 @@ describe('Agent run method', () => {
     })
 
     it('落过盘的步骤后来原地改了：收尾保存整份重写，没改过就照旧追加', async () => {
-      const saves: Array<{ options?: { forceRewrite?: boolean }; steps: any[] }> = []
+      const saves: Array<{ options?: { forceRewrite?: boolean; knownCounts?: { steps: number; messages: number } }; steps: any[] }> = []
       const mockHistoryService = {
         getAgentRecordById: vi.fn().mockReturnValue(undefined),
         getRecentAgentRecords: vi.fn().mockReturnValue([]),
@@ -2064,7 +2243,8 @@ describe('Agent run method', () => {
       editInPlace = false
       saves.length = 0
       await agentWithHistory.run('Again', createMockContext({ sessionId: 'session_rewrite' }))
-      expect(saves[saves.length - 1].options).toBeUndefined()
+      expect(saves[saves.length - 1].options?.forceRewrite).toBeUndefined()
+      expect(saves[saves.length - 1].options?.knownCounts).toBeDefined()
     })
 
     /**

@@ -33,6 +33,7 @@ import { COMPANION_AGENT_KEY, type ApprovalMode, type CommandChannelMode, type A
 import { getDefaultShell, getLocalOS } from '../../utils/platform'
 import { SailFish } from './sailfish'
 import { TaskSupervisor } from './task-supervisor'
+import { deliverProactiveMessage } from './proactive-deliver'
 import { ConversationStore, ConversationManager, Companion, Conversation } from '../conversation'
 import { CompanionSeedPicker, createThinkingFeed, type CompanionPickReply } from '../conversation/companion-seed'
 import { assessCommandRisk, analyzeCommand } from './risk-assessor'
@@ -634,6 +635,66 @@ export class AgentService {
   }
 
   /**
+   * 原地截断指定任务会话到某条用户消息（`user_task` 或 `user_supplement`）之前，
+   * 用于「编辑历史消息并重新发送」。
+   * 若会话正在运行，先中止并等待当前 run 彻底收尾再截断；
+   * 若 Agent 尚未装载该会话（刚从历史打开），先从磁盘恢复后截断。
+   */
+  async truncateBeforeStep(opts: {
+    agentKey: string
+    stepId: string
+    sessionId?: string
+    surface: 'assistant' | 'terminal'
+  }): Promise<{
+    success: true
+    sessionId: string
+    steps: import('@shared/types').AgentStep[]
+  } | {
+    success: false
+    error: string
+  }> {
+    if (opts.agentKey === COMPANION_AGENT_KEY) {
+      return { success: false, error: '联络会话不支持编辑历史消息' }
+    }
+
+    const agent = opts.surface === 'assistant'
+      ? this.createAssistantAgent(opts.agentKey)
+      : this.getOrCreateAgent(opts.agentKey)
+
+    if (agent.isRunning()) {
+      agent.abort()
+      await agent.waitForIdle(5000)
+      if (agent.isRunning()) {
+        return { success: false, error: '当前任务未能及时停止，请先手动停止后再编辑' }
+      }
+    }
+
+    if (!agent.hasConversation() && opts.sessionId && this.services.historyService) {
+      const record = this.services.historyService.getAgentRecordById(opts.sessionId)
+      if (record) {
+        const conv = Conversation.fromRecord(record)
+        conv.rebind(opts.agentKey)
+        agent.attachConversation(conv)
+      }
+    }
+
+    const res = agent.truncateBeforeStep(opts.stepId)
+    if (!res.ok) {
+      return { success: false, error: res.error }
+    }
+
+    log.info(
+      `Truncated conversation before step: agentKey=${opts.agentKey}, sessionId=${res.sessionId}, ` +
+      `stepId=${opts.stepId}, remainingSteps=${res.steps.length}`
+    )
+    return {
+      success: true,
+      sessionId: res.sessionId,
+      steps: res.steps
+    }
+  }
+
+  /**
    * 异质转化（companion → task）：从 companion 关系线抽取一段开新任务。
    *
    * 与 `forkTask` 的语义差异：
@@ -956,6 +1017,7 @@ export class AgentService {
       surface: 'assistant' | 'terminal'
       config?: Partial<AgentConfig>
       profileId?: string
+      thinkingMode?: import('@shared/types').ThinkingMode | null
       callbacks?: AgentCallbacks
       /** 联络经任务管理开的头。只在开新一轮时记下 */
       ledBy?: AssignedBy
@@ -963,6 +1025,7 @@ export class AgentService {
   ): Promise<{ outcome: 'supplemented' } | { outcome: 'ran'; result: string }> {
     const callbacks = opts.callbacks ?? this.uiCallbacksFor?.(agentKey)
     const ledBy = opts.ledBy ? { ledBy: opts.ledBy } : {}
+    const thinkingOpt = 'thinkingMode' in opts ? { thinkingMode: opts.thinkingMode } : {}
     if (opts.surface === 'assistant') {
       const agent = this.createAssistantAgent(agentKey)
       const ctx = agent.withKnownPane(context)
@@ -971,7 +1034,7 @@ export class AgentService {
         agent,
         message,
         { ...ctx, cwd: ctx.cwd || os.homedir() },
-        { config: opts.config, profileId: opts.profileId, callbacks, ...ledBy }
+        { config: opts.config, profileId: opts.profileId, ...thinkingOpt, callbacks, ...ledBy }
       )
     }
     const agent = this.getOrCreateAgent(agentKey)
@@ -979,6 +1042,7 @@ export class AgentService {
     return this.sayAndMaybeContinue(agentKey, agent, message, ctx, {
       config: opts.config,
       profileId: opts.profileId,
+      ...thinkingOpt,
       callbacks,
       cwdResolver: this.terminalCwdResolver(agentKey, ctx),
       ...ledBy,
@@ -1017,6 +1081,7 @@ export class AgentService {
    * 联络派出去的活回来了：把回执交给联络自己。
    * 另起一轮时过程推给宿主界面，不沿用上一轮留下的回调（可能是某个 IM 渠道的，会把过程直接发出去）；
    * 环境接着联络上一轮的（渠道、会话），从没跑过才用本机助手兜底。
+   * 回执轮若直接写了最终正文而没主动发话，收尾自动补对用户说的话并送回上一条线。
    */
   deliverCompanionReceipt(receipt: TaskReceiptText): void {
     const companion = this.createAssistantAgent(COMPANION_AGENT_KEY)
@@ -1028,6 +1093,15 @@ export class AgentService {
         terminalType: 'assistant',
         remoteChannel: 'desktop',
         cwd: os.homedir(),
+      },
+      reply: async (text, channel) => {
+        const imTarget = channel && channel !== 'desktop' && channel !== 'web'
+          ? { platform: channel }
+          : 'none'
+        await deliverProactiveMessage(text, {
+          fromCompanion: true,
+          imTarget,
+        })
       },
     })
   }
@@ -1201,7 +1275,7 @@ export class AgentService {
   /**
    * 更新配置
    */
-  updateConfig(ptyId: string, config: Partial<AgentConfig>): void {
+  updateConfig(ptyId: string, config: Partial<AgentConfig> & { profileId?: string; thinkingMode?: import('@shared/types').ThinkingMode | null }): void {
     const agent = this.getAgent(ptyId)
     agent?.updateConfig(config)
   }

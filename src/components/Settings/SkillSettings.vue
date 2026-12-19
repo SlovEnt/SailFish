@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RefreshCw, FolderOpen, Eye, X, Download, Trash2, ArrowUpCircle, Search, Star } from 'lucide-vue-next'
 import { showConfirm, showAlert } from '../../composables/useConfirm'
+import { confirmCuaRiskIfNeeded } from '../../composables/useCuaRiskConfirm'
 import { useBuiltinSkillText } from '../../composables/useBuiltinSkillText'
 import { sortSkillsByName } from '@sailfish/shared-types'
 import { skillTextMatchesQuery } from '../../utils/skill-text-match'
@@ -10,6 +11,10 @@ import { oemResolved } from '@shared/oem-resolve'
 
 const props = defineProps<{
   pendingInstallSkillId?: string
+}>()
+
+const emit = defineEmits<{
+  openTab: [tab: 'computerUse']
 }>()
 
 const { t, locale } = useI18n()
@@ -214,14 +219,25 @@ const loadBuiltinSkills = async () => {
   }
 }
 
-const toggleBuiltinSkill = async (skill: BuiltinSkill) => {
+const toggleBuiltinSkill = async (skill: BuiltinSkill, event?: Event) => {
+  const input = event?.target as HTMLInputElement | null
   const newEnabled = !skill.enabled
+  if (skill.id === 'computer-use' && newEnabled) {
+    const confirmed = await confirmCuaRiskIfNeeded(t)
+    if (!confirmed) {
+      if (input) input.checked = skill.enabled
+      return
+    }
+  }
   try {
     const success = await window.electronAPI.builtinSkill.toggle(skill.id, newEnabled)
     if (success) {
       skill.enabled = newEnabled
+    } else if (input) {
+      input.checked = skill.enabled
     }
   } catch (error) {
+    if (input) input.checked = skill.enabled
     console.error('Failed to toggle builtin skill:', error)
   }
 }
@@ -516,13 +532,22 @@ watch(() => props.pendingInstallSkillId, (newId) => {
               <input
                 type="checkbox"
                 :checked="skill.enabled"
-                @change="toggleBuiltinSkill(skill)"
+                @change="toggleBuiltinSkill(skill, $event)"
                 :title="t('skillSettings.toggleEnable')"
               />
             </div>
             <div class="skill-info">
               <div class="skill-name">{{ localizedBuiltinSkillName(skill) }}</div>
               <div class="skill-desc" v-if="skill.description" :title="localizedBuiltinSkillDesc(skill)">{{ localizedBuiltinSkillDesc(skill) }}</div>
+            </div>
+            <div v-if="skill.id === 'computer-use'" class="skill-actions">
+              <button
+                type="button"
+                class="btn btn-xs"
+                @click="emit('openTab', 'computerUse')"
+              >
+                {{ t('computerUse.goConfigure') }}
+              </button>
             </div>
           </div>
         </div>

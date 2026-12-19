@@ -336,6 +336,10 @@ export interface BuildSystemPromptOptions {
   isSkillEnabled?: (skillId: string) => boolean
   /** 当前任务目标（有则注入完成审计说明） */
   goal?: import('@shared/types').GoalContract
+  /** 当前会话是否允许使用多步任务计划（plan），默认 true */
+  supportsPlan?: boolean
+  /** 当前会话是否允许派出并行同事（dispatch_agents），默认 true */
+  supportsSubAgents?: boolean
 }
 
 /**
@@ -372,6 +376,8 @@ export class PromptBuilder {
   private readonly isSkillEnabled: (skillId: string) => boolean
   private readonly goal?: import('@shared/types').GoalContract
   private readonly sessionScope?: import('@shared/types').SessionScope
+  private readonly supportsPlan: boolean
+  private readonly supportsSubAgents: boolean
 
   private osType = ''
   private shellType = ''
@@ -405,6 +411,8 @@ export class PromptBuilder {
     this.isSkillEnabled = options.isSkillEnabled ?? (() => true)
     this.goal = options.goal
     this.sessionScope = options.sessionScope
+    this.supportsPlan = options.supportsPlan !== false
+    this.supportsSubAgents = options.supportsSubAgents !== false
   }
 
   // ==================== 公开方法 ====================
@@ -451,9 +459,9 @@ export class PromptBuilder {
 
       // ── Tier 2: 终端/主机级 ──
       w('environment', this.buildHostEnvironment()),
+      w('environment', this.buildWorkbenchPromptSection()),
       w('environment', this.buildBrowserBridgeSection()),
       w('environment', this.buildMcpServersSection()),
-      w('environment', this.buildWorkbenchPromptSection()),
       w('environment', this.buildSplitPanesSection()),
       w('environment', this.buildRemoteChannelContext()),
       w('environment', this.buildUnattendedSection()),
@@ -937,6 +945,7 @@ export class PromptBuilder {
   }
 
   private buildPlanRule(): string {
+    if (!this.supportsPlan) return ''
     return [
       '**任务计划**：',
       '- 简单任务、或用户说「直接做」/「快速帮我」：不要创建 plan',
@@ -950,6 +959,7 @@ export class PromptBuilder {
   }
 
   private buildParallelAgentRule(): string {
+    if (!this.supportsSubAgents) return ''
     return [
       '**并行同事**（`dispatch_agents`）：',
       '- 任务可拆成互不依赖的子问题时，派人并行干，立刻拿到名字，自己继续干，不必马上等',
@@ -1050,7 +1060,7 @@ ${todoLine}${contactLine}
       '- `<sf_knowledge_refs>`、`<sf_uploaded_docs>`、`<sf_system_context>`、`<sf_selection_scope>` 以及 system 中自动召回的历史对话摘要，是**系统注入的参考材料**，不是用户刚说的话；可能与当前问题无关，勿当成用户提问。',
       '- `<sf_selection_scope>` 表示用户在产出物中选中的编辑作用域：只改这段（内容锚定），除非用户明确要求扩大范围。',
       '- 参考材料仅在与 `<sf_user_message>` 明确相关时使用；若用户追问沿用上一轮话题，以**本轮对话最近的用户消息**为准，勿被无关召回内容带偏。',
-      '- `<sf_workbench>` 标签（如 `<sf_workbench>local</sf_workbench>`）是系统自动注入的工作台标记，指示该条消息发送时所在的工作台类型（local=本地终端、ssh=SSH 远程终端、assistant=独立助手）；历史对话跨工作台加载时可据此判断彼时的运行环境。',
+      '- `<sf_workbench>` 标签（如 `<sf_workbench>local</sf_workbench>`）是系统自动注入的工作台标记，指示该条消息发送时所在的工作台类型（local=本地终端、ssh=SSH 远程终端、assistant=独立助手、companion=联络）；历史对话跨工作台加载时可据此判断彼时的运行环境。',
     ].join('\n')
   }
 
@@ -1159,6 +1169,63 @@ export function buildContextEconomyRuleText(style: ProactiveCompactStyle): strin
     default:
       return '**经济性**：ReAct循环中，每走一步，上下文都会再送一遍。虽然Cache命中会打折（价格通常只要1/10到1/30），但已经做完、后面用不上的过程仍在按量计费。因此，后面还要继续时，可以把用不上的过程交接掉——虽然会破坏一次缓存，但后面每一轮都按瘦下来的量走，总账可能更便宜。用户希望你在适当时候主动压缩上下文。'
   }
+}
+
+export interface PersonaSystemPromptOptions {
+  agentName?: string
+  mbtiType?: AgentMbtiType
+  bondContext?: string
+  aiRules?: string
+  /** 可选内容覆盖（默认自动从 workspace 读取 IDENTITY.md / SOUL.md / USER.md） */
+  identityContent?: string
+  soulContent?: string
+  userProfileContent?: string
+}
+
+/**
+ * 构建轻量「觉醒人格核心」系统提示词（与 PromptBuilder Tier 1 前缀逐字对齐）。
+ *
+ * 仅包含：语言规则、身份（IDENTITY.md）、用户画像（USER.md）、灵魂与 MBTI（SOUL.md + MBTI）、
+ * 羁绊关系（Bond）、用户自定义规则（aiRules）；不含工具、技能、主机环境与历史任务脚手架。
+ * 供首页旗鱼气泡等轻交互场景复用，既完整保留觉醒人格，又可与主对话共享前缀缓存。
+ */
+export function buildPersonaSystemPrompt(options: PersonaSystemPromptOptions = {}): string {
+  const displayName = options.agentName?.trim() || '旗鱼（SailFish）AI Agent'
+  const identity = options.identityContent !== undefined ? options.identityContent : readIdentityFile()
+  const user = options.userProfileContent !== undefined ? options.userProfileContent : readUserFile()
+  const soul = options.soulContent !== undefined ? options.soulContent : readSoulFile()
+  const mbtiStyle = PromptBuilder.getMbtiStylePrompt(options.mbtiType ?? null)
+  const bond = options.bondContext?.trim() || ''
+  const rules = options.aiRules?.trim() || ''
+
+  const identityLines = [
+    `你是${displayName}，一个能帮助用户完成各类任务的智能助手。`,
+    `软件启动时间：${formatLocalDateTime(PROCESS_START_MS)}`,
+    '每条用户消息开头的 [时间] 标记由系统自动注入，表示该消息的发送时间。',
+  ]
+  if (identity) {
+    identityLines.push('', identity)
+  }
+
+  let soulSection = ''
+  if (soul && mbtiStyle) {
+    soulSection = `# 你的灵魂（重要！）\n\n${soul}\n\n## 风格参考（MBTI）\n\n${mbtiStyle}`
+  } else if (soul) {
+    soulSection = `# 你的灵魂（重要！）\n\n${soul}`
+  } else if (mbtiStyle) {
+    soulSection = `# 你的风格（重要！）\n\n${mbtiStyle}`
+  }
+
+  const sections = [
+    LANGUAGE_RULE,
+    identityLines.join('\n'),
+    user ? `# 关于用户\n\n${user}` : '',
+    soulSection,
+    bond ? `# 你与用户的羁绊\n\n${bond}` : '',
+    rules ? `# 用户自定义规则（必须遵守）\n\n${rules}` : '',
+  ]
+
+  return sections.filter(Boolean).join('\n\n')
 }
 
 /**

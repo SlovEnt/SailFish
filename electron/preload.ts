@@ -910,6 +910,29 @@ const electronAPI = {
       }
     },
 
+    discoveryPack: {
+      start: (input: { hosts: import('./services/discovery-pack/discovery-types').DiscoveryHostRef[] }) =>
+        ipcRenderer.invoke('discoveryPack:start', input),
+      get: (runId: string) => ipcRenderer.invoke('discoveryPack:get', runId),
+      list: () => ipcRenderer.invoke('discoveryPack:list'),
+      report: (
+        runId: string,
+        kind: import('./services/discovery-pack/discovery-types').AssessmentKind
+      ) => ipcRenderer.invoke('discoveryPack:report', runId, kind),
+      exportReport: (input: {
+        runId: string
+        kind: import('./services/discovery-pack/discovery-types').AssessmentKind
+        format: 'md' | 'docx'
+      }) => ipcRenderer.invoke('discoveryPack:exportReport', input),
+      onProgress: (
+        callback: (event: import('./services/discovery-pack/discovery-types').DiscoveryProgress) => void
+      ) => {
+        const handler = (_event: unknown, data: unknown) => callback(data as never)
+        ipcRenderer.on('discoveryPack:progress', handler)
+        return () => ipcRenderer.removeListener('discoveryPack:progress', handler)
+      }
+    },
+
     // 会话分组
     getSessionGroups: () => ipcRenderer.invoke('config:getSessionGroups') as Promise<SessionGroup[]>,
     setSessionGroups: (groups: SessionGroup[]) =>

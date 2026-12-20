@@ -10,12 +10,10 @@
  * 本桩按可编程行为表立即返回合成数据，供引擎与进度视图联调。替换点：服务层构造
  * 引擎时把 StubExecutor 换成真实实现即可，引擎与 UI 不动。
  *
- * 真实实现应落在新类
- * SshInspectionExecutor：按条目 hosts 与 scriptRef，经仓库既有 SSH 服务
- * （electron/services/ssh.service.ts 的 SshService，现行 execCommand 为私有，
- * 接入时需为其加一个公开的只读采集入口）或包内脚本通道执行采集命令，
- * 把逐台输出整形成 CollectResult.data 的逐台字段表；命令准入与只读强制
- * （授权拦截本体）属下一棒，本接口不预设任何命令过滤。
+ * 真实实现是 SshInspectionExecutor（ssh-inspection-executor.ts）：按条目
+ * hosts 与 scriptRef，经 SshService.execOnHost / execRemote 做非交互采集，
+ * 把逐台输出整形成 CollectResult.data。命令准入由 GuardedExecutor 在
+ * collect 之前完成，本接口不自己过滤命令。
  */
 import type { InspectionItem } from './inspection-items'
 import type { GuardRequest } from './inspection-guard'

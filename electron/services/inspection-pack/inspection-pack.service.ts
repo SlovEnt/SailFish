@@ -72,9 +72,11 @@ import {
   type InspectionRunEvent,
   type ResumeRunResult
 } from './inspection-engine'
-import { StubExecutor, type StubBehavior } from './inspection-executor'
+import { StubExecutor, type StubBehavior, type InspectionExecutor } from './inspection-executor'
 import { GuardedExecutor } from './inspection-guarded-executor'
 import type { GuardContext } from './inspection-guard'
+import { SshInspectionExecutor, type InspectionHostExec } from './ssh-inspection-executor'
+import type { AlertTransport, InspectionAlertChannelConfig } from './inspection-alert-transport'
 import { parseAuditLog, type CommandAuditRecord } from './inspection-audit'
 import {
   buildDailyDigestAlert,
@@ -87,6 +89,20 @@ import {
   type StoredRunResult
 } from './inspection-report'
 import { AlertDispatcher, type DeliverAllOutcome } from './inspection-alert'
+import type { SshControlledExecResult } from '../ssh-remote-exec'
+
+const disconnectedHostExec: InspectionHostExec = {
+  async execOnHost(host: string): Promise<SshControlledExecResult> {
+    return {
+      status: 'not-connected',
+      stdout: '',
+      stderr: '',
+      exitCode: null,
+      durationMs: 0,
+      error: `主机 ${host} 没有已连接的 SSH 会话`
+    }
+  }
+}
 
 /** loadPackageItems 的返回：条目 + 解析问题 + 各套餐条数 + 当前时点推荐套餐。 */
 export interface PackageItemsResult {
@@ -125,10 +141,25 @@ export interface InspectionPackServiceOptions {
   /** 通知投递开关：缺省开。关时只落结构化结果与报告，不投 alert。 */
   notificationsEnabled?: boolean
   /**
-   * 桩执行器行为表（联调/单测注入点）：按条目 id 编程采集结果（含可编程
-   * 异常制造红项）。真实 SSH 执行器就位后此项随内层执行器替换一并退场。
+   * 桩执行器行为表（联调/单测注入点）：按条目 id 编程采集结果。
+   * 传入本字段，或 useStubExecutor: true 时，内层仍用 StubExecutor。
+   * 两者都不传时，生产默认用真实 SSH 执行器。
    */
   stubBehaviors?: Record<string, StubBehavior>
+  /** 显式留在桩执行器（真实包联调、既有单测）。 */
+  useStubExecutor?: boolean
+  /**
+   * 已连接主机上的非交互执行口。生产环境注入 SshService.execOnHost。
+   * 不传时 SSH 执行器对每台主机返回未连接，巡检项落待授权，不挂死。
+   */
+  sshRunner?: InspectionHostExec
+  /** 单条远程命令超时（毫秒），交给 SSH 执行器。 */
+  sshCommandTimeoutMs?: number
+  /**
+   * 真实告警通道。不传则只落本地 outbox。通道开关在 alerts/channel.json，
+   * 默认 local，即使注入了也不外发，直到设置页改成 im / webhook。
+   */
+  alertTransport?: AlertTransport
 }
 
 let proposalSeq = 0
@@ -195,14 +226,16 @@ export class InspectionPackService {
    * runId 分桶（真实 SSH 执行器接入时一并处理）。
    */
   private guardPackageContext: Partial<GuardContext> = {}
+  /** 当前轮次的包目录，供 SSH 执行器读取包内脚本正文。 */
+  private packageScriptDir: string | null = null
+  /** 终态落盘（含真实通道）完成后，报告和待发队列才稳定可读。 */
+  private finalizeChain: Promise<void> = Promise.resolve()
 
   /**
-   * 执行引擎装配点：【守卫 + 桩执行器】——引擎与执行器之间接
-   * GuardedExecutor（授权棒）：每条项采集前先过命令守卫并落审计，
-   * block → 未巡·守卫拦截、needs-human → 未巡·待授权、admit 才交执行器。
-   * 包内 scripts 本体待小旗收编，内层仍是 StubExecutor 联调；真实 SSH
-   * 执行器就位后只换 GuardedExecutor 的内层构造入参（见
-   * inspection-executor.ts 的接点说明），守卫/审计/服务与 IPC 不动。
+   * 执行引擎装配点：守卫包住内层执行器。每条项采集前先过命令守卫并落审计，
+   * block → 未巡·守卫拦截、needs-human → 未巡·待授权、admit 才采集。
+   * 生产默认内层是 SshInspectionExecutor；单测和联调用 useStubExecutor
+   * 或 stubBehaviors 留在 StubExecutor。
    */
   private readonly runEngine: InspectionEngine
 
@@ -217,8 +250,16 @@ export class InspectionPackService {
   constructor(options: InspectionPackServiceOptions) {
     this.packagesRoot = options.packagesRoot
     this.sourceRoot = options.sourceRoot
+    const useStub = options.useStubExecutor === true || options.stubBehaviors !== undefined
+    const inner: InspectionExecutor = useStub
+      ? new StubExecutor({ behaviors: options.stubBehaviors ?? {} })
+      : new SshInspectionExecutor({
+          runner: options.sshRunner ?? disconnectedHostExec,
+          readScript: name => this.readPackageScriptSync(name),
+          commandTimeoutMs: options.sshCommandTimeoutMs
+        })
     this.runEngine = new InspectionEngine(
-      new GuardedExecutor(new StubExecutor({ behaviors: options.stubBehaviors ?? {} }), {
+      new GuardedExecutor(inner, {
         contextFor: () => this.guardPackageContext,
         audit: record => {
           this.appendAuditRecord(record)
@@ -228,20 +269,31 @@ export class InspectionPackService {
     this.notificationsEnabled = options.notificationsEnabled ?? true
     this.alertDispatcher = new AlertDispatcher({
       outboxDir: options.alertDir ?? path.join(this.packagesRoot, 'alerts', 'outbox'),
-      stateDir: path.join(this.packagesRoot, 'alerts')
+      stateDir: path.join(this.packagesRoot, 'alerts'),
+      transport: options.alertTransport
     })
     // 终态处理挂点：每轮（含补巡并回后的再次终态）run-finished 即落结构化
-    // 结果、比对遗留、生成报告、投递 alert。同步落盘（与审计同口径）保证
-    // 「轮次结束即可查报告」；处理失败不反噬引擎（引擎 emit 已隔离订阅异常，
-    // 这里再吞一层并留 finalized 缺失显形）。
+    // 结果、比对遗留、生成报告、投递 alert。真实通道是异步的，排进
+    // finalizeChain，getRunReport / 待发队列会等它写完再读。
     this.runEngine.onEvent(event => {
       if (event.type !== 'run-finished') return
-      try {
-        this.finalizeRun(event.run)
-      } catch {
-        // 落盘/报告/投递任一失败不改变轮次结论；getRunReport 时会显形缺失。
-      }
+      const run = event.run
+      this.finalizeChain = this.finalizeChain
+        .then(() => this.finalizeRun(run))
+        .then(() => undefined)
+        .catch(() => undefined)
     })
+  }
+
+  private readPackageScriptSync(scriptName: string): string | null {
+    if (!this.packageScriptDir) return null
+    const base = path.basename(scriptName)
+    if (!base || base !== scriptName || base === '.' || base === '..') return null
+    try {
+      return readFileSync(path.join(this.packageScriptDir, 'scripts', base), 'utf8')
+    } catch {
+      return null
+    }
   }
 
   /** 注册目录根（接线层展示/排障用）。 */
@@ -533,10 +585,11 @@ export class InspectionPackService {
   private async refreshGuardContext(packageName: string): Promise<void> {
     const manifest = await this.loadPackage(packageName)
     const next: Partial<GuardContext> = { packageName }
+    const pkgDir = path.join(this.packagesRoot, manifest.path ?? packageName)
+    this.packageScriptDir = pkgDir
     if (manifest.scripts) {
       next.packageScripts = { ...manifest.scripts }
       const actual: Record<string, string> = {}
-      const pkgDir = path.join(this.packagesRoot, manifest.path ?? `${packageName}/`)
       for (const scriptName of Object.keys(manifest.scripts)) {
         try {
           const content = await readFile(path.join(pkgDir, 'scripts', scriptName))
@@ -650,6 +703,7 @@ export class InspectionPackService {
 
   /** 按包列出已落盘的历史轮次（新→旧），供报告中心与遗留比对消费。 */
   async listStoredRunResults(packageName: string): Promise<StoredRunResult[]> {
+    await this.finalizeChain
     const dir = path.join(this.packagesRoot, 'runs', packageName)
     if (!existsSync(dir)) return []
     const results: StoredRunResult[] = []
@@ -663,6 +717,7 @@ export class InspectionPackService {
 
   /** 按包+运行号读一轮结构化结果；不存在返回 null（不抛，历史查询口径）。 */
   async getStoredRunResult(packageName: string, runId: string): Promise<StoredRunResult | null> {
+    await this.finalizeChain
     return this.readStoredResult(packageName, runId)
   }
 
@@ -688,7 +743,7 @@ export class InspectionPackService {
    * （报告里明示待补发数，故报告在投递之后写）。同步 IO：与审计落盘同
    * 口径，保证 run-finished 事件返回时报告已可查。
    */
-  finalizeRun(run: InspectionRun): FinalizedRun {
+  async finalizeRun(run: InspectionRun): Promise<FinalizedRun> {
     const result = toStoredRunResult(run, this.versionSyncByRun.get(run.id) ?? null, Date.now())
     const resultFile = this.storedResultPath(run.packageName, run.id)
     mkdirSync(path.dirname(resultFile), { recursive: true })
@@ -701,7 +756,7 @@ export class InspectionPackService {
     let notify: DeliverAllOutcome | null = null
     if (this.notificationsEnabled) {
       const alerts = buildRunAlerts(result, previous, reportPath, Date.now())
-      notify = this.alertDispatcher.deliverAll(alerts)
+      notify = await this.alertDispatcher.deliverAll(alerts)
     }
 
     const markdown = generateReportMarkdown({
@@ -711,7 +766,8 @@ export class InspectionPackService {
       reportPath,
       notifications: {
         delivered: notify?.delivered ?? 0,
-        pending: notify?.pendingTotal ?? this.alertDispatcher.pendingCount()
+        pending: notify?.pendingTotal ?? this.alertDispatcher.pendingCount(),
+        yellowBatched: notify?.batched ?? 0
       }
     })
     mkdirSync(path.dirname(reportPath), { recursive: true })
@@ -727,6 +783,7 @@ export class InspectionPackService {
    * 按运行号在 reports/ 各包目录下找文件；都没有抛 run-report-not-found。
    */
   async getRunReport(runId: string): Promise<{ reportPath: string; markdown: string }> {
+    await this.finalizeChain
     const known = this.finalizedByRun.get(runId)
     if (known && existsSync(known.reportPath))
       return { reportPath: known.reportPath, markdown: readFileSync(known.reportPath, 'utf8') }
@@ -740,15 +797,77 @@ export class InspectionPackService {
     throw new InspectionPackError('run-report-not-found', `巡检报告不存在（轮次未终态或未落盘）：${runId}`)
   }
 
-  /** 待发队列现状（落盘可查）：条数 + 逐条 alert 与失败原因。 */
-  listPendingAlerts(): { count: number; queue: ReturnType<AlertDispatcher['listQueue']> } {
+  /** 待发队列 + 黄项攒批（落盘可查）。 */
+  async listPendingAlerts(): Promise<{
+    count: number
+    queue: ReturnType<AlertDispatcher['listQueue']>
+    yellowBatch: { count: number; alerts: InspectionAlert[] }
+  }> {
+    await this.finalizeChain
     const queue = this.alertDispatcher.listQueue()
-    return { count: queue.length, queue }
+    const alerts = this.alertDispatcher.listYellowBatch()
+    return { count: queue.length, queue, yellowBatch: { count: alerts.length, alerts } }
   }
 
-  /** 手动补发待发队列（自动补发挂点在每轮投递前，见 deliverAll）。 */
-  retryPendingAlerts(): { flushed: number; remaining: number } {
-    return this.alertDispatcher.flushQueue()
+  /**
+   * 手动补发：先重试待发队列（outbox 写失败与通道失败），再把攒批黄项推出去。
+   */
+  async retryPendingAlerts(): Promise<{ flushed: number; remaining: number }> {
+    await this.finalizeChain
+    const queued = await this.alertDispatcher.flushQueue()
+    const yellow = await this.alertDispatcher.flushYellowBatch()
+    return {
+      flushed: queued.flushed + yellow.flushed,
+      remaining: queued.remaining + yellow.remaining
+    }
+  }
+
+  getAlertChannel(): InspectionAlertChannelConfig {
+    return this.alertDispatcher.getChannel()
+  }
+
+  setAlertChannel(config: InspectionAlertChannelConfig): InspectionAlertChannelConfig {
+    try {
+      return this.alertDispatcher.setChannel(config)
+    } catch (err) {
+      throw new InspectionPackError(
+        'alert-channel-invalid',
+        err instanceof Error ? err.message : String(err)
+      )
+    }
+  }
+
+  /**
+   * 发一条测试通知，不进待发队列、不占去重。只验证当前通道配置能不能发出去。
+   */
+  async testAlertChannel(): Promise<{ ok: boolean; detail: string }> {
+    const channel = this.alertDispatcher.getChannel()
+    if (channel.mode === 'local') {
+      return { ok: false, detail: '当前只落本地 outbox。要测试推送，先把通道改成 IM 或 Webhook。' }
+    }
+    const alert: InspectionAlert = {
+      id: `alert-test-${Date.now()}`,
+      kind: 'daily',
+      level: 'info',
+      system: '巡检通道测试',
+      packageVersion: '-',
+      runId: 'channel-test',
+      createdAt: Date.now(),
+      title: '巡检告警通道测试',
+      channels: channel.mode === 'im' ? ['wecom'] : ['pushplus'],
+      items: [],
+      reportPath: ''
+    }
+    try {
+      const outcome = await this.alertDispatcher.deliver(alert)
+      if (outcome.queued || outcome.error) {
+        return { ok: false, detail: outcome.error ?? '测试消息没有发出' }
+      }
+      if (outcome.delivered) return { ok: true, detail: '测试消息已按当前通道发出' }
+      return { ok: false, detail: '测试消息未发出' }
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) }
+    }
   }
 
   /**
@@ -764,6 +883,7 @@ export class InspectionPackService {
     const dayStart = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime()
     const dayEnd = dayStart + 24 * 60 * 60 * 1000
     const runsRoot = path.join(this.packagesRoot, 'runs')
+    if (this.notificationsEnabled) await this.alertDispatcher.flushYellowBatch()
     if (!existsSync(runsRoot)) return null
     const todays: StoredRunResult[] = []
     for (const pkg of readdirSync(runsRoot)) {
@@ -773,7 +893,7 @@ export class InspectionPackService {
     }
     if (todays.length === 0) return null
     const alert = buildDailyDigestAlert(todays, dateLabel, Date.now())
-    if (this.notificationsEnabled) this.alertDispatcher.deliver(alert)
+    if (this.notificationsEnabled) await this.alertDispatcher.deliver(alert)
     return alert
   }
 
@@ -858,6 +978,7 @@ export class InspectionPackService {
     markedBy: string
     reason: string
   }): Promise<PackageChangeProposal> {
+    await this.finalizeChain
     if (!input.markedBy?.trim() || !input.reason?.trim())
       throw new InspectionPackError('proposal-invalid', '标记误报必须带标记人与原因')
     const stored = this.readStoredResult(input.packageName, input.runId)

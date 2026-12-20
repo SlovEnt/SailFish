@@ -616,6 +616,32 @@ interface Window {
         | { success: true; data: { reportPath: string; markdown: string } }
         | { success: false; code: string; error: string }
       >
+      exportReportFile: (
+        runId: string
+      ) => Promise<
+        | { success: true; data: { canceled: true } | { canceled: false; filePath: string } }
+        | { success: false; code: string; error: string }
+      >
+      getAlertChannel: () => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-alert-transport').InspectionAlertChannelConfig
+          }
+        | { success: false; code: string; error: string }
+      >
+      setAlertChannel: (
+        config: import('../electron/services/inspection-pack/inspection-alert-transport').InspectionAlertChannelConfig
+      ) => Promise<
+        | {
+            success: true
+            data: import('../electron/services/inspection-pack/inspection-alert-transport').InspectionAlertChannelConfig
+          }
+        | { success: false; code: string; error: string }
+      >
+      testAlertChannel: () => Promise<
+        | { success: true; data: { ok: boolean; detail: string } }
+        | { success: false; code: string; error: string }
+      >
       listPendingAlerts: () => Promise<
         | {
             success: true
@@ -625,7 +651,12 @@ interface Window {
                 alert: import('../electron/services/inspection-pack/inspection-report').InspectionAlert
                 queuedAt: number
                 lastError: string
+                stage?: 'outbox' | 'transport'
               }>
+              yellowBatch: {
+                count: number
+                alerts: import('../electron/services/inspection-pack/inspection-report').InspectionAlert[]
+              }
             }
           }
         | { success: false; code: string; error: string }

@@ -486,7 +486,7 @@ auditLogRef: string
 /** 本报告落盘路径（报告头自引用，归档后可回溯）。 */
 reportPath: string
 /** 通知状态：已投递 alert 数与待补发数（设计 11.3：发不出要在报告明示）。 */
-notifications: { delivered: number; pending: number}
+notifications: { delivered: number; pending: number; yellowBatched?: number }
 }
 
 function itemLine(item: StoredItemResult): string {
@@ -568,6 +568,8 @@ lines.push('')
 if (input.notifications.pending > 0)
 lines.push(`**通知待补发：${input.notifications.pending} 条**（投递失败已入待发队列，下一轮或下次投递时补发）`)
 else lines.push(`通知：本轮已投递 ${input.notifications.delivered} 条，无待补发。`)
+if ((input.notifications.yellowBatched ?? 0) > 0)
+lines.push(`黄项已攒批 ${input.notifications.yellowBatched} 条，尚未推送（可在巡检页一键发出，或随日报一起发）。`)
 lines.push('')
 
 // ---- 未巡逐条（不许只给汇总数字） ----

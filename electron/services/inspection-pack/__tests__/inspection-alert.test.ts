@@ -54,7 +54,7 @@ reportPath: '/tmp/report.md'
 describe('AlertDispatcher 投递与留痕', () => {
 it('投递成功：alert 文件落投递目录、delivered.jsonl 留痕、去重状态登记', async () => {
 const d = new AlertDispatcher({ outboxDir: outbox, stateDir})
-const outcome = d.deliver(redAlert('a1'))
+const outcome = await d.deliver(redAlert('a1'))
 expect(outcome.delivered).toBe(true)
 const files = await readFile(path.join(stateDir, 'delivered.jsonl'), 'utf8')
 expect(files).toContain('"alertId":"a1"')
@@ -69,10 +69,10 @@ expect(content.items[0].conclusion).toContain('定性'.slice(0, 0) || '新发异
 expect(content.reportPath).toBe('/tmp/report.md')
 })
 
-it('持续异常不重复投递：同指纹同定性第二次被去重跳过', () => {
+it('持续异常不重复投递：同指纹同定性第二次被去重跳过', async () => {
 const d = new AlertDispatcher({ outboxDir: outbox, stateDir})
-expect(d.deliver(redAlert('a1')).delivered).toBe(true)
-const second = d.deliver(redAlert('a2'))
+expect((await d.deliver(redAlert('a1'))).delivered).toBe(true)
+const second = await d.deliver(redAlert('a2'))
 expect(second.skippedDuplicate).toBe(true)
 expect(second.delivered).toBe(false)
 })
@@ -81,7 +81,7 @@ it('发送失败入队 → 队列可查 → 通道恢复后补发成功出队', 
 // 投递目录被普通文件占用 → mkdir/write 必失败
 await writeFile(outbox, 'occupied')
 const d = new AlertDispatcher({ outboxDir: outbox, stateDir})
-const outcome = d.deliver(redAlert('a1'))
+const outcome = await d.deliver(redAlert('a1'))
 expect(outcome.delivered).toBe(false)
 expect(outcome.queued).toBe(true)
 expect(d.pendingCount()).toBe(1)
@@ -89,7 +89,7 @@ expect(d.listQueue()[0].alert.id).toBe('a1')
 expect(d.listQueue()[0].lastError).toBeTruthy()
 
 await rm(outbox)
-const flushed = d.flushQueue()
+const flushed = await d.flushQueue()
 expect(flushed).toEqual({ flushed: 1, remaining: 0})
 expect(d.pendingCount()).toBe(0)
 expect(existsSync(outbox)).toBe(true)
@@ -98,9 +98,9 @@ expect(existsSync(outbox)).toBe(true)
 it('deliverAll 先补发队列再投新批', async () => {
 await writeFile(outbox, 'occupied')
 const d = new AlertDispatcher({ outboxDir: outbox, stateDir})
-d.deliver(redAlert('old'))
+await d.deliver(redAlert('old'))
 await rm(outbox)
-const outcome = d.deliverAll([redAlert('new', 'DB-03')])
+const outcome = await d.deliverAll([redAlert('new', 'DB-03')])
 expect(outcome.flushedFromQueue).toBe(1)
 expect(outcome.delivered).toBe(1)
 expect(outcome.pendingTotal).toBe(0)
@@ -153,7 +153,7 @@ summary: { total: 2, planned: 2, passed: 1, abnormal: 1, notInspected: 0, pendin
 describe('服务层终态处理（落盘/报告/投递/日报）', () => {
 it('finalizeRun：结构化结果落盘可回读、历史按包可列、报告落盘可打开、红 alert 已投递', async () => {
 const svc = new InspectionPackService({ packagesRoot: root})
-const finalized = svc.finalizeRun(fixtureRun('run-svc-1'))
+const finalized = await svc.finalizeRun(fixtureRun('run-svc-1'))
 expect(existsSync(path.join(root, 'runs', '金证做市商系统', 'run-svc-1.json'))).toBe(true)
 expect(finalized.notify?.delivered).toBe(1)
 
@@ -168,7 +168,7 @@ expect(report.markdown).toContain('DB-02')
 expect(report.reportPath).toContain(path.join('reports', '金证做市商系统'))
 
 // 第二轮同项仍异常 → 遗留：报告标注持续异常，且不重复投递即时 alert
-const second = svc.finalizeRun(fixtureRun('run-svc-2'))
+const second = await svc.finalizeRun(fixtureRun('run-svc-2'))
 expect(second.comparison.persistent.map(e => e.itemId)).toEqual(['DB-02'])
 expect(second.notify?.delivered).toBe(0)
 const report2 = await svc.getRunReport('run-svc-2')
@@ -179,22 +179,22 @@ it('投递失败：alert 入队且报告明示「N 条通知待补发」；恢�
 const blockedOutbox = path.join(root, 'blocked-outbox')
 await writeFile(blockedOutbox, 'occupied')
 const svc = new InspectionPackService({ packagesRoot: root, alertDir: blockedOutbox})
-const finalized = svc.finalizeRun(fixtureRun('run-svc-fail'))
+const finalized = await svc.finalizeRun(fixtureRun('run-svc-fail'))
 expect(finalized.notify?.pendingTotal).toBe(1)
-expect(svc.listPendingAlerts().count).toBe(1)
+expect((await svc.listPendingAlerts()).count).toBe(1)
 const report = await svc.getRunReport('run-svc-fail')
 expect(report.markdown).toContain('通知待补发：1 条')
 
 await rm(blockedOutbox)
 await mkdir(blockedOutbox, { recursive: true})
-expect(svc.retryPendingAlerts()).toEqual({ flushed: 1, remaining: 0})
-expect(svc.listPendingAlerts().count).toBe(0)
+expect(await svc.retryPendingAlerts()).toEqual({ flushed: 1, remaining: 0})
+expect((await svc.listPendingAlerts()).count).toBe(0)
 })
 
 it('日报：当日轮次汇总投递一条；无轮次返回 null', async () => {
 const svc = new InspectionPackService({ packagesRoot: root})
 expect(await svc.dispatchDailyDigest()).toBeNull()
-svc.finalizeRun(fixtureRun('run-svc-daily'))
+await svc.finalizeRun(fixtureRun('run-svc-daily'))
 const digest = await svc.dispatchDailyDigest()
 expect(digest?.kind).toBe('daily')
 expect(digest?.title).toContain('1 轮')

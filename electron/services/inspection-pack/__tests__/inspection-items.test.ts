@@ -2,7 +2,7 @@
  * 巡检项级解析测试：合成样本验校验口径；做市商真实包（仓库外 web-audit 样例目录）
  * 验实测计数——文件不在时跳过真实包用例（CI 无样例），本机联调必须跑到。
  */
-import { describe, it, expect } from 'vitest'
+import { beforeAll, describe, it, expect } from 'vitest'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import {
@@ -148,9 +148,16 @@ describe('套餐选择与时点推荐', () => {
 })
 
 describe.skipIf(!hasRealPack)('做市商真实包 · items.yaml 实测计数', () => {
-  const itemsText = readFileSync(path.join(REAL_PACK_DIR, 'items.yaml'), 'utf8')
-  const mdText = readFileSync(path.join(REAL_PACK_DIR, '01-巡检项.md'), 'utf8')
-  const { items, issues } = parsePackageItems(itemsText, mdText)
+  // 读文件放在 beforeAll：样例目录不在时套件被跳过，收集阶段不能先去打开文件。
+  let items: ReturnType<typeof parsePackageItems>['items'] = []
+  let issues: ReturnType<typeof parsePackageItems>['issues'] = []
+  beforeAll(() => {
+    const itemsText = readFileSync(path.join(REAL_PACK_DIR, 'items.yaml'), 'utf8')
+    const mdText = readFileSync(path.join(REAL_PACK_DIR, '01-巡检项.md'), 'utf8')
+    const parsed = parsePackageItems(itemsText, mdText)
+    items = parsed.items
+    issues = parsed.issues
+  })
 
   it('解析出 72 条、零结构化问题', () => {
     expect(issues).toEqual([])

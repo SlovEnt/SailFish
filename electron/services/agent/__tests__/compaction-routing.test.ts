@@ -6,7 +6,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import type { AiProfile } from '@shared/types'
-import { resolveCompactionProfileId } from '../compaction-routing'
+import { compactionRequestIncludesTools, resolveCompactionProfileId } from '../compaction-routing'
 
 const main = { id: 'main', contextLength: 1_000_000 } as AiProfile
 const fast = { id: 'fast', contextLength: 128_000 } as AiProfile
@@ -28,5 +28,15 @@ describe('resolveCompactionProfileId', () => {
 
   it('没有任何 profile → 跟随会话模型', () => {
     expect(resolveCompactionProfileId({ configuredId: 'fast', profiles: [] })).toBeUndefined()
+  })
+})
+
+describe('compactionRequestIncludesTools', () => {
+  it('打到独立压缩模型时不带工具清单', () => {
+    expect(compactionRequestIncludesTools('fast')).toBe(false)
+  })
+
+  it('跟随会话模型、或回退之后，带上工具清单以保住前缀缓存', () => {
+    expect(compactionRequestIncludesTools(undefined)).toBe(true)
   })
 })

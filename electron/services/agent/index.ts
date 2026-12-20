@@ -29,7 +29,7 @@ import type {
   TaskReceiptText,
   TerminalType,
 } from './types'
-import { COMPANION_AGENT_KEY, type ApprovalMode, type CommandChannelMode, type AssignedBy, type VisibleConversationSkill, type GoalContract as GoalSnapshot } from '@shared/types'
+import { COMPANION_AGENT_KEY, type ApprovalMode, type CommandChannelMode, type AssignedBy, type PinnedFact, type VisibleConversationSkill, type GoalContract as GoalSnapshot } from '@shared/types'
 import { getDefaultShell, getLocalOS } from '../../utils/platform'
 import { SailFish } from './sailfish'
 import { TaskSupervisor } from './task-supervisor'
@@ -1176,6 +1176,55 @@ export class AgentService {
       hint: params.hint,
       callbacks: params.callbacks
     })
+  }
+
+  /** 会话栏：看这场对话钉着的事实。没有这场会话时给空清单，不新建。 */
+  listPinnedFacts(params: {
+    agentKey: string
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+  }): PinnedFact[] {
+    const agent = this.getOrCreateAgent(params.agentKey)
+    return agent.listSessionPinnedFacts(params)
+  }
+
+  pinFact(params: {
+    agentKey: string
+    text: string
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+  }): ReturnType<SailFish['pinSessionFact']> {
+    const agent = this.getOrCreateAgent(params.agentKey)
+    return agent.pinSessionFact(params.text, params)
+  }
+
+  revisePinnedFact(params: {
+    agentKey: string
+    id: string
+    text: string
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+  }): ReturnType<SailFish['reviseSessionPinnedFact']> {
+    const agent = this.getOrCreateAgent(params.agentKey)
+    return agent.reviseSessionPinnedFact(params.id, params.text, params)
+  }
+
+  unpinFact(params: {
+    agentKey: string
+    id: string
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+  }): ReturnType<SailFish['unpinSessionFact']> {
+    const agent = this.getOrCreateAgent(params.agentKey)
+    return agent.unpinSessionFact(params.id, params)
   }
     
   /**

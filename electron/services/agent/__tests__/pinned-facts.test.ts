@@ -9,6 +9,7 @@ import {
   MAX_PINNED_FACTS,
   MAX_PINNED_TOKENS,
   pinFact,
+  revisePinnedFact,
   unpinFact,
   sanitizePinnedFacts,
   pinnedFactsTokens,
@@ -191,6 +192,33 @@ describe('钉死区 — 取消与恢复', () => {
     // 来源非法的整条丢弃——出处不明的事实不许被悄悄改挂到 model 名下
     expect(clean).toEqual([{ id: 'pin-1', text: '好事实', source: 'user', pinnedAt: 5 }])
     expect(sanitizePinnedFacts(undefined)).toEqual([])
+  })
+
+  it('改一句：编号、来源、钉入时间不动；正文换成新的', () => {
+    const pinned = pinFact([], '上线日 2026-12-19', 'user', 5)
+    if (!pinned.ok) throw new Error('setup failed')
+    const revised = revisePinnedFact(pinned.facts, pinned.fact.id, '  上线日改到 2026-12-20  ')
+    expect(revised.ok).toBe(true)
+    if (!revised.ok) return
+    expect(revised.fact).toEqual({
+      id: pinned.fact.id,
+      text: '上线日改到 2026-12-20',
+      source: 'user',
+      pinnedAt: 5,
+    })
+  })
+
+  it('改一句：空的、找不到的、和另一条重复的、单条超预算的，都不改原清单', () => {
+    const pinned = pinFact([], '保留原文', 'user', 1)
+    if (!pinned.ok) throw new Error('setup failed')
+    const other = pinFact(pinned.facts, '另一条', 'model', 2)
+    if (!other.ok) throw new Error('setup failed')
+    expect(revisePinnedFact(other.facts, other.fact.id, '   ').ok).toBe(false)
+    expect(revisePinnedFact(other.facts, 'pin-missing', '新的').reason).toBe('not_found')
+    expect(revisePinnedFact(other.facts, other.fact.id, '保留原文').reason).toBe('duplicate')
+    const tooLong = revisePinnedFact(other.facts, pinned.fact.id, 'x'.repeat(20_000))
+    expect(tooLong.reason).toBe('too_large')
+    expect(tooLong.facts.map(f => f.text)).toEqual(['保留原文', '另一条'])
   })
 
   it('渲染：空区不占位；非空逐条逐字列出', () => {

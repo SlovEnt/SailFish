@@ -7,7 +7,7 @@ import type { KnowledgeSettings } from './knowledge/types'
 import { DEFAULT_KNOWLEDGE_SETTINGS } from './knowledge/types'
 import { DEFAULT_CONTEXT_KNOWLEDGE_MAX_CHARS } from './knowledge/context-knowledge-budget'
 import type { CueSoundSettings, TtsSettings, UiThemeMode, UiThemeName, WebSearchSettings } from '@shared/types'
-import { COMMAND_RISK_POLICY_ALLOWED_LEVELS, DEFAULT_COMMAND_RISK_POLICY, DEFAULT_CUE_SOUND_SETTINGS, DEFAULT_PROACTIVE_COMPACT, DEFAULT_TTS_SETTINGS, DEFAULT_UI_THEME, DEFAULT_UI_THEME_MODE, DEFAULT_WEB_SEARCH_SETTINGS, normalizeProactiveCompact } from '@shared/types'
+import { COMMAND_RISK_POLICY_ALLOWED_LEVELS, DEFAULT_COMMAND_RISK_POLICY, DEFAULT_CUE_SOUND_SETTINGS, DEFAULT_PROACTIVE_COMPACT, DEFAULT_TTS_SETTINGS, DEFAULT_UI_THEME, DEFAULT_UI_THEME_MODE, DEFAULT_WEB_SEARCH_SETTINGS, effectiveCompactionFlag, normalizeProactiveCompact } from '@shared/types'
 import type { OemCatalogModel, OemModelNotice, OemModelSyncState } from '@shared/oem-model-catalog'
 import type { AiEndpointSyncBook } from '@shared/ai-endpoint'
 import { createLogger, type LogLevel } from '../utils/logger'
@@ -269,6 +269,11 @@ interface StoreSchema {
   autoVisionModel: boolean  // 自动使用视觉模型：遇到图片时自动切换到关联的视觉模型
   autoFailoverModel: boolean  // 自动切换可用模型：当前模型重试仍失败时从列表第一个开始换（只改这场对话）
   compactionProfileId: string  // 压缩/交接小结专用模型 profile id：空 = 跟随会话模型；指向不存在的配置时同样跟随
+  /**
+   * 压缩预设。空 = 还没选过，各项开关自己说了算（缺省为开，即激进瘦身）。
+   * cache-friendly / aggressive 盖过单项；custom 才逐项读。
+   */
+  compactionPreset: '' | 'cache-friendly' | 'aggressive' | 'custom'
   subAgentProfileId: string  // 成员（子智能体）默认模型 profile id：空 = 跟随派出者的模型；指向不存在的配置时同样跟随；派出时给成员单独写 profile_id 的以那份为准
   subAgentMaxConcurrent: number  // 同一份花名册里同时在跑的成员上限（只管开工，不管请求缓冲）：默认 4；0 = 不封顶；专家团不走这个上限
   toolOutputAging: boolean  // 工具输出提前老化：发请求前把较旧的大块工具输出换成指针+摘录（只动副本，历史不改）；默认开
@@ -429,6 +434,7 @@ const defaultConfig: StoreSchema = {
   autoVisionModel: true,
   autoFailoverModel: true,
   compactionProfileId: '',
+  compactionPreset: '',
   subAgentProfileId: '',
   subAgentMaxConcurrent: 4,
   toolOutputAging: true,
@@ -1298,14 +1304,14 @@ export class ConfigService {
     return this.store.get('autoApprovalReview') === true
   }
 
-  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  /** 预设档优先；没选过预设时，只有明确关掉才算关（旧数据缺字段仍当开） */
   isToolOutputAgingEnabled(): boolean {
-    return this.store.get('toolOutputAging') !== false
+    return effectiveCompactionFlag(this.store.get('compactionPreset'), 'toolOutputAging', this.store.get('toolOutputAging'))
   }
 
-  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  /** 预设档优先；没选过预设时，只有明确关掉才算关（旧数据缺字段仍当开） */
   isBackgroundCompactionEnabled(): boolean {
-    return this.store.get('backgroundCompaction') !== false
+    return effectiveCompactionFlag(this.store.get('compactionPreset'), 'backgroundCompaction', this.store.get('backgroundCompaction'))
   }
 
   /** 看门狗静默阈值：存的值是 ≥60 秒的有限数才用，否则回默认 15 分钟 */
@@ -1314,24 +1320,24 @@ export class ConfigService {
     return typeof raw === 'number' && Number.isFinite(raw) && raw >= 60_000 ? raw : 900_000
   }
 
-  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  /** 预设档优先；没选过预设时，只有明确关掉才算关（旧数据缺字段仍当开） */
   isCompactionChunkingEnabled(): boolean {
-    return this.store.get('compactionChunking') !== false
+    return effectiveCompactionFlag(this.store.get('compactionPreset'), 'compactionChunking', this.store.get('compactionChunking'))
   }
 
-  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  /** 预设档优先；没选过预设时，只有明确关掉才算关（旧数据缺字段仍当开） */
   isCompactionStructuredSummaryEnabled(): boolean {
-    return this.store.get('compactionStructuredSummary') !== false
+    return effectiveCompactionFlag(this.store.get('compactionPreset'), 'compactionStructuredSummary', this.store.get('compactionStructuredSummary'))
   }
 
-  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  /** 预设档优先；没选过预设时，只有明确关掉才算关（旧数据缺字段仍当开） */
   isCompactionVerifySummaryEnabled(): boolean {
-    return this.store.get('compactionVerifySummary') !== false
+    return effectiveCompactionFlag(this.store.get('compactionPreset'), 'compactionVerifySummary', this.store.get('compactionVerifySummary'))
   }
 
-  /** 只有明确关掉才算关：旧数据缺字段、类型不对都当开（默认开） */
+  /** 预设档优先；没选过预设时，只有明确关掉才算关（旧数据缺字段仍当开） */
   isCompactionRollingSummaryEnabled(): boolean {
-    return this.store.get('compactionRollingSummary') !== false
+    return effectiveCompactionFlag(this.store.get('compactionPreset'), 'compactionRollingSummary', this.store.get('compactionRollingSummary'))
   }
 
   /**

@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useConfigStore } from '../../stores/config'
 import { SUPPORTED_LOCALES, type LocaleType } from '../../i18n'
-import { stepUiZoomFactor, UI_ZOOM_DEFAULT, UI_ZOOM_MAX, UI_ZOOM_MIN, uiZoomFactorToPercent, type ProactiveCompactStyle } from '@shared/types'
+import { shouldExpandCompactionSwitches, stepUiZoomFactor, UI_ZOOM_DEFAULT, UI_ZOOM_MAX, UI_ZOOM_MIN, uiZoomFactorToPercent, type CompactionSwitchKey, type ProactiveCompactStyle } from '@shared/types'
 import {
   SettingsPage,
   SettingsGroup,
@@ -88,6 +88,27 @@ const onAutoDownloadChange = async (v: boolean) => {
 const onInstallOnQuitChange = async (v: boolean) => {
   installUpdateOnQuit.value = v
   await window.electronAPI.config.set('installUpdateOnQuit', v)
+}
+
+const compactionSwitchExpanded = ref<boolean | null>(null)
+const showCompactionSwitches = computed(() =>
+  shouldExpandCompactionSwitches(configStore.compactionPreset, compactionSwitchExpanded.value)
+)
+const compactionPresetOptions = computed(() => [
+  { value: 'cache-friendly', label: t('general.compactionPresetCache'), title: t('general.compactionPresetCacheHint') },
+  { value: 'aggressive', label: t('general.compactionPresetAggressive'), title: t('general.compactionPresetAggressiveHint') },
+])
+const compactionSwitchRows: { key: CompactionSwitchKey; label: string; desc: string }[] = [
+  { key: 'toolOutputAging', label: 'general.compactionSwitchToolOutputAging', desc: 'general.compactionSwitchToolOutputAgingDesc' },
+  { key: 'backgroundCompaction', label: 'general.compactionSwitchBackground', desc: 'general.compactionSwitchBackgroundDesc' },
+  { key: 'compactionChunking', label: 'general.compactionSwitchChunking', desc: 'general.compactionSwitchChunkingDesc' },
+  { key: 'compactionStructuredSummary', label: 'general.compactionSwitchStructured', desc: 'general.compactionSwitchStructuredDesc' },
+  { key: 'compactionVerifySummary', label: 'general.compactionSwitchVerify', desc: 'general.compactionSwitchVerifyDesc' },
+  { key: 'compactionRollingSummary', label: 'general.compactionSwitchRolling', desc: 'general.compactionSwitchRollingDesc' },
+]
+const onCompactionPresetChange = (value: string) => {
+  if (value !== 'cache-friendly' && value !== 'aggressive') return
+  void configStore.setCompactionPreset(value)
 }
 
 const proactiveCompactOptions = computed(() => [
@@ -220,11 +241,74 @@ const onProactiveCompactChange = (value: string) => {
           @update:model-value="onProactiveCompactChange"
         />
       </SettingRow>
+
+      <SettingRow
+        :label="t('general.compactionPreset')"
+        :desc="t('general.compactionPresetDesc')"
+      >
+        <SettingSegmented
+          :model-value="configStore.compactionPreset"
+          :options="compactionPresetOptions"
+          @update:model-value="onCompactionPresetChange"
+        />
+      </SettingRow>
+      <p v-if="configStore.compactionPreset === 'custom'" class="compaction-custom-note">
+        {{ t('general.compactionPresetCustom') }}
+      </p>
+      <SettingRow :label="t('general.compactionSwitches')">
+        <button
+          type="button"
+          class="compaction-expand"
+          :aria-expanded="showCompactionSwitches"
+          @click="compactionSwitchExpanded = !showCompactionSwitches"
+        >
+          {{ showCompactionSwitches ? t('general.compactionSwitchesHide') : t('general.compactionSwitchesShow') }}
+        </button>
+      </SettingRow>
+      <template v-if="showCompactionSwitches">
+        <SettingRow
+          v-for="row in compactionSwitchRows"
+          :key="row.key"
+          clickable
+          :label="t(row.label)"
+          :desc="t(row.desc)"
+        >
+          <SettingToggle
+            :model-value="configStore.compactionFlags[row.key]"
+            @update:model-value="enabled => configStore.setCompactionSwitch(row.key, enabled)"
+          />
+        </SettingRow>
+      </template>
     </SettingsGroup>
   </SettingsPage>
 </template>
 
 <style scoped>
+.compaction-custom-note {
+  margin: 0;
+  padding: 0 var(--sp-4) var(--sp-2);
+  font-size: var(--fs-desc);
+  color: var(--text-secondary);
+}
+
+.compaction-expand {
+  padding: var(--sp-1) var(--sp-3);
+  font-family: inherit;
+  font-size: var(--fs-desc);
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.compaction-expand:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
 .ui-zoom-stepper {
   display: flex;
   width: fit-content;

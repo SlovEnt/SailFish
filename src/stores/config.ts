@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
-import { effectiveJumpHost, jumpHostFromGroup, type AiEndpoint, type AiEndpointModel, type AiModelType, type AiProfile, type ApiFormat, type CalendarProvider, type ExecutionMode, type JumpHostConfig, type ProactiveCompactStyle, type SessionSortBy, type SshEncoding, type SystemColorScheme, type UiThemeMode } from '@shared/types'
-import { clampUiZoomFactor, DEFAULT_CUE_SOUND_SETTINGS, DEFAULT_PROACTIVE_COMPACT, DEFAULT_UI_THEME, DEFAULT_UI_THEME_MODE, normalizeCueSoundSettings, normalizeProactiveCompact, resolveEffectiveUiTheme, UI_ZOOM_DEFAULT } from '@shared/types'
+import { effectiveJumpHost, jumpHostFromGroup, type AiEndpoint, type AiEndpointModel, type AiModelType, type AiProfile, type ApiFormat, type CalendarProvider, type CompactionFlags, type CompactionPreset, type CompactionSwitchKey, type ExecutionMode, type JumpHostConfig, type ProactiveCompactStyle, type SessionSortBy, type SshEncoding, type SystemColorScheme, type UiThemeMode } from '@shared/types'
+import { clampUiZoomFactor, COMPACTION_SWITCH_KEYS, DEFAULT_CUE_SOUND_SETTINGS, DEFAULT_PROACTIVE_COMPACT, DEFAULT_UI_THEME, DEFAULT_UI_THEME_MODE, flagsForCompactionPreset, normalizeCueSoundSettings, normalizeProactiveCompact, resolveCompactionSettings, resolveEffectiveUiTheme, UI_ZOOM_DEFAULT, withCompactionSwitch } from '@shared/types'
 import { applyAiEndpoint, normalizeAiEndpointSyncBook, removeAiEndpoint, sanitizeAiEndpoints, type AiEndpointSyncBook } from '@shared/ai-endpoint'
 import { setLocale, type LocaleType } from '../i18n'
 import { uiThemes, type UiThemeName } from '../themes/ui-themes'
@@ -432,6 +432,16 @@ export const useConfigStore = defineStore('config', () => {
   const autoFailoverModel = ref<boolean>(true)
   // 压缩/交接小结专用模型：空 = 跟随会话模型；指向已删配置时主进程侧同样按跟随处理
   const compactionProfileId = ref<string>('')
+  /** 压缩预设。没选过时按各项开关现算，缺省全开就是激进瘦身 */
+  const compactionPreset = ref<CompactionPreset>('aggressive')
+  const compactionFlags = ref<CompactionFlags>({
+    toolOutputAging: true,
+    backgroundCompaction: true,
+    compactionChunking: true,
+    compactionStructuredSummary: true,
+    compactionVerifySummary: true,
+    compactionRollingSummary: true,
+  })
   const proactiveCompact = ref<ProactiveCompactStyle>(DEFAULT_PROACTIVE_COMPACT)
   /** 替我审批：默认关；只有明确打开才算开 */
   const autoApprovalReview = ref<boolean>(false)
@@ -602,6 +612,7 @@ export const useConfigStore = defineStore('config', () => {
       showSessionTokenUsage.value = savedShowSessionTokenUsage === true
       uiZoomFactor.value = clampUiZoomFactor(savedUiZoomFactor ?? UI_ZOOM_DEFAULT)
       proactiveCompact.value = normalizeProactiveCompact(savedProactiveCompact)
+      await loadCompactionControls()
       autoApprovalReview.value = savedAutoApprovalReview === true
       executionMode.value =
         savedExecutionMode === 'strict' || savedExecutionMode === 'free' ? savedExecutionMode : 'relaxed'
@@ -958,6 +969,72 @@ export const useConfigStore = defineStore('config', () => {
   async function setAutoFailoverModel(enabled: boolean): Promise<void> {
     autoFailoverModel.value = enabled
     await window.electronAPI.config.set('autoFailoverModel', enabled)
+  }
+
+  function applyCompactionView(view: { preset: CompactionPreset; flags: CompactionFlags }): void {
+    compactionPreset.value = view.preset
+    compactionFlags.value = view.flags
+  }
+
+  async function loadCompactionControls(): Promise<void> {
+    const [
+      preset,
+      toolOutputAging,
+      backgroundCompaction,
+      compactionChunking,
+      compactionStructuredSummary,
+      compactionVerifySummary,
+      compactionRollingSummary,
+    ] = await Promise.all([
+      window.electronAPI.config.get('compactionPreset'),
+      window.electronAPI.config.get('toolOutputAging'),
+      window.electronAPI.config.get('backgroundCompaction'),
+      window.electronAPI.config.get('compactionChunking'),
+      window.electronAPI.config.get('compactionStructuredSummary'),
+      window.electronAPI.config.get('compactionVerifySummary'),
+      window.electronAPI.config.get('compactionRollingSummary'),
+    ])
+    applyCompactionView(resolveCompactionSettings({
+      preset,
+      flags: {
+        toolOutputAging,
+        backgroundCompaction,
+        compactionChunking,
+        compactionStructuredSummary,
+        compactionVerifySummary,
+        compactionRollingSummary,
+      }
+    }))
+  }
+
+  async function persistCompactionFlags(flags: CompactionFlags): Promise<void> {
+    await Promise.all(COMPACTION_SWITCH_KEYS.map(key => window.electronAPI.config.set(key, flags[key])))
+  }
+
+  async function setCompactionPreset(preset: 'cache-friendly' | 'aggressive'): Promise<void> {
+    const flags = flagsForCompactionPreset(preset)
+    const previous = { preset: compactionPreset.value, flags: { ...compactionFlags.value } }
+    applyCompactionView({ preset, flags })
+    try {
+      await window.electronAPI.config.set('compactionPreset', preset)
+      await persistCompactionFlags(flags)
+    } catch (e) {
+      applyCompactionView(previous)
+      throw e
+    }
+  }
+
+  async function setCompactionSwitch(key: CompactionSwitchKey, enabled: boolean): Promise<void> {
+    const next = withCompactionSwitch(compactionFlags.value, key, enabled)
+    const previous = { preset: compactionPreset.value, flags: { ...compactionFlags.value } }
+    applyCompactionView(next)
+    try {
+      await window.electronAPI.config.set('compactionPreset', 'custom')
+      await window.electronAPI.config.set(key, enabled)
+    } catch (e) {
+      applyCompactionView(previous)
+      throw e
+    }
   }
 
   async function setCompactionProfileId(profileId: string): Promise<void> {
@@ -1429,6 +1506,10 @@ export const useConfigStore = defineStore('config', () => {
     autoVisionModel,
     autoFailoverModel,
     compactionProfileId,
+    compactionPreset,
+    compactionFlags,
+    setCompactionPreset,
+    setCompactionSwitch,
     proactiveCompact,
     setProactiveCompact,
     autoApprovalReview,

@@ -24,7 +24,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 官网部署用的是上游的 Pages 环境、OSS 和 Cloudflare 钩子。
+  # Fork 没有这些凭据，整条流水线跳过，而不是在部署步骤红叉。
+  # 自己要发官网的 Fork 可设仓库变量 SAILFISH_DEPLOY_WEBSITE=true。
   build:
+    if: github.repository == 'ysyx2008/SailFish' || vars.SAILFISH_DEPLOY_WEBSITE == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

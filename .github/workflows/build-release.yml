@@ -151,11 +151,15 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # 创建 GitHub Release 并上传构建产物
+  # 创建 GitHub Release 并上传构建产物。
+  # 任一平台构建成功即可发布：另一平台失败或被取消时，只上传已经成功的那一侧。
   create-release:
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
     
     permissions:
       contents: write
@@ -164,13 +168,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Download all artifacts
+      - name: Download Windows artifacts
+        if: needs.build-windows.result == 'success'
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          name: windows-release
+          path: artifacts/windows-release
+
+      - name: Download macOS artifacts
+        if: needs.build-macos.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-release
+          path: artifacts/macos-release
 
       - name: Display structure of downloaded files
-        run: ls -R artifacts
+        run: ls -R artifacts || true
 
       - name: Get version from tag
         id: get_version
@@ -179,31 +192,50 @@ jobs:
       - name: Generate release-meta.json
         run: node scripts/generate-release-meta.js ${GITHUB_REF#refs/tags/v} release-meta.json
 
+      - name: Write release notes
+        run: |
+          WIN=artifacts/windows-release
+          MAC=artifacts/macos-release
+          HAS_WIN=false
+          HAS_MAC=false
+          if [ -d "$WIN" ] && [ -n "$(ls -A "$WIN" 2>/dev/null)" ]; then HAS_WIN=true; fi
+          if [ -d "$MAC" ] && [ -n "$(ls -A "$MAC" 2>/dev/null)" ]; then HAS_MAC=true; fi
+          {
+            echo "## 本次包含的平台"
+            echo
+            if [ "$HAS_WIN" = true ]; then echo "- Windows"; else echo "- Windows：这次没有打出来"; fi
+            if [ "$HAS_MAC" = true ]; then echo "- macOS"; else echo "- macOS：这次没有打出来"; fi
+            echo
+            echo "## 安装说明"
+            echo
+            if [ "$HAS_WIN" = true ]; then
+              echo "### Windows"
+              echo "下载 \`.exe\` 文件，双击安装即可。如安装程序无法运行（如 Windows Server 2016），可下载 \`.zip\` 免安装包，解压后直接运行。"
+              echo
+            fi
+            if [ "$HAS_MAC" = true ]; then
+              echo "### macOS"
+              echo "下载 \`.dmg\` 文件，打开后将应用拖入 Applications 文件夹。"
+              echo
+              echo "⚠️ **首次运行提示「已损坏」的解决方法：**"
+              echo
+              echo "由于应用未进行 Apple 签名，macOS 可能会阻止运行。请打开终端执行："
+              echo '```bash'
+              echo "xattr -cr /Applications/SailFish.app"
+              echo '```'
+              echo "然后重新打开应用即可。"
+              echo
+            fi
+          } > release-body.md
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
           name: 旗鱼 ${{ steps.get_version.outputs.VERSION }}
           draft: false  # 不作为草稿，直接发布
           generate_release_notes: true
-          body: |
-            ## 安装说明
-
-            ### Windows
-            下载 `.exe` 文件，双击安装即可。如安装程序无法运行（如 Windows Server 2016），可下载 `.zip` 免安装包，解压后直接运行。
-
-            ### macOS
-            下载 `.dmg` 文件，打开后将应用拖入 Applications 文件夹。
-
-            ⚠️ **首次运行提示"已损坏"的解决方法：**
-
-            由于应用未进行 Apple 签名，macOS 可能会阻止运行。请打开终端执行：
-            ```bash
-            xattr -cr /Applications/SailFish.app
-            ```
-            然后重新打开应用即可。
-
-            ---
-
+          body_path: release-body.md
+          fail_on_unmatched_files: false
           files: |
             release-meta.json
             artifacts/windows-release/*
@@ -211,11 +243,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # 上传到阿里云 OSS（国内加速下载）
+  # 上传到阿里云 OSS（国内加速下载）。
+  # 只用上游仓库的密钥；Fork 没有这些 secret，直接跳过，避免每次发版飘红。
+  # 官网固定文件名要同时覆盖 Windows 和 macOS，缺一侧就不上传，免得把另一侧的最新包盖掉。
   upload-oss:
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.repository == 'ysyx2008/SailFish' || vars.SAILFISH_ENABLE_OSS_UPLOAD == 'true') &&
+      needs.build-windows.result == 'success' &&
+      needs.build-macos.result == 'success'
     
     steps:
       - name: Checkout
@@ -295,11 +334,16 @@ jobs:
           
           echo "✅ All files uploaded to OSS successfully!"
 
-  # Release 发布后触发 Cloudflare Pages 重新构建官网（确保版本号更新）
+  # Release 发布后触发 Cloudflare Pages 重新构建官网（确保版本号更新）。
+  # Fork 没有部署钩子，跳过；上游或显式打开变量的仓库才触发。
   trigger-cloudflare:
     needs: [create-release]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.create-release.result == 'success' &&
+      (github.repository == 'ysyx2008/SailFish' || vars.SAILFISH_ENABLE_CLOUDFLARE == 'true')
     steps:
       - name: Trigger Cloudflare Pages deploy
         run: |

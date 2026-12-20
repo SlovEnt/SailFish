@@ -23,3 +23,16 @@ export function resolveCompactionProfileId(params: {
   if (!configuredId) return undefined
   return params.profiles.some(p => p.id === configuredId) ? configuredId : undefined
 }
+
+/**
+ * 这次写小结要不要带上工具清单。
+ *
+ * 打到独立压缩模型时不带：那个模型不执行工具，全量 schema 只浪费 token，
+ * 还可能让它转头去调工具。没配专用模型、或材料装不进专用模型而回退到
+ * 会话模型时要带上——工具清单是前缀的一部分，不带就等于换了前缀，整段缓存作废。
+ *
+ * dedicatedProfileId 有值 = 这次请求确实打到独立压缩模型。
+ */
+export function compactionRequestIncludesTools(dedicatedProfileId: string | undefined): boolean {
+  return !dedicatedProfileId
+}

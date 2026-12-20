@@ -131,6 +131,62 @@ export function pinFact(
   return { ok: true, facts, fact, added, evicted }
 }
 
+export type RevisePinnedFactResult =
+  | { ok: true; facts: PinnedFact[]; fact: PinnedFact }
+  | {
+      ok: false
+      reason: 'empty' | 'not_found' | 'too_large' | 'duplicate'
+      facts: PinnedFact[]
+      tokens?: number
+    }
+
+/**
+ * 改一条已经钉着的事实的正文。编号、来源、钉入时间都不动
+ * （改一句不该把它变成「最新钉的」、也不该把用户钉的降成模型钉的）。
+ * 改长了装不下时，先按原淘汰规则挤掉别人；挤完仍装不下，或会把自己挤掉，
+ * 就整次拒绝、原清单不动。和另一条正文完全相同也不改，免得两行变成一行还看不出是哪次改的。
+ */
+export function revisePinnedFact(
+  current: readonly PinnedFact[],
+  id: string,
+  text: string
+): RevisePinnedFactResult {
+  const facts = current.map(f => ({ ...f }))
+  const trimmed = text.trim()
+  if (!trimmed) return { ok: false, reason: 'empty', facts }
+  const idx = facts.findIndex(f => f.id === id)
+  if (idx === -1) return { ok: false, reason: 'not_found', facts }
+  const tokens = estimateTextTokens(trimmed)
+  if (tokens > MAX_PINNED_TOKENS) {
+    return { ok: false, reason: 'too_large', tokens, facts }
+  }
+  if (facts.some(f => f.id !== id && f.text === trimmed)) {
+    return { ok: false, reason: 'duplicate', facts }
+  }
+
+  const next = facts.map(f => (f.id === id ? { ...f, text: trimmed } : f))
+  const evictable = () => next.findIndex(f => f.id !== id)
+  while (next.length > MAX_PINNED_FACTS || pinnedFactsTokens(next) > MAX_PINNED_TOKENS) {
+    let victimIdx = evictable()
+    if (victimIdx === -1) return { ok: false, reason: 'too_large', tokens, facts }
+    for (let i = victimIdx + 1; i < next.length; i++) {
+      if (next[i].id === id) continue
+      const cand = next[i]
+      const victim = next[victimIdx]
+      if (
+        sourceRank(cand.source) < sourceRank(victim.source) ||
+        (sourceRank(cand.source) === sourceRank(victim.source) && cand.pinnedAt < victim.pinnedAt)
+      ) {
+        victimIdx = i
+      }
+    }
+    next.splice(victimIdx, 1)
+  }
+  const fact = next.find(f => f.id === id)
+  if (!fact) return { ok: false, reason: 'too_large', tokens, facts }
+  return { ok: true, facts: next, fact }
+}
+
 /** 取消钉死：按条目 ID 或正文精确匹配。返回是否移除了、移除的是哪条。 */
 export function unpinFact(
   current: readonly PinnedFact[],

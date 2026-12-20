@@ -1095,6 +1095,51 @@ interface Window {
         | { ok: true; freedTokens: number; beforeTokens: number; afterTokens: number }
         | { ok: false; reason: 'running' | 'empty' | 'failed' }
       >
+      listPinnedFacts: (params: {
+        agentKey: string
+        sessionId?: string
+        sessionStartTime?: number
+        terminalType: import('@shared/types').TerminalType
+        sshHost?: string
+      }) => Promise<import('@shared/types').PinnedFact[]>
+      pinFact: (params: {
+        agentKey: string
+        text: string
+        sessionId?: string
+        sessionStartTime?: number
+        terminalType: import('@shared/types').TerminalType
+        sshHost?: string
+      }) => Promise<{
+        ok: boolean
+        reason?: 'empty' | 'too_large' | 'no_session'
+        facts: import('@shared/types').PinnedFact[]
+        evicted?: string[]
+      }>
+      revisePinnedFact: (params: {
+        agentKey: string
+        id: string
+        text: string
+        sessionId?: string
+        sessionStartTime?: number
+        terminalType: import('@shared/types').TerminalType
+        sshHost?: string
+      }) => Promise<{
+        ok: boolean
+        reason?: 'empty' | 'not_found' | 'too_large' | 'duplicate' | 'no_session'
+        facts: import('@shared/types').PinnedFact[]
+      }>
+      unpinFact: (params: {
+        agentKey: string
+        id: string
+        sessionId?: string
+        sessionStartTime?: number
+        terminalType: import('@shared/types').TerminalType
+        sshHost?: string
+      }) => Promise<{
+        ok: boolean
+        reason?: 'not_found' | 'no_session'
+        facts: import('@shared/types').PinnedFact[]
+      }>
       confirm: (params: {
         ptyId: string
         toolCallId: string

@@ -5595,6 +5595,54 @@ ipcMain.handle('agent:relayContext', async (event, params: {
   })
 })
 
+ipcMain.handle('agent:listPinnedFacts', async (_event, params: {
+  agentKey: string
+  sessionId?: string
+  sessionStartTime?: number
+  terminalType: import('@shared/types').TerminalType
+  sshHost?: string
+}) => {
+  const { agentService } = await rt()
+  return agentService.listPinnedFacts(params)
+})
+
+ipcMain.handle('agent:pinFact', async (_event, params: {
+  agentKey: string
+  text: string
+  sessionId?: string
+  sessionStartTime?: number
+  terminalType: import('@shared/types').TerminalType
+  sshHost?: string
+}) => {
+  const { agentService } = await rt()
+  return agentService.pinFact(params)
+})
+
+ipcMain.handle('agent:revisePinnedFact', async (_event, params: {
+  agentKey: string
+  id: string
+  text: string
+  sessionId?: string
+  sessionStartTime?: number
+  terminalType: import('@shared/types').TerminalType
+  sshHost?: string
+}) => {
+  const { agentService } = await rt()
+  return agentService.revisePinnedFact(params)
+})
+
+ipcMain.handle('agent:unpinFact', async (_event, params: {
+  agentKey: string
+  id: string
+  sessionId?: string
+  sessionStartTime?: number
+  terminalType: import('@shared/types').TerminalType
+  sshHost?: string
+}) => {
+  const { agentService } = await rt()
+  return agentService.unpinFact(params)
+})
+
 ipcMain.handle('agent:clearHistory', async (_event, ptyId: string) => {
   const { agentService } = await rt()
   agentService.resetSession(ptyId)

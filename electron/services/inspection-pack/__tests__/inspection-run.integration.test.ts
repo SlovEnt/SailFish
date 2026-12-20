@@ -69,10 +69,15 @@ describe.skipIf(!hasRealPack)('联调 · 做市商真实包（扁平 package.yam
     expect(run.status).toBe('finished')
     expect(run.summary.total).toBe(72)
     expect(run.summary.planned).toBe(64)
-    // 桩执行：单机项全过；勾连项因拼合口径未结构化降级未巡·待人工拼合（真实口径，不冒充通过）
-    const manual = run.items.filter(i => i.reason === 'join-manual-review')
-    expect(manual.length).toBeGreaterThan(0)
-    expect(run.summary.passed).toBe(run.summary.planned - manual.length)
+    // 新口径（脚本准入整改）：真实包尚无 scripts 清单（脚本待收编），
+    // 68 条脚本项一律守卫拦截、不凭条目引用放行；勾连项成员同为脚本项，
+    // 在拼合前已被拦截，不再走到「待人工拼合」；无脚本面的项照常走完。
+    const blocked = run.items.filter(i => i.reason === 'guard-blocked')
+    const depBlocked = run.items.filter(i => i.reason === 'dependency-not-inspected')
+    expect(blocked.length).toBeGreaterThan(0)
+    expect(run.summary.passed).toBe(
+      run.summary.planned - blocked.length - depBlocked.length
+    )
     expect(run.summary.abnormal).toBe(0)
     // 停用项 CAL-06 建轮即未巡·停用
     expect(run.items.find(i => i.itemId === 'CAL-06')!.reason).toBe('disabled')

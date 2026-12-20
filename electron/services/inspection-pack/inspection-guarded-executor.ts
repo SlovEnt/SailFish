@@ -5,6 +5,13 @@
  * （引擎标未巡·守卫拦截）；任一 needs-human → 返回 authorization-required
  * （引擎走既有待授权路径标未巡·待授权）；全部 admit 才交内层执行器采集。
  *
+ * 包内脚本在登记/哈希校验 admit 之后还要过正文全文扫描：readScript
+ * 注入时（生产装配必注入，与内层执行器同一来源），按脚本名取正文逐行
+ * 过检，命中写操作整脚本拦截并定位行号；正文取不到时不在守卫层拦，
+ * 交内层执行器按「脚本不在包里」转待授权（两处读同一来源，不会出现
+ * 守卫读不到、执行器却读到并下发的分叉）。未注入 readScript（桩/演示
+ * 装配）时只有登记/哈希校验，与既有联调口径一致。
+ *
  * 内层执行器未预告命令面（planCommands 返回 undefined，如纯桩）时，
  * 按条目 scriptRef 提取脚本文件名走脚本准入通道判定（包内脚本哈希绑定）；
  * scriptRef 是自由文本说明、无脚本文件名时，该项没有命令可审（审计按
@@ -32,6 +39,12 @@ export interface GuardedExecutorOptions {
   contextFor?: (ctx: CollectContext) => Partial<GuardContext>
   /** 审计记录出口（服务层落盘 audit/<运行号>.jsonl）；缺省不落审计（单测可注入收集）。 */
   audit?: (record: CommandAuditRecord) => void
+  /**
+   * 包内脚本名 → 正文（服务层按当前包注入，与内层执行器同一来源）。
+   * 注入时：脚本引用过登记/哈希校验后，再对正文全文逐行过检；
+   * 取不到正文（返回 null）时守卫层不拦，交内层执行器转待授权。
+   */
+  readScript?: (scriptName: string) => string | null
 }
 
 const SCRIPT_FILE_RE = /[\w.-]+\.(?:py|sh|pl|rb|js|ps1|bat)/g
@@ -41,6 +54,7 @@ export class GuardedExecutor implements InspectionExecutor {
   private readonly inner: InspectionExecutor
   private readonly contextFor?: GuardedExecutorOptions['contextFor']
   private readonly audit?: GuardedExecutorOptions['audit']
+  private readonly readScript?: GuardedExecutorOptions['readScript']
 
   constructor(inner: InspectionExecutor, options: GuardedExecutorOptions = {}) {
     this.inner = inner
@@ -49,6 +63,7 @@ export class GuardedExecutor implements InspectionExecutor {
     this.name = inner.name
     this.contextFor = options.contextFor
     this.audit = options.audit
+    this.readScript = options.readScript
   }
 
   private buildContext(ctx: CollectContext): GuardContext {
@@ -91,6 +106,30 @@ export class GuardedExecutor implements InspectionExecutor {
           kind: 'authorization-required',
           reason: `守卫转待授权（${decision.reasonCode}）：${decision.detail}`
         }
+      // 脚本引用已过登记/哈希校验：注入了正文来源时再全文逐行过检，
+      // 登记只证明正文没被换过，不证明正文只读。
+      if (request.kind === 'script' && this.readScript) {
+        const content = this.readScript(request.scriptRef)
+        if (content !== null) {
+          const scanRequest: GuardRequest = {
+            kind: 'package-script-content',
+            scriptRef: request.scriptRef,
+            content
+          }
+          const scan = evaluateGuard(scanRequest, guardCtx)
+          this.audit?.(buildAuditRecord(scanRequest, scan, guardCtx))
+          if (scan.decision === 'block')
+            return {
+              kind: 'guard-blocked',
+              reason: `守卫拦截（${scan.reasonCode}）：${scan.detail}`
+            }
+          if (scan.decision === 'needs-human')
+            return {
+              kind: 'authorization-required',
+              reason: `守卫转待授权（${scan.reasonCode}）：${scan.detail}`
+            }
+        }
+      }
     }
     return this.inner.collect(ctx)
   }

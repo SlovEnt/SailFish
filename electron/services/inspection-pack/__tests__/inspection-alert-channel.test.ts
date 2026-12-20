@@ -12,6 +12,8 @@ import type { InspectionAlert } from '../inspection-report'
 import {
   buildWebhookBody,
   createAlertTransport,
+  maskSensitiveText,
+  sanitizeAlertForTransport,
   validateAlertChannelConfig
 } from '../inspection-alert-transport'
 
@@ -211,8 +213,7 @@ describe('AlertDispatcher 真实通道', () => {
   })
 })
 
-describe('通道文件', () => {
-  it('非法 Webhook 不落盘', () => {
+describe('通道文件', () => {  it('非法 Webhook 不落盘', () => {
     const dispatcher = new AlertDispatcher({ outboxDir: outbox, stateDir })
     expect(() =>
       dispatcher.setChannel({
@@ -236,5 +237,214 @@ describe('通道文件', () => {
     const raw = await readFile(path.join(stateDir, 'channel.json'), 'utf8')
     expect(raw).toContain('dingtalk')
     expect(dispatcher.getChannel().webhookFormat).toBe('dingtalk')
+  })
+})
+
+describe('PushPlus 双通道与路由（报告 channels 真正被读）', () => {
+  function wiredDispatcher(deps: {
+    postJson?: (url: string, body: unknown) => Promise<{ ok: boolean; status: number; error?: string }>
+    postPushplus?: (token: string, title: string, content: string) => Promise<{ ok: boolean; status: number; error?: string }>
+  }) {
+    const holder: { dispatcher: AlertDispatcher | null } = { dispatcher: null }
+    const transport = createAlertTransport(
+      {
+        postJson: deps.postJson ?? (async () => ({ ok: true, status: 200 })),
+        postPushplus: deps.postPushplus ?? (async () => ({ ok: true, status: 200 }))
+      },
+      () => holder.dispatcher!.getChannel()
+    )
+    const dispatcher = new AlertDispatcher({ outboxDir: outbox, stateDir, transport })
+    holder.dispatcher = dispatcher
+    return dispatcher
+  }
+
+  it('红项：企微 Webhook + PushPlus 双通道即时发', async () => {
+    const webhooks: unknown[] = []
+    const pushes: Array<{ token: string; content: string }> = []
+    const dispatcher = wiredDispatcher({
+      postJson: async (_url, body) => {
+        webhooks.push(body)
+        return { ok: true, status: 200 }
+      },
+      postPushplus: async (token, _title, content) => {
+        pushes.push({ token, content })
+        return { ok: true, status: 200 }
+      }
+    })
+    dispatcher.setChannel({
+      mode: 'webhook',
+      imPlatform: '',
+      webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc',
+      webhookFormat: 'wecom',
+      pushplusToken: 'pp-token-1'
+    })
+    const outcome = await dispatcher.deliver(redAlert('r1'))
+    expect(outcome.delivered).toBe(true)
+    expect(outcome.transported).toBe(true)
+    expect(webhooks).toHaveLength(1)
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0].token).toBe('pp-token-1')
+    expect(pushes[0].content).toContain('红项')
+  })
+
+  it('只配 PushPlus（mode 仍 local）：红项只走 PushPlus，也算外部通道已开', async () => {
+    const pushes: string[] = []
+    const dispatcher = wiredDispatcher({
+      postJson: async () => {
+        throw new Error('webhook 不应被调用')
+      },
+      postPushplus: async (_token, _title, content) => {
+        pushes.push(content)
+        return { ok: true, status: 200 }
+      }
+    })
+    dispatcher.setChannel({
+      mode: 'local',
+      imPlatform: '',
+      webhookUrl: '',
+      webhookFormat: 'generic',
+      pushplusToken: 'pp-token-2'
+    })
+    const outcome = await dispatcher.deliver(redAlert('r2'))
+    expect(outcome.delivered).toBe(true)
+    expect(outcome.transported).toBe(true)
+    expect(pushes).toHaveLength(1)
+  })
+
+  it('PushPlus 发送失败 → 红项入待发队列，outbox 仍在', async () => {
+    const dispatcher = wiredDispatcher({
+      postPushplus: async () => ({ ok: false, status: 200, error: 'PushPlus 未受理：token 不对' })
+    })
+    dispatcher.setChannel({
+      mode: 'local',
+      imPlatform: '',
+      webhookUrl: '',
+      webhookFormat: 'generic',
+      pushplusToken: 'bad-token'
+    })
+    const outcome = await dispatcher.deliver(redAlert('r3'))
+    expect(outcome.delivered).toBe(false)
+    expect(outcome.queued).toBe(true)
+    expect(outcome.error).toContain('PushPlus')
+    expect(dispatcher.pendingCount()).toBe(1)
+    expect(readdirSync(outbox)).toHaveLength(1)
+  })
+
+  it('黄项攒批 flush：只走 PushPlus，不打 Webhook', async () => {
+    const webhooks: unknown[] = []
+    const pushes: string[] = []
+    const dispatcher = wiredDispatcher({
+      postJson: async (_url, body) => {
+        webhooks.push(body)
+        return { ok: true, status: 200 }
+      },
+      postPushplus: async (_token, _title, content) => {
+        pushes.push(content)
+        return { ok: true, status: 200 }
+      }
+    })
+    dispatcher.setChannel({
+      mode: 'webhook',
+      imPlatform: '',
+      webhookUrl: 'https://example.com/hook',
+      webhookFormat: 'generic',
+      pushplusToken: 'pp-token-3'
+    })
+    const outcome = await dispatcher.deliver(yellowAlert('y9'))
+    expect(outcome.batched).toBe(true)
+    expect(pushes).toEqual([])
+    const flushed = await dispatcher.flushYellowBatch()
+    expect(flushed).toEqual({ flushed: 1, remaining: 0 })
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]).toContain('黄项攒批')
+    expect(webhooks).toEqual([])
+  })
+
+  it('黄项只配了 Webhook 没配 PushPlus：flush 回落 Webhook，不丢告警', async () => {
+    const webhooks: unknown[] = []
+    const dispatcher = wiredDispatcher({
+      postJson: async (_url, body) => {
+        webhooks.push(body)
+        return { ok: true, status: 200 }
+      },
+      postPushplus: async () => {
+        throw new Error('pushplus 不应被调用')
+      }
+    })
+    dispatcher.setChannel({
+      mode: 'webhook',
+      imPlatform: '',
+      webhookUrl: 'https://example.com/hook',
+      webhookFormat: 'generic'
+    })
+    await dispatcher.deliver(yellowAlert('y10'))
+    const flushed = await dispatcher.flushYellowBatch()
+    expect(flushed).toEqual({ flushed: 1, remaining: 0 })
+    expect(webhooks).toHaveLength(1)
+  })
+})
+
+describe('外发脱敏与截断（本地保持完整）', () => {
+  it('maskSensitiveText：键值、Bearer、私钥块、常见密钥形态都打码', () => {
+    const masked = maskSensitiveText(
+      [
+        'password=Sup3rSecret',
+        'token: abcdef0123456789',
+        '口令：hunter2',
+        'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+        'aws AKIAIOSFODNN7EXAMPLE 在此',
+        '-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBg\n-----END PRIVATE KEY-----'
+      ].join('\n')
+    )
+    expect(masked).not.toContain('Sup3rSecret')
+    expect(masked).not.toContain('abcdef0123456789')
+    expect(masked).not.toContain('hunter2')
+    expect(masked).not.toContain('AKIAIOSFODNN7EXAMPLE')
+    expect(masked).not.toContain('MIIEvwIBADANBg')
+    expect(masked).toContain('password=***')
+  })
+
+  it('含口令样的红项：外发版打码+截断，outbox 本地文件仍是原文', async () => {
+    const pushes: string[] = []
+    const holder: { dispatcher: AlertDispatcher | null } = { dispatcher: null }
+    const transport = createAlertTransport(
+      {
+        postPushplus: async (_token, _title, content) => {
+          pushes.push(content)
+          return { ok: true, status: 200 }
+        }
+      },
+      () => holder.dispatcher!.getChannel()
+    )
+    const dispatcher = new AlertDispatcher({ outboxDir: outbox, stateDir, transport })
+    holder.dispatcher = dispatcher
+    dispatcher.setChannel({
+      mode: 'local',
+      imPlatform: '',
+      webhookUrl: '',
+      webhookFormat: 'generic',
+      pushplusToken: 'pp-token-4'
+    })
+    const alert = redAlert('sec1')
+    alert.items[0].evidence = `role=t password=Sup3rSecret ${'x'.repeat(900)}`
+    const outcome = await dispatcher.deliver(alert)
+    expect(outcome.delivered).toBe(true)
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]).not.toContain('Sup3rSecret')
+    expect(pushes[0]).toContain('password=***')
+    expect(pushes[0].length).toBeLessThan(900)
+    // 本地 outbox 保持完整
+    const file = path.join(outbox, readdirSync(outbox)[0])
+    const raw = await readFile(file, 'utf8')
+    expect(raw).toContain('Sup3rSecret')
+    expect(raw).toContain('x'.repeat(900))
+  })
+
+  it('sanitizeAlertForTransport 不改原 alert 对象', () => {
+    const alert = redAlert('sec2')
+    alert.items[0].evidence = 'password=abc123'
+    const safe = sanitizeAlertForTransport(alert)
+    expect(safe.items[0].evidence).toBe('password=***')
+    expect(alert.items[0].evidence).toBe('password=abc123')
   })
 })

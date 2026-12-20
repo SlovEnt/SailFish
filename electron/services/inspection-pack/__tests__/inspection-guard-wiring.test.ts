@@ -128,6 +128,87 @@ describe('GuardedExecutor 接线（引擎 ↔ 守卫 ↔ 桩执行器）', () =>
   })
 })
 
+describe('GuardedExecutor · 包内脚本正文全文扫描（生产接线）', () => {
+  function countingInner() {
+    const calls: string[] = []
+    const inner: InspectionExecutor = {
+      name: 'counting',
+      async collect(ctx): Promise<CollectResult> {
+        calls.push(ctx.item.id)
+        return { kind: 'data', payload: { '10.0.0.1': { stub: 'ok' } }, verdict: 'pass' }
+      }
+    }
+    return { inner, calls }
+  }
+
+  it('已登记脚本正文含 rm 写生产 → 整项守卫拦截、执行器零调用、审计可回放', async () => {
+    const audit: CommandAuditRecord[] = []
+    const { inner, calls } = countingInner()
+    const guarded = new GuardedExecutor(inner, {
+      contextFor: () => ({ packageScripts: { 'collect.py': 'c'.repeat(64) } }),
+      readScript: name =>
+        name === 'collect.py' ? 'df -h\nrm /data/app/file\n' : null,
+      audit: r => audit.push(r)
+    })
+    const engine = new InspectionEngine(guarded, FAST)
+    const run0 = engine.startRun({
+      packageName: '样例系统',
+      packageVersion: 'v20261213.01',
+      items: [item({ id: 'EVIL', scriptRef: 'collect.py' })],
+      planId: 'premarket',
+      at: new Date(2026, 11, 14, 8, 0)
+    })
+    const run = await engine.whenFinished(run0.id)
+    const it1 = run.items.find(i => i.itemId === 'EVIL')!
+    expect(it1.status).toBe('not-inspected')
+    expect(it1.reason).toBe('guard-blocked')
+    expect(it1.detail).toContain('第 2 行')
+    expect(calls).toEqual([])
+    const scan = audit.find(r => r.request.kind === 'package-script-content')
+    expect(scan?.decision).toBe('block')
+    expect(replayAuditRecords(audit).mismatches).toEqual([])
+  })
+
+  it('已登记脚本正文只读 → 扫描放行后正常采集', async () => {
+    const { inner, calls } = countingInner()
+    const guarded = new GuardedExecutor(inner, {
+      contextFor: () => ({ packageScripts: { 'collect.py': 'c'.repeat(64) } }),
+      readScript: () => 'df -h\ncat /proc/loadavg\n'
+    })
+    const engine = new InspectionEngine(guarded, FAST)
+    const run0 = engine.startRun({
+      packageName: '样例系统',
+      packageVersion: 'v20261213.01',
+      items: [item({ id: 'CLEAN', scriptRef: 'collect.py' })],
+      planId: 'premarket',
+      at: new Date(2026, 11, 14, 8, 0)
+    })
+    const run = await engine.whenFinished(run0.id)
+    expect(run.items.find(i => i.itemId === 'CLEAN')!.status).toBe('passed')
+    expect(calls).toEqual(['CLEAN'])
+  })
+
+  it('正文取不到（脚本不在包里）→ 守卫层不拦，交内层执行器转待授权', async () => {
+    const { inner, calls } = countingInner()
+    const guarded = new GuardedExecutor(inner, {
+      contextFor: () => ({ packageScripts: { 'collect.py': 'c'.repeat(64) } }),
+      readScript: () => null
+    })
+    const engine = new InspectionEngine(guarded, FAST)
+    const run0 = engine.startRun({
+      packageName: '样例系统',
+      packageVersion: 'v20261213.01',
+      items: [item({ id: 'MISSING', scriptRef: 'collect.py' })],
+      planId: 'premarket',
+      at: new Date(2026, 11, 14, 8, 0)
+    })
+    const run = await engine.whenFinished(run0.id)
+    // 计数执行器不模拟缺文件待授权，只验守卫层放行到了执行器
+    expect(calls).toEqual(['MISSING'])
+    expect(run.items.find(i => i.itemId === 'MISSING')!.status).toBe('passed')
+  })
+})
+
 describe('定点补巡（resumeRun）', () => {
   /** 可切换行为的执行器：批准前 B 撞待授权，批准后 B 正常采集；统计每项采集次数。 */
   function makeFlippable() {

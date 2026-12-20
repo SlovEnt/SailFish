@@ -144,7 +144,7 @@ function onFalseAlarm(name: string, runId: string, itemId: string): void {
     <div v-if="channelOpen" class="pack-channel">
       <div class="pack-proposals-title">告警怎么送出去</div>
       <p class="pack-channel-hint">
-        红项即时推送，黄项先攒着，日报和「重发」时再一起发。本地 outbox 始终留一份，通道失败会进待发队列。
+        红项即时推送（企微 Webhook 与 PushPlus 双通道），黄项先攒着走 PushPlus，日报和「重发」时再一起发。本地 outbox 始终留一份，通道失败会进待发队列。外发正文会先把口令、令牌类内容打码并截断，本地报告保持完整。
       </p>
       <label class="plan-select">
         通道
@@ -183,6 +183,14 @@ function onFalseAlarm(name: string, runId: string, itemId: string): void {
           </select>
         </label>
       </template>
+      <label class="plan-select pack-channel-url">
+        PushPlus token
+        <input
+          :value="alertChannel.pushplusToken ?? ''"
+          placeholder="不填 = 不走 PushPlus"
+          @input="pack.updateAlertChannel({ pushplusToken: ($event.target as HTMLInputElement).value })"
+        />
+      </label>
       <div class="gate-actions">
         <button @click="pack.saveAlertChannel()">保存</button>
         <button @click="pack.testAlertChannel()">发送测试</button>

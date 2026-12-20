@@ -18,7 +18,7 @@ function agentForSummary(opts: {
   sessionInputLimit?: number
 }) {
   const chatWithTools = vi.fn().mockResolvedValue({ content: '交接小结', finish_reason: 'stop' })
-  const agent = Object.create(Agent.prototype) as Agent & {
+  const agent = Object.create(Agent.prototype) as unknown as {
     askCompactionText: (conversation: AiMessage[], instruction: string, purpose: string) => Promise<string | null>
   }
   const self = agent as unknown as Record<string, unknown>

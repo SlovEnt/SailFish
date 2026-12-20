@@ -3,6 +3,7 @@
  * 交互提示与未连接落待授权。审计按 runId 落在当轮文件里。
  */
 import { describe, expect, it, beforeEach, afterEach } from 'vitest'
+import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -10,6 +11,7 @@ import { InspectionEngine } from '../inspection-engine'
 import { GuardedExecutor } from '../inspection-guarded-executor'
 import { SshInspectionExecutor, planInspectionCommands } from '../ssh-inspection-executor'
 import { InspectionPackService } from '../inspection-pack.service'
+import { replayAuditRecords } from '../inspection-audit'
 import type { InspectionHostExec } from '../ssh-inspection-executor'
 import type { SshControlledExecResult } from '../../ssh-remote-exec'
 import type { InspectionItem } from '../inspection-items'
@@ -160,7 +162,17 @@ describe('SshInspectionExecutor × 守卫 × 引擎', () => {
         return okResult()
       })
     })
-    const engine = new InspectionEngine(new GuardedExecutor(exec), FAST)
+    const engine = new InspectionEngine(
+      new GuardedExecutor(exec, {
+        // 两支脚本都已登记（缺清单时守卫按新口径一律拦截，本用例不在此验）；
+        // missing.py 登记了但文件不在包里，实际哈希缺席、仅登记校验放行，
+        // 再由执行器按「文件不在」转待授权。
+        contextFor: () => ({
+          packageScripts: { 'collect.py': 'a'.repeat(64), 'missing.py': 'b'.repeat(64) }
+        })
+      }),
+      FAST
+    )
     const run0 = engine.startRun({
       packageName: '样例系统',
       packageVersion: 'v20261213.01',
@@ -249,5 +261,103 @@ hosts:
     const audit = await svc.getRunAuditLog(run.id)
     expect(audit.length).toBeGreaterThan(0)
     expect(audit.every(record => record.runId === run.id)).toBe(true)
+  })
+})
+
+describe('InspectionPackService · 脚本正文扫描（生产装配）', () => {
+  let root: string
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'insp-ssh-scan-'))
+    const dir = path.join(root, '样例系统')
+    await mkdir(path.join(dir, 'scripts'), { recursive: true })
+    const evilBody = 'import subprocess\nrm /data/app/file\n'
+    const cleanBody = 'df -h\ncat /proc/loadavg\n'
+    const hash = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
+    await writeFile(
+      path.join(root, 'index.yaml'),
+      `packages:
+  - name: 样例系统
+    aliases: []
+    group: 业务支持组
+    version: v20261213.01
+    hosts:
+      - { ip: 10.0.0.8, hostname: sample, role: 主 }
+    path: 样例系统/
+`,
+      'utf8'
+    )
+    await writeFile(
+      path.join(dir, 'package.yaml'),
+      `name: 样例系统
+aliases: []
+group: 业务支持组
+version: v20261213.01
+hosts:
+  - { ip: 10.0.0.8, hostname: sample, role: 主 }
+scripts:
+  evil.py: ${hash(evilBody)}
+  clean.sh: ${hash(cleanBody)}
+`,
+      'utf8'
+    )
+    await writeFile(
+      path.join(dir, 'items.yaml'),
+      `items:
+  - id: EVIL
+    name: 正文带写操作
+    component: SVC
+    hosts: [10.0.0.8]
+    tier: 必查
+    slots: [盘前]
+    execMode: parallel
+    scriptRef: evil.py
+  - id: CLEAN
+    name: 正文只读
+    component: SVC
+    hosts: [10.0.0.8]
+    tier: 必查
+    slots: [盘前]
+    execMode: parallel
+    scriptRef: clean.sh
+`,
+      'utf8'
+    )
+    await writeFile(path.join(dir, 'scripts', 'evil.py'), evilBody, 'utf8')
+    await writeFile(path.join(dir, 'scripts', 'clean.sh'), cleanBody, 'utf8')
+  })
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('哈希与登记一致但正文含 rm → 守卫拦截、主机执行口零调用；只读脚本正常下发', async () => {
+    const seen: string[] = []
+    const svc = new InspectionPackService({
+      packagesRoot: root,
+      sshRunner: {
+        async execOnHost(host, command) {
+          seen.push(`${host} ${command}`)
+          return okResult()
+        }
+      }
+    })
+    const engine = (svc as unknown as { runEngine: InspectionEngine }).runEngine
+    const run0 = await svc.startInspectionRun({ name: '样例系统', planId: 'premarket' })
+    const run = await engine.whenFinished(run0.id)
+    const evil = run.items.find(i => i.itemId === 'EVIL')!
+    expect(evil.status).toBe('not-inspected')
+    expect(evil.reason).toBe('guard-blocked')
+    expect(evil.detail).toContain('第 2 行')
+    expect(run.items.find(i => i.itemId === 'CLEAN')!.status).toBe('passed')
+    // 只有 clean.sh 经 stdin 下发过（解释器命令 bash -s），evil.py 一次都没发
+    expect(seen).toEqual(['10.0.0.8 bash -s'])
+    const audit = await svc.getRunAuditLog(run.id)
+    expect(
+      audit.some(
+        r => r.itemId === 'EVIL' && r.request.kind === 'package-script-content' && r.decision === 'block'
+      )
+    ).toBe(true)
+    expect(replayAuditRecords(audit).mismatches).toEqual([])
   })
 })

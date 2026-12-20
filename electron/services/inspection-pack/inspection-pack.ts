@@ -42,8 +42,8 @@ export interface PackageManifest {
   parts?: Record<string, string>
   /**
    * 包内脚本登记表（scripts 清单）：脚本名 → sha256 登记值（设计 5.2/5.4）。
-   * 守卫按此校验脚本哈希：登记存在即启用严格校验（未登记/哈希不符 block）；
-   * 字段缺失 = 脚本待收编，守卫以 script-registry-absent 显形放行。
+   * 守卫按此校验脚本哈希：未登记/哈希不符一律 block；
+   * 字段缺失 = 脚本待收编，守卫无从核验、同样 block（script-registry-absent），不凭条目引用放行。
    */
   scripts?: Record<string, string>
   /** 本版入库的 SVN 修订号，只作溯源、不参与版本比较。 */

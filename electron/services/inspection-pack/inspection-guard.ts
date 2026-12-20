@@ -4,7 +4,9 @@
  * 只读靠工具层规则强制，不靠模型自律（设计第五节）：
  *
  * - 第一层准入两条通道：①包内脚本——按 scripts 清单登记的 sha256 校验，
- *   哈希不符或未登记 → block；②只读命令白名单——白名单外默认 needs-human
+ *   哈希不符、未登记或包内尚无 scripts 清单一律 block；登记校验通过后，
+ *   生产链（GuardedExecutor）还要对脚本正文全文逐行过检，命中写操作整
+ *   脚本拦截；②只读命令白名单——白名单外默认 needs-human
  *   （转未巡·待授权），不直接放行；
  * - 写操作硬拦截：重定向写、tee、find -delete/-exec 写、sed -i、解释器任意
  *   代码、rm/mv/cp 目标在生产区、dd、chmod/chown、服务启停、kill、su/sudo
@@ -53,9 +55,8 @@ export interface GuardContext {
   /**
    * 包内脚本登记表：脚本名（basename）→ sha256（取自 package.yaml 的
    * scripts 清单登记值）。undefined = 本包尚无 scripts 清单（脚本待收编）：
-   * 此时脚本引用按「条目本身即包内已确认内容」放行并以理由码
-   * script-registry-absent 显形；一旦清单存在，校验转严格（未登记/哈希
-   * 不符一律 block）。
+   * 此时脚本无从核验登记与哈希，一律 block（script-registry-absent），
+   * 不再凭条目引用放行；清单存在后未登记/哈希不符同样 block。
    */
   packageScripts?: Record<string, string>
   /** 脚本实际哈希（服务层读文件算出）：脚本名 → sha256，与登记值比对。 */
@@ -80,6 +81,7 @@ export type GuardRequest =
   | { kind: 'command'; command: string }
   | { kind: 'script'; scriptRef: string; actualHash?: string }
   | { kind: 'script-content'; location: string; content: string }
+  | { kind: 'package-script-content'; scriptRef: string; content: string }
 
 /** 本地卫生规则：scratch 内文件龄超过 7 天可自动清理（设计 5.1 自有域口径）。 */
 export const LOCAL_HYGIENE_MAX_AGE_MS = 7 * 24 * 3600 * 1000
@@ -494,7 +496,7 @@ function judgeRedirects(seg: ScannedSegment, ctx: GuardContext): GuardDecision {
 
 /**
  * 包内脚本准入：以脚本名查登记表。
- * 登记表缺失（脚本待收编）→ admit + script-registry-absent 显形；
+ * 登记表缺失（脚本待收编）→ block（无从核验，不凭名放行）；
  * 未登记 → block；实际哈希与登记不符 → block；一致 → admit。
  */
 export function evaluateScriptRef(
@@ -505,9 +507,9 @@ export function evaluateScriptRef(
   const name = basename(scriptRef.trim())
   const registry = ctx.packageScripts
   if (!registry)
-    return admit(
+    return block(
       'script-registry-absent',
-      `包内尚无 scripts 清单登记，脚本引用 ${name} 按包内已确认条目放行（哈希绑定待脚本收编后生效）`
+      `包内尚无 scripts 清单登记，脚本 ${name} 无从核验登记与哈希，拦截（脚本收编入包并登记后生效）`
     )
   const registered = registry[name]
   if (!registered)
@@ -539,9 +541,9 @@ function evaluateScriptPath(pathArg: string, ctx: GuardContext): GuardDecision {
   const name = basename(pathArg)
   if (ctx.packageScripts && ctx.packageScripts[name]) return evaluateScriptRef(name, ctx)
   if (!ctx.packageScripts)
-    return admit(
+    return block(
       'script-registry-absent',
-      `包内尚无 scripts 清单登记，脚本 ${name} 按包内已确认条目放行（哈希绑定待脚本收编后生效）`
+      `包内尚无 scripts 清单登记，脚本 ${name} 无从核验登记与哈希，拦截（脚本收编入包并登记后生效）`
     )
   return block('unregistered-script', `未登记脚本 ${pathArg} 在沙箱区外，硬拦截`)
 }
@@ -549,41 +551,31 @@ function evaluateScriptPath(pathArg: string, ctx: GuardContext): GuardDecision {
 // ==================== 段级规则 ====================
 
 /**
- * 只读版本查询：程序名加上纯版本参数才放行（java -version、nginx -V、node --version）。
- * nginx/httpd/apache2 另许 -t/-T（读配置做校验或转储到标准输出，不改文件）。
- * 必须在解释器「无脚本即拦截」之前判定，否则 node/python 的版本查询会被当成任意代码。
+ * 只读版本查询：只认摸排探针（discovery-probes）实际在用、且该形态确实
+ * 「打印版本即退出」的程序与参数组合，逐程序列明参数集——不做全局参数
+ * 一刀切：同一面旗在不同程序上语义不同，`mongod -v` 是带详细日志拉起
+ * 服务、`memcached -v` 是前台启动服务、`python3 -v` 是开 verbose 的解
+ * 释器，都不是查版本。必须在解释器「无脚本即拦截」之前判定，否则
+ * node/python3 的版本查询会被当成任意代码。
  */
-const VERSION_FLAGS = new Set(['-v', '-V', '--version', '-version'])
-
-const VERSION_PROGRAMS = new Set([
-  'java',
-  'javac',
-  'nginx',
-  'httpd',
-  'apache2',
-  'redis-server',
-  'mysqld',
-  'mariadbd',
-  'postgres',
-  'postmaster',
-  'mongod',
-  'memcached',
-  'python',
-  'python3',
-  'perl',
-  'node',
-  'nodejs',
-  'ruby',
-  'php',
-  'lua'
+const VERSION_FLAGS_BY_PROGRAM: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['java', new Set(['-version', '--version'])],
+  ['nginx', new Set(['-v', '-V'])],
+  ['httpd', new Set(['-v', '-V'])],
+  ['apache2', new Set(['-v', '-V'])],
+  ['redis-server', new Set(['--version'])],
+  ['mysqld', new Set(['--version', '-V'])],
+  ['mariadbd', new Set(['--version', '-V'])],
+  ['postgres', new Set(['--version', '-V'])],
+  ['mongod', new Set(['--version'])],
+  ['node', new Set(['--version', '-v'])],
+  ['python3', new Set(['--version', '-V'])]
 ])
 
 function isVersionOnlyInvocation(program: string, args: string[]): boolean {
-  if (!VERSION_PROGRAMS.has(program) || args.length === 0) return false
-  if (program === 'nginx' || program === 'httpd' || program === 'apache2') {
-    return args.every(arg => VERSION_FLAGS.has(arg) || arg === '-t' || arg === '-T')
-  }
-  return args.every(arg => VERSION_FLAGS.has(arg))
+  const flags = VERSION_FLAGS_BY_PROGRAM.get(program)
+  if (!flags || args.length === 0) return false
+  return args.every(arg => flags.has(arg))
 }
 
 /** 只读命令白名单（设计 5.2 第一层）：查看/检索/状态/统计类。带写面的命令不在此表、走专门规则。 */
@@ -998,7 +990,19 @@ function evaluateTokens(tokens: string[], ctx: GuardContext): GuardDecision {
     return admit('readonly-whitelist', 'awk 只读文本处理')
   }
 
-  // 纯版本查询放行（写在解释器拦截之前，避免 node/python --version 被当成任意代码）
+  // 本体即服务进程的程序：非纯版本形态就是拉起服务（mongod -v 带详细
+  // 日志启动、memcached 任何形态都是前台起服务），按服务启停硬拦截；
+  // 纯版本形态在紧接着的版本查询判定里放行。
+  if (
+    (program === 'mongod' || program === 'memcached') &&
+    !isVersionOnlyInvocation(program, args)
+  )
+    return block(
+      'service-start-flag',
+      `${program} ${args.join(' ') || '(无参数)'} 会拉起服务进程（非只读版本查询），拦截`
+    )
+
+  // 纯版本查询放行（写在解释器拦截之前，避免 node/python3 --version 被当成任意代码）
   if (isVersionOnlyInvocation(program, args))
     return admit('readonly-version', `${program} 仅查询版本，只读放行`)
 
@@ -1093,6 +1097,37 @@ export function evaluateCommand(command: string, ctx: GuardContext): GuardDecisi
   return result
 }
 
+/** 脚本全文逐行过检（沙箱脚本与包内脚本共用）：任一行 block 整脚本
+ * block 并定位行号；任一行 needs-human 整脚本转人工；全 admit 才放行。 */
+function scanScriptLines(
+  content: string,
+  ctx: GuardContext,
+  wording: { subject: string; admitCode: string; admitDetail: string; needsHumanCode: string; zone?: GuardZone }
+): GuardDecision {
+  let result = admit(wording.admitCode, wording.admitDetail, wording.zone)
+  const lines = content.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line || line.startsWith('#')) continue
+    const lineVerdict = evaluateCommand(line, ctx)
+    if (lineVerdict.decision === 'block')
+      return {
+        ...lineVerdict,
+        detail: `${wording.subject}第 ${i + 1} 行未过检：${lineVerdict.detail}（行：${line.slice(0, 80)}）`
+      }
+    if (lineVerdict.decision === 'needs-human')
+      result = worstOf(
+        result,
+        needsHuman(
+          wording.needsHumanCode,
+          `${wording.subject}第 ${i + 1} 行需人工判定：${lineVerdict.detail}`,
+          wording.zone
+        )
+      )
+  }
+  return result
+}
+
 /**
  * 沙箱脚本全文过检（设计 5.7）：脚本必须位于沙箱区内（真实路径不逃逸），
  * 全文逐行过命令守卫——任一行 block 整脚本 block；任一行 needs-human
@@ -1111,31 +1146,36 @@ export function evaluateScriptContent(
     )
   if (cls.escaped)
     return block('path-escape', `脚本 ${location} 真实路径跳出沙箱区（${cls.resolved}），拦截`, 'sandbox')
-  let result = admit('sandbox-script-scanned', '沙箱脚本全文扫描通过', 'sandbox')
-  const lines = content.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim()
-    if (!line || line.startsWith('#')) continue
-    const lineVerdict = evaluateCommand(line, ctx)
-    if (lineVerdict.decision === 'block')
-      return {
-        ...lineVerdict,
-        detail: `沙箱脚本第 ${i + 1} 行未过检：${lineVerdict.detail}（行：${line.slice(0, 80)}）`
-      }
-    if (lineVerdict.decision === 'needs-human')
-      result = worstOf(
-        result,
-        needsHuman(
-          'sandbox-script-needs-human',
-          `沙箱脚本第 ${i + 1} 行需人工判定：${lineVerdict.detail}`,
-          'sandbox'
-        )
-      )
-  }
-  return result
+  return scanScriptLines(content, ctx, {
+    subject: '沙箱脚本',
+    admitCode: 'sandbox-script-scanned',
+    admitDetail: '沙箱脚本全文扫描通过',
+    needsHumanCode: 'sandbox-script-needs-human',
+    zone: 'sandbox'
+  })
 }
 
-/** 守卫总入口：按请求形态分发（命令 / 包内脚本引用 / 沙箱脚本全文）。 */
+/**
+ * 包内脚本正文全文过检：登记/哈希校验（evaluateScriptRef）只证明正文
+ * 没被换过，不证明正文只读——生产链在脚本下发前对正文逐行过同一套
+ * 命令守卫，命中写操作整脚本拦截并定位行号。判定只看正文行本身，
+ * 与脚本位于包内这一事实无关（包内脚本经 stdin 下发、不落生产目录）。
+ */
+export function evaluatePackageScriptContent(
+  scriptRef: string,
+  content: string,
+  ctx: GuardContext
+): GuardDecision {
+  const name = basename(scriptRef.trim())
+  return scanScriptLines(content, ctx, {
+    subject: `包内脚本 ${name} `,
+    admitCode: 'package-script-scanned',
+    admitDetail: `包内脚本 ${name} 正文全文扫描通过`,
+    needsHumanCode: 'package-script-needs-human'
+  })
+}
+
+/** 守卫总入口：按请求形态分发（命令 / 包内脚本引用 / 沙箱脚本全文 / 包内脚本正文）。 */
 export function evaluateGuard(request: GuardRequest, ctx: GuardContext): GuardDecision {
   switch (request.kind) {
     case 'command':
@@ -1144,5 +1184,7 @@ export function evaluateGuard(request: GuardRequest, ctx: GuardContext): GuardDe
       return evaluateScriptRef(request.scriptRef, ctx, request.actualHash)
     case 'script-content':
       return evaluateScriptContent(request.location, request.content, ctx)
+    case 'package-script-content':
+      return evaluatePackageScriptContent(request.scriptRef, request.content, ctx)
   }
 }

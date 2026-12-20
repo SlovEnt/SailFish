@@ -263,7 +263,12 @@ export class InspectionPackService {
         contextFor: () => this.guardPackageContext,
         audit: record => {
           this.appendAuditRecord(record)
-        }
+        },
+        // 生产（真实 SSH）装配：守卫与执行器读同一份包内脚本正文，
+        // 脚本下发前先全文逐行过检。桩装配不注入（联调不读真实包文件）。
+        ...(useStub
+          ? {}
+          : { readScript: (name: string) => this.readPackageScriptSync(name) })
       })
     )
     this.notificationsEnabled = options.notificationsEnabled ?? true
@@ -842,8 +847,11 @@ export class InspectionPackService {
    */
   async testAlertChannel(): Promise<{ ok: boolean; detail: string }> {
     const channel = this.alertDispatcher.getChannel()
-    if (channel.mode === 'local') {
-      return { ok: false, detail: '当前只落本地 outbox。要测试推送，先把通道改成 IM 或 Webhook。' }
+    if (channel.mode === 'local' && !(channel.pushplusToken ?? '')) {
+      return {
+        ok: false,
+        detail: '当前只落本地 outbox。要测试推送，先把通道改成 IM 或 Webhook，或填 PushPlus token。'
+      }
     }
     const alert: InspectionAlert = {
       id: `alert-test-${Date.now()}`,

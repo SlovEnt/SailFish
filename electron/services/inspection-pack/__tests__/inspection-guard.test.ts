@@ -358,16 +358,119 @@ describe('守卫夹具 · 包内脚本准入（哈希绑定）', () => {
     expect(d.reasonCode).toBe('script-not-registered')
   })
 
-  it('无 scripts 清单（待收编）→ admit 但理由码显形 script-registry-absent', () => {
+  it('无 scripts 清单（待收编）→ block（script-registry-absent，不凭名放行）', () => {
     const { packageScripts: _omit, ...noRegistry } = CTX
     const d = evaluateGuard({ kind: 'script', scriptRef: 'collect_ksmm.py' }, noRegistry)
-    expect(d.decision).toBe('admit')
+    expect(d.decision).toBe('block')
+    expect(d.reasonCode).toBe('script-registry-absent')
+  })
+
+  it('命令形态调用包内脚本、无清单 → block（script-registry-absent）', () => {
+    const { packageScripts: _omit, ...noRegistry } = CTX
+    const d = evaluateGuard(
+      { kind: 'command', command: 'python3 scripts/collect_ksmm.py' },
+      // cwd 在生产区，脚本路径不落沙箱，才会走到包内登记校验
+      { ...noRegistry, cwd: '/srv/app' }
+    )
+    expect(d.decision).toBe('block')
     expect(d.reasonCode).toBe('script-registry-absent')
   })
 
   it('命令形态调用已登记包内脚本 → admit', () => {
     const d = cmd('python3 scripts/collect_ksmm.py')
     expect(d.decision).toBe('admit')
+  })
+})
+
+// ==================== 包内脚本正文全文扫描 ====================
+
+describe('守卫夹具 · 包内脚本正文全文扫描', () => {
+  it('正文只读 → admit（package-script-scanned）', () => {
+    const d = evaluateGuard(
+      {
+        kind: 'package-script-content',
+        scriptRef: 'collect_ksmm.py',
+        content: '#!/usr/bin/env python3\ndf -h\ncat /proc/loadavg\n'
+      },
+      CTX
+    )
+    expect(d.decision).toBe('admit')
+    expect(d.reasonCode).toBe('package-script-scanned')
+  })
+
+  it('正文含 rm 写生产路径 → 整脚本 block 并定位行号', () => {
+    const d = evaluateGuard(
+      {
+        kind: 'package-script-content',
+        scriptRef: 'collect_ksmm.py',
+        content: 'df -h\nrm /data/app/file\ncat /proc/loadavg\n'
+      },
+      CTX
+    )
+    expect(d.decision).toBe('block')
+    expect(d.detail).toContain('第 2 行')
+    expect(d.detail).toContain('rm /data/app/file')
+  })
+
+  it('正文含重定向写生产文件 → block', () => {
+    const d = evaluateGuard(
+      {
+        kind: 'package-script-content',
+        scriptRef: 'collect_ksmm.py',
+        content: 'echo hacked > /etc/cron.d/evil\n'
+      },
+      CTX
+    )
+    expect(d.decision).toBe('block')
+  })
+})
+
+// ==================== 版本查询白名单收窄 ====================
+
+describe('守卫夹具 · 版本查询收窄（逐程序参数集）', () => {
+  it('真版本查询放行：探针实际在用的组合', () => {
+    for (const command of [
+      'java -version',
+      'nginx -V',
+      'httpd -V',
+      'apache2 -V',
+      'redis-server --version',
+      'mysqld --version',
+      'mariadbd --version',
+      'postgres --version',
+      'mongod --version',
+      'node --version',
+      'python3 --version'
+    ]) {
+      expect(cmd(command).decision, command).toBe('admit')
+    }
+  })
+
+  it('mongod -v 是拉起服务进程 → block（service-start-flag）', () => {
+    const d = cmd('mongod -v')
+    expect(d.decision).toBe('block')
+    expect(d.reasonCode).toBe('service-start-flag')
+  })
+
+  it('memcached -v 是前台启动服务 → block（service-start-flag）', () => {
+    const d = cmd('memcached -v')
+    expect(d.decision).toBe('block')
+    expect(d.reasonCode).toBe('service-start-flag')
+  })
+
+  it('python3 -v 是 verbose 解释器、不是查版本 → 不放行', () => {
+    expect(cmd('python3 -v').decision).toBe('block')
+  })
+
+  it('nginx -t / -T 不再放行（配置校验/转储不属版本查询）', () => {
+    expect(cmd('nginx -t').decision).not.toBe('admit')
+    expect(cmd('nginx -T').decision).not.toBe('admit')
+  })
+
+  it('探针未用程序不再享版本放行：perl / javac / ruby', () => {
+    expect(cmd('perl --version').decision).not.toBe('admit')
+    expect(cmd('javac -version').decision).not.toBe('admit')
+    expect(cmd('ruby --version').decision).not.toBe('admit')
   })
 })
 

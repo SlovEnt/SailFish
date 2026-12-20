@@ -769,6 +769,41 @@ interface Window {
       ) => () => void
     }
 
+    discoveryPack: {
+      start: (input: {
+        hosts: import('../electron/services/discovery-pack/discovery-types').DiscoveryHostRef[]
+      }) => Promise<
+        | { success: true; data: import('../electron/services/discovery-pack/discovery-types').DiscoveryRun }
+        | { success: false; code: string; error: string }
+      >
+      get: (runId: string) => Promise<
+        | { success: true; data: import('../electron/services/discovery-pack/discovery-types').DiscoveryRun }
+        | { success: false; code: string; error: string }
+      >
+      list: () => Promise<
+        | { success: true; data: import('../electron/services/discovery-pack/discovery-types').DiscoveryRunSummary[] }
+        | { success: false; code: string; error: string }
+      >
+      report: (
+        runId: string,
+        kind: import('../electron/services/discovery-pack/discovery-types').AssessmentKind
+      ) => Promise<
+        | { success: true; data: { markdown: string } }
+        | { success: false; code: string; error: string }
+      >
+      exportReport: (input: {
+        runId: string
+        kind: import('../electron/services/discovery-pack/discovery-types').AssessmentKind
+        format: 'md' | 'docx'
+      }) => Promise<
+        | { success: true; data: { canceled: true } | { canceled: false; filePath: string } }
+        | { success: false; code: string; error: string }
+      >
+      onProgress: (
+        callback: (event: import('../electron/services/discovery-pack/discovery-types').DiscoveryProgress) => void
+      ) => () => void
+    }
+
     config: {
       get: (key: string) => Promise<unknown>
       set: (key: string, value: unknown) => Promise<void>

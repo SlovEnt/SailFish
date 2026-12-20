@@ -396,6 +396,8 @@ import { AiService, resolveAiProfile } from './services/ai.service'
 import { resolveRequestBudget } from './services/ai-request-budget'
 import { ConfigService, McpServerConfig, setConfigServiceInstance, DEFAULT_KEYBOARD_SHORTCUTS, type KeyboardShortcuts } from './services/config.service'
 import { InspectionPackService, InspectionPackError } from './services/inspection-pack/inspection-pack.service'
+import { DiscoveryPackService, DiscoveryPackError } from './services/discovery-pack/discovery-pack.service'
+import { DiscoveryDocxError, writeAssessmentDocx } from './services/discovery-pack/discovery-docx'
 import { createAlertTransport } from './services/inspection-pack/inspection-alert-transport'
 import type { ValidationIssue } from './services/inspection-pack/inspection-pack'
 import { initLogging, setLogLevel as setBackendLogLevel, getLogDir, createLogger } from './utils/logger'
@@ -701,6 +703,15 @@ const inspectionPackService = new InspectionPackService({
   )
 })
 inspectionAlertChannelReader = () => inspectionPackService.getAlertChannel()
+
+const discoveryPackService = new DiscoveryPackService({
+  dataDir:
+    (configService.get('discoveryPackRoot' as any) as string | undefined) ||
+    path.join(app.getPath('userData'), 'discovery-pack'),
+  sshRunner: {
+    execOnHost: (host, command, timeoutMs, stdin) => inspectionSshExec(host, command, timeoutMs, stdin)
+  }
+})
 
 function readUiZoomFactor(): number {
   return clampUiZoomFactor(configService.get('uiZoomFactor'))
@@ -4057,6 +4068,66 @@ inspectionPackService.onRunEvent(event => {
     if (!win.isDestroyed()) win.webContents.send('inspectionPack:run-event', event)
   }
 })
+
+type DiscoveryIpcResult<T> = { success: true; data: T } | { success: false; code: string; error: string }
+
+async function runDiscoveryPack<T>(fn: () => Promise<T>): Promise<DiscoveryIpcResult<T>> {
+  try {
+    return { success: true, data: await fn() }
+  } catch (err) {
+    if (err instanceof DiscoveryPackError || err instanceof DiscoveryDocxError) {
+      return { success: false, code: err.code, error: err.message }
+    }
+    return { success: false, code: 'internal-error', error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+ipcMain.handle('discoveryPack:start', async (event, input: { hosts?: Array<{ host: string; label?: string }> }) => {
+  return runDiscoveryPack(() =>
+    discoveryPackService.start(input?.hosts, progress => {
+      if (!event.sender.isDestroyed()) event.sender.send('discoveryPack:progress', progress)
+    })
+  )
+})
+
+ipcMain.handle('discoveryPack:get', async (_event, runId: string) => {
+  return runDiscoveryPack(async () => {
+    const run = await discoveryPackService.get(runId)
+    if (!run) throw new DiscoveryPackError('run-not-found', `摸排轮次不存在：${runId}`)
+    return run
+  })
+})
+
+ipcMain.handle('discoveryPack:list', async () => {
+  return runDiscoveryPack(() => discoveryPackService.list())
+})
+
+ipcMain.handle('discoveryPack:report', async (_event, runId: string, kind: string) => {
+  return runDiscoveryPack(async () => ({ markdown: await discoveryPackService.report(runId, kind) }))
+})
+
+ipcMain.handle(
+  'discoveryPack:exportReport',
+  async (event, input: { runId: string; kind: string; format: 'md' | 'docx' }) => {
+    return runDiscoveryPack(async () => {
+      const markdown = await discoveryPackService.report(input.runId, input.kind)
+      const win = BrowserWindow.fromWebContents(event.sender)
+      const isDocx = input.format === 'docx'
+      const dialogOptions = {
+        title: isDocx ? '导出评估报告 Word' : '导出评估报告',
+        defaultPath: `discovery-${input.kind}.${isDocx ? 'docx' : 'md'}`,
+        filters: isDocx
+          ? [{ name: 'Word', extensions: ['docx'] }]
+          : [{ name: 'Markdown', extensions: ['md'] }]
+      }
+      const picked = win ? await dialog.showSaveDialog(win, dialogOptions) : await dialog.showSaveDialog(dialogOptions)
+      if (picked.canceled || !picked.filePath) return { canceled: true as const }
+      if (isDocx) await writeAssessmentDocx(picked.filePath, markdown)
+      else await fs.promises.writeFile(picked.filePath, markdown, 'utf8')
+      return { canceled: false as const, filePath: picked.filePath }
+    })
+  }
+)
 
 // 巡检模板与轮次快照
 ipcMain.handle('config:getInspectionTemplates', async () => {

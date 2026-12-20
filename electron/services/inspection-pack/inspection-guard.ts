@@ -547,6 +547,44 @@ function evaluateScriptPath(pathArg: string, ctx: GuardContext): GuardDecision {
 
 // ==================== 段级规则 ====================
 
+/**
+ * 只读版本查询：程序名加上纯版本参数才放行（java -version、nginx -V、node --version）。
+ * nginx/httpd/apache2 另许 -t/-T（读配置做校验或转储到标准输出，不改文件）。
+ * 必须在解释器「无脚本即拦截」之前判定，否则 node/python 的版本查询会被当成任意代码。
+ */
+const VERSION_FLAGS = new Set(['-v', '-V', '--version', '-version'])
+
+const VERSION_PROGRAMS = new Set([
+  'java',
+  'javac',
+  'nginx',
+  'httpd',
+  'apache2',
+  'redis-server',
+  'mysqld',
+  'mariadbd',
+  'postgres',
+  'postmaster',
+  'mongod',
+  'memcached',
+  'python',
+  'python3',
+  'perl',
+  'node',
+  'nodejs',
+  'ruby',
+  'php',
+  'lua'
+])
+
+function isVersionOnlyInvocation(program: string, args: string[]): boolean {
+  if (!VERSION_PROGRAMS.has(program) || args.length === 0) return false
+  if (program === 'nginx' || program === 'httpd' || program === 'apache2') {
+    return args.every(arg => VERSION_FLAGS.has(arg) || arg === '-t' || arg === '-T')
+  }
+  return args.every(arg => VERSION_FLAGS.has(arg))
+}
+
 /** 只读命令白名单（设计 5.2 第一层）：查看/检索/状态/统计类。带写面的命令不在此表、走专门规则。 */
 export const READONLY_WHITELIST: ReadonlySet<string> = new Set([
   'cat', 'zcat', 'bzcat', 'xzcat', 'grep', 'egrep', 'fgrep', 'rg', 'tail', 'head',
@@ -958,6 +996,10 @@ function evaluateTokens(tokens: string[], ctx: GuardContext): GuardDecision {
     }
     return admit('readonly-whitelist', 'awk 只读文本处理')
   }
+
+  // 纯版本查询放行（写在解释器拦截之前，避免 node/python --version 被当成任意代码）
+  if (isVersionOnlyInvocation(program, args))
+    return admit('readonly-version', `${program} 仅查询版本，只读放行`)
 
   // 解释器：-c/-e 任意代码 block；脚本文件走脚本准入；其余（REPL/stdin）block
   if (

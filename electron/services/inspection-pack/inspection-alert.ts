@@ -4,7 +4,8 @@
  *
  * 落点：投递目录经服务选项 alertDir 配置，缺省 <注册目录>/alerts/outbox/；
  * 每个 alert 一个 JSON 文件 alert-<时间>-<alertId>.json。通道配置在
- * alerts/channel.json（local / im / webhook / im+webhook）。
+ * alerts/channel.json（local / im / webhook / im+webhook，外加 PushPlus
+ * token；投递层按 alert 自带路由与已配置通道的交集发送）。
  *
  * 真实推送（transport 注入时）：红项、恢复、日报即时发；黄项先写入
  * alerts/yellow-batch.json 攒批，由 flushYellowBatch 或日报时一次发出。
@@ -222,8 +223,10 @@ export class AlertDispatcher {
     return normalized
   }
 
+  /** 外部通道是否打开：mode 非 local，或单独配了 PushPlus token。 */
   private externalPushEnabled(): boolean {
-    return this.getChannel().mode !== 'local'
+    const channel = this.getChannel()
+    return channel.mode !== 'local' || (channel.pushplusToken ?? '').length > 0
   }
 
   private loadYellow(): YellowBatchFile {

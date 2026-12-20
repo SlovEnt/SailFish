@@ -178,7 +178,8 @@ export function useInspectionPack() {
     mode: 'local',
     imPlatform: '',
     webhookUrl: '',
-    webhookFormat: 'generic'
+    webhookFormat: 'generic',
+    pushplusToken: ''
   })
   const alertChannelMessage = ref<string | null>(null)
 

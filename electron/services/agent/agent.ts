@@ -52,7 +52,8 @@ import { slimConversationForSummary } from './summary-copy'
 import { ageToolOutputsForRequest } from './tool-output-aging'
 import { beginUserCompactTurn, cancelUserCompactTurn, failUserCompactTurn, finishUserCompactTurn, beginUserRelayTurn, cancelUserRelayTurn, failUserRelayTurn, finishUserRelayTurn } from './tools/context'
 import { resolveBudgetProfileId, shouldSkipCachePathForVision } from './vision-routing'
-import { resolveCompactionProfileId } from './compaction-routing'
+import { compactionRequestIncludesTools, resolveCompactionProfileId } from './compaction-routing'
+import { pinFact as pinFactToList, revisePinnedFact, unpinFact as unpinFactFromList } from './pinned-facts'
 import {
   splitMessagesIntoTasks as splitMessagesIntoTasksShared,
   splitStepsIntoTasks as splitStepsIntoTasksShared,
@@ -71,6 +72,7 @@ import {
   type AutoReviewTrail,
   type VisibleConversationSkill,
   type GoalContract as GoalSnapshot,
+  type PinnedFact,
 } from '@shared/types'
 import { GoalContract } from './goal/goal-contract'
 import { roleRegistry, type AgentRole } from './role'
@@ -1707,7 +1709,91 @@ export abstract class Agent {
       this._isRestoring = false
     }
   }
-  
+
+  /**
+   * 会话栏查看 / 改钉死事实。有 sessionId 才去打开或恢复那场对话，
+   * 不因为看一眼就新建一场空会话。正在跑的回合里那份清单一并改，
+   * 下一轮组装上下文才看得到；已经发出去的这一轮不回头改。
+   */
+  listSessionPinnedFacts(opts: {
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+  }): PinnedFact[] {
+    if (!this.preparePinnedFactsSession(opts)) return []
+    return this.readPinnedFacts().map(f => ({ ...f }))
+  }
+
+  pinSessionFact(
+    text: string,
+    opts: { sessionId?: string; sessionStartTime?: number; terminalType: TerminalType; sshHost?: string }
+  ): { ok: boolean; reason?: 'empty' | 'too_large' | 'no_session'; facts: PinnedFact[]; evicted?: string[] } {
+    if (!this.preparePinnedFactsSession(opts)) return { ok: false, reason: 'no_session', facts: [] }
+    const result = pinFactToList(this.readPinnedFacts(), text, 'user')
+    if (!result.ok) {
+      return {
+        ok: false,
+        reason: result.reason === 'too_large' ? 'too_large' : 'empty',
+        facts: this.readPinnedFacts()
+      }
+    }
+    this.writePinnedFacts(result.facts)
+    return {
+      ok: true,
+      facts: result.facts.map(f => ({ ...f })),
+      ...(result.evicted.length ? { evicted: result.evicted.map(f => f.text) } : {})
+    }
+  }
+
+  reviseSessionPinnedFact(
+    id: string,
+    text: string,
+    opts: { sessionId?: string; sessionStartTime?: number; terminalType: TerminalType; sshHost?: string }
+  ): { ok: boolean; reason?: 'empty' | 'not_found' | 'too_large' | 'duplicate' | 'no_session'; facts: PinnedFact[] } {
+    if (!this.preparePinnedFactsSession(opts)) return { ok: false, reason: 'no_session', facts: [] }
+    const result = revisePinnedFact(this.readPinnedFacts(), id, text)
+    if (!result.ok) return { ok: false, reason: result.reason, facts: this.readPinnedFacts() }
+    this.writePinnedFacts(result.facts)
+    return { ok: true, facts: result.facts.map(f => ({ ...f })) }
+  }
+
+  unpinSessionFact(
+    id: string,
+    opts: { sessionId?: string; sessionStartTime?: number; terminalType: TerminalType; sshHost?: string }
+  ): { ok: boolean; reason?: 'not_found' | 'no_session'; facts: PinnedFact[] } {
+    if (!this.preparePinnedFactsSession(opts)) return { ok: false, reason: 'no_session', facts: [] }
+    const { facts, removed } = unpinFactFromList(this.readPinnedFacts(), id)
+    if (!removed) return { ok: false, reason: 'not_found', facts: this.readPinnedFacts() }
+    this.writePinnedFacts(facts)
+    return { ok: true, facts: facts.map(f => ({ ...f })) }
+  }
+
+  private preparePinnedFactsSession(opts: {
+    sessionId?: string
+    sessionStartTime?: number
+    terminalType: TerminalType
+    sshHost?: string
+  }): boolean {
+    if (!this._conversation) {
+      if (!opts.sessionId) return false
+      this.ensureConversationForCompact(opts)
+    }
+    return !!this._conversation
+  }
+
+  private readPinnedFacts(): PinnedFact[] {
+    if (this.currentRun?.pinnedFacts) return this.currentRun.pinnedFacts.map(f => ({ ...f }))
+    return this._conversation?.getPinnedFacts() ?? []
+  }
+
+  private writePinnedFacts(facts: PinnedFact[]): void {
+    const copy = facts.map(f => ({ ...f }))
+    if (this.currentRun) this.currentRun.pinnedFacts = copy.map(f => ({ ...f }))
+    this._conversation?.setPinnedFacts(copy)
+    this.persistConversation()
+  }
+
   /**
    * 更新配置
    */
@@ -4951,6 +5037,8 @@ export abstract class Agent {
       maxOutputTokens: budget.outputTokens,
       purpose,
       continueInstruction: t('agent.compress_summary_continue'),
+      // 打到独立压缩模型时不带工具清单；回退到会话模型（budgetProfileId 清空）时带上
+      omitTools: !compactionRequestIncludesTools(budgetProfileId),
       ...(budgetProfileId ? { profileId: budgetProfileId } : {})
     })
   }
@@ -4960,8 +5048,9 @@ export abstract class Agent {
    * 前缀与上一轮逐字一致，provider 的前缀缓存直接命中（实测 99%）；模型也是在原本
    * 语境里作答，不必读一份拍平的转录。这条指令不进 run.messages，只用于这一次调用。
    *
-   * tools 照常带上：schema 是前缀的一部分，不带就等于换了前缀、白丢整段缓存。
+   * 跟会话模型问时，tools 照常带上：schema 是前缀的一部分，不带就等于换了前缀、白丢整段缓存。
    * 指令里需说明这一步不执行操作，模型据此直接回文本（实测缓存 98%）。
+   * 独立压缩模型（omitTools）不带：那个模型不执行工具，清单只占 token，还可能让它误调工具。
    *
    * 默认非流式。调用方要看思考过程时改走流式，把思考增量交出去；正文仍只在结束时取。
    * 只有思考、没有正文时不当作回答（那时 content 是包给界面看的外壳）。
@@ -4979,6 +5068,8 @@ export abstract class Agent {
       continueInstruction?: string
       /** 指定这次问答打到哪个 profile（压缩专用模型 C1 用）；不给则跟随会话预算 profile，输入上限也按它算 */
       profileId?: string
+      /** 独立压缩模型：不传 tools。跟会话模型问时必须留着，否则前缀缓存对不上 */
+      omitTools?: boolean
     }
   ): Promise<string | null> {
     const aiService = this.services.aiService
@@ -4986,7 +5077,7 @@ export abstract class Agent {
     if (!aiService || (!stream && !aiService.chatWithTools)) return null
 
     const messages: AiMessage[] = [...conversation, { role: 'user', content: instruction }]
-    const tools = stripToolMeta(this.getAvailableTools())
+    const tools = opts.omitTools ? [] : stripToolMeta(this.getAvailableTools())
     const profileId = opts.profileId ?? this.resolveContextBudgetProfileId()
     const inputLimit = this._contextWindow.getInputLimit(opts.maxOutputTokens, opts.profileId)
     if (this._contextWindow.estimateTotalTokens(messages) > inputLimit) {
@@ -5049,6 +5140,8 @@ export abstract class Agent {
     if (firstText) return completeIfCut(firstText, first)
     // 只有思考、没有正文：再问一次也多半还是在想，不为此多等一轮
     if (first?.thinkingOnly) return null
+    // 没带工具清单时，没有「转头去调工具」这条路，再问一次也是同一句
+    if (tools.length === 0) return null
 
     // 模型没写正文、转头去调工具了。再要一次并禁止调用——部分 provider 在
     // tool_choice='none' 下不再把 tools 计入 prompt，这一次拿不到缓存，

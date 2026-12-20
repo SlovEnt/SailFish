@@ -25,6 +25,7 @@ import type { ParsingDocument } from '../composables/useDocumentUpload'
 import type { ContextCompositionId, ContextCompositionNode, TerminalType } from '@shared/types'
 import HoverTipOverlay from './HoverTipOverlay.vue'
 import SessionScopeBar from './SessionScopeBar.vue'
+import SessionContextBar from './SessionContextBar.vue'
 import ComposerEditor from './ComposerEditor.vue'
 import ComposerFileChip from './ComposerFileChip.vue'
 import ComposerAddMenu from './ComposerAddMenu.vue'
@@ -2247,6 +2248,18 @@ const handleSendClick = (event: MouseEvent) => {
         v-if="!overlay && props.sessionScope"
         :scope="props.sessionScope"
         @update="s => props.onScopeChange?.(s)"
+      />
+      <SessionContextBar
+        :embedded="embedded"
+        :overlay="overlay"
+        :agent-key="currentTabId"
+        :session-id="sessionId"
+        :session-start-time="sessionStartedAt"
+        :terminal-type="terminalType"
+        :ssh-host="sshHost"
+        :is-agent-running="isAgentRunning"
+        :can-relay="!!relayContext"
+        :relay-context="relayContext"
       />
       <div
         v-if="!overlay && hasActiveSkillChips"

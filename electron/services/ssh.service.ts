@@ -14,6 +14,11 @@ import { createLogger } from '../utils/logger'
 import { appendCappedTerminalOutput } from '../utils/terminal-output-sanitize'
 import { ChunkTextDecoder } from '../utils/encoding'
 import type { ExecuteInTerminalResult } from './pty.service'
+import {
+  execControlled,
+  type ControlledExecClient,
+  type SshControlledExecResult
+} from './ssh-remote-exec'
 
 export type { JumpHostConfig, SshConfig, SshEncoding }
 
@@ -1092,6 +1097,71 @@ export class SshService {
     } catch {
       return null
     }
+  }
+
+  /**
+   * 按主机地址找一条已经连上的会话（巡检只读采集用）。
+   * 比对的是连接配置里的 host，大小写不敏感；多条命中时用先建立的那条。
+   */
+  findSessionIdByHost(host: string): string | null {
+    const needle = host.trim().toLowerCase()
+    if (!needle) return null
+    for (const [id, instance] of this.instances) {
+      if ((instance.config.host || '').trim().toLowerCase() === needle) return id
+    }
+    return null
+  }
+
+  /**
+   * 在已连接会话上跑一条非交互命令。
+   * 这台主机没有会话时不抛错、不重连，返回 not-connected，调用方转待授权。
+   */
+  async execOnHost(
+    host: string,
+    command: string,
+    timeoutMs = 15_000,
+    stdin?: string
+  ): Promise<SshControlledExecResult> {
+    const id = this.findSessionIdByHost(host)
+    if (!id) {
+      return {
+        status: 'not-connected',
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        durationMs: 0,
+        error: `主机 ${host} 没有已连接的 SSH 会话`
+      }
+    }
+    return this.execRemote(id, command, timeoutMs, stdin)
+  }
+
+  /**
+   * 受控非交互执行：独立 exec 通道，带超时、分开的 stdout/stderr、退出码，
+   * 以及 sudo/密码/确认提示的立即收口。不往主 shell 写。
+   */
+  async execRemote(
+    id: string,
+    command: string,
+    timeoutMs = 15_000,
+    stdin?: string
+  ): Promise<SshControlledExecResult> {
+    const instance = this.instances.get(id)
+    if (!instance) {
+      return {
+        status: 'not-connected',
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        durationMs: 0,
+        error: 'SSH 会话不存在或已断开'
+      }
+    }
+    return execControlled(instance.client as unknown as ControlledExecClient, command, {
+      timeoutMs,
+      stdin,
+      encoding: instance.encoding
+    })
   }
 }
 

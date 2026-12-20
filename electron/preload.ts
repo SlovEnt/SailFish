@@ -860,6 +860,12 @@ const electronAPI = {
       getRunResult: (name: string, runId: string) =>
         ipcRenderer.invoke('inspectionPack:getRunResult', name, runId),
       getRunReport: (runId: string) => ipcRenderer.invoke('inspectionPack:getRunReport', runId),
+      exportReportFile: (runId: string) => ipcRenderer.invoke('inspectionPack:exportReportFile', runId),
+      getAlertChannel: () => ipcRenderer.invoke('inspectionPack:getAlertChannel'),
+      setAlertChannel: (
+        config: import('./services/inspection-pack/inspection-alert-transport').InspectionAlertChannelConfig
+      ) => ipcRenderer.invoke('inspectionPack:setAlertChannel', config),
+      testAlertChannel: () => ipcRenderer.invoke('inspectionPack:testAlertChannel'),
       listPendingAlerts: () => ipcRenderer.invoke('inspectionPack:listPendingAlerts'),
       retryPendingAlerts: () => ipcRenderer.invoke('inspectionPack:retryPendingAlerts'),
       dispatchDailyDigest: () => ipcRenderer.invoke('inspectionPack:dispatchDailyDigest'),

@@ -3,7 +3,7 @@
  * 执行事件流订阅。数据全部经 window.electronAPI.inspectionPack（主进程服务层），
  * 本 composable 只做界面状态与门控决策，不复制包/引擎逻辑。
  */
-import { computed, onUnmounted, ref } from 'vue'
+import { computed, getCurrentInstance, onUnmounted, ref } from 'vue'
 import type {
   PackageChangeProposal,
   PackageRegistration,
@@ -12,9 +12,16 @@ import type {
 import type { VersionSyncResult } from '../../electron/services/inspection-pack/inspection-pack.service'
 import type { InspectionPlanId } from '../../electron/services/inspection-pack/inspection-items'
 import type {
+  InspectionItemRun,
   InspectionRun,
   InspectionRunEvent
 } from '../../electron/services/inspection-pack/inspection-engine'
+import type { InspectionAlertChannelConfig } from '../../electron/services/inspection-pack/inspection-alert-transport'
+import {
+  compareRunResults,
+  type RunComparison,
+  type StoredRunResult
+} from '../../electron/services/inspection-pack/inspection-report'
 
 type PackApi = Window['electronAPI']['inspectionPack']
 const api = (): PackApi => window.electronAPI.inspectionPack
@@ -49,6 +56,31 @@ export function decideVersionGate(sync: VersionSyncResult): VersionGateDecision 
     kind: 'unconfirmed',
     message: `本地副本缺失或不可用：${sync.detail}。`
   }
+}
+
+export function pendingAuthorizationItems(run: { items: InspectionItemRun[] }): InspectionItemRun[] {
+  return run.items.filter(item => item.status === 'not-inspected' && item.reason === 'pending-authorization')
+}
+
+export function abnormalItems(run: { items: InspectionItemRun[] }): InspectionItemRun[] {
+  return run.items.filter(item => item.status === 'abnormal')
+}
+
+/** 两轮差异的给人看的短句。没有可比上一轮时说清楚。 */
+export function comparisonSummary(comparison: RunComparison): string[] {
+  if (!comparison.hasPrevious) return ['没有上一轮可比，本轮异常都按新发记。']
+  const lines: string[] = []
+  const push = (label: string, items: { itemId: string; name: string }[]) => {
+    if (items.length === 0) return
+    lines.push(`${label}：${items.map(item => `${item.itemId} ${item.name}`).join('、')}`)
+  }
+  push('新发异常', comparison.newAbnormal)
+  push('持续异常', comparison.persistent)
+  push('加重（黄→红）', comparison.aggravated)
+  push('减轻（红→黄）', comparison.relieved)
+  push('已恢复', comparison.recovered)
+  if (lines.length === 0) lines.push('两轮相比没有异常变化。')
+  return lines
 }
 
 export interface PlanOption {
@@ -130,16 +162,191 @@ export function useInspectionPack() {
   // 报告查看（最小挂点）：从一轮记录打开落盘的 Markdown 报告全文。
   const reportMarkdown = ref<string | null>(null)
   const reportError = ref<string | null>(null)
+  const reportRunId = ref<string | null>(null)
+  const historyBySystem = ref<Record<string, StoredRunResult[]>>({})
+  const historyError = ref<string | null>(null)
+  const compareLeft = ref<Record<string, string>>({})
+  const compareRight = ref<Record<string, string>>({})
+  const comparisonBySystem = ref<Record<string, string[]>>({})
+  const actionError = ref<string | null>(null)
+  const pendingAlerts = ref<{
+    count: number
+    yellowCount: number
+    lines: string[]
+  }>({ count: 0, yellowCount: 0, lines: [] })
+  const alertChannel = ref<InspectionAlertChannelConfig>({
+    mode: 'local',
+    imPlatform: '',
+    webhookUrl: '',
+    webhookFormat: 'generic'
+  })
+  const alertChannelMessage = ref<string | null>(null)
 
   async function openReport(runId: string): Promise<void> {
     reportError.value = null
     const res = await api().getRunReport(runId)
-    if (res.success) reportMarkdown.value = res.data.markdown
-    else reportError.value = res.error
+    if (res.success) {
+      reportMarkdown.value = res.data.markdown
+      reportRunId.value = runId
+    } else reportError.value = res.error
+  }
+
+  async function exportReport(runId: string): Promise<void> {
+    reportError.value = null
+    const res = await api().exportReportFile(runId)
+    if (!res.success) reportError.value = res.error
+    else if (!res.data.canceled) actionError.value = null
+  }
+
+  async function loadHistory(name: string): Promise<void> {
+    historyError.value = null
+    const res = await api().listRunResults(name)
+    if (!res.success) {
+      historyError.value = res.error
+      return
+    }
+    historyBySystem.value = { ...historyBySystem.value, [name]: res.data }
+    const ids = res.data.map(item => item.runId)
+    if (!compareLeft.value[name] && ids[0]) compareLeft.value = { ...compareLeft.value, [name]: ids[0] }
+    if (!compareRight.value[name] && ids[1]) compareRight.value = { ...compareRight.value, [name]: ids[1] }
+  }
+
+  async function compareHistory(name: string): Promise<void> {
+    historyError.value = null
+    const leftId = compareLeft.value[name]
+    const rightId = compareRight.value[name]
+    if (!leftId || !rightId) {
+      historyError.value = '先各选一轮再对比。'
+      return
+    }
+    if (leftId === rightId) {
+      historyError.value = '请选两轮不同的结果。'
+      return
+    }
+    const [leftRes, rightRes] = await Promise.all([
+      api().getRunResult(name, leftId),
+      api().getRunResult(name, rightId)
+    ])
+    if (!leftRes.success || !rightRes.success || !leftRes.data || !rightRes.data) {
+      historyError.value = '有一轮结果读不出来，刷新历史后再对比。'
+      return
+    }
+    const newer = leftRes.data.finishedAt >= rightRes.data.finishedAt ? leftRes.data : rightRes.data
+    const older = newer === leftRes.data ? rightRes.data : leftRes.data
+    comparisonBySystem.value = {
+      ...comparisonBySystem.value,
+      [name]: comparisonSummary(compareRunResults(newer, older))
+    }
+  }
+
+  async function resumePending(runId: string, itemIds: string[]): Promise<void> {
+    actionError.value = null
+    if (itemIds.length === 0) return
+    const res = await api().resumeRun(runId, itemIds)
+    if (!res.success) actionError.value = res.error
+    else currentRun.value = res.data.run
+  }
+
+  async function markItemFalseAlarm(
+    name: string,
+    runId: string,
+    itemId: string,
+    reason: string
+  ): Promise<void> {
+    actionError.value = null
+    const res = await api().markFalseAlarm({
+      packageName: name,
+      runId,
+      itemId,
+      markedBy: '桌面端确认',
+      reason
+    })
+    if (!res.success) actionError.value = res.error
+    else await loadProposals(name)
+  }
+
+  async function setPackageEnabled(name: string, enabled: boolean): Promise<void> {
+    actionError.value = null
+    const res = await api().setRegistrationEnabled(name, enabled)
+    if (!res.success) actionError.value = res.error
+    else await loadSystems()
+  }
+
+  async function unregisterPackage(name: string): Promise<void> {
+    actionError.value = null
+    const res = await api().unregister(name)
+    if (!res.success) actionError.value = res.error
+    else await loadSystems()
+  }
+
+  async function exportPackageDir(name: string): Promise<void> {
+    actionError.value = null
+    const picked = await window.electronAPI.xshell.selectDirectory()
+    if (picked.canceled || !picked.dirPath) return
+    const res = await api().exportPackage(name, picked.dirPath, { format: 'directory' })
+    if (!res.success) actionError.value = res.error
+  }
+
+  async function loadPendingAlerts(): Promise<void> {
+    const res = await api().listPendingAlerts()
+    if (!res.success) {
+      actionError.value = res.error
+      return
+    }
+    const lines = [
+      ...res.data.queue.map(item => `${item.alert.title}（${item.lastError || '待发'}）`),
+      ...res.data.yellowBatch.alerts.map(item => `${item.title}（黄项攒批）`)
+    ]
+    pendingAlerts.value = {
+      count: res.data.count,
+      yellowCount: res.data.yellowBatch.count,
+      lines
+    }
+  }
+
+  async function retryAlerts(): Promise<void> {
+    actionError.value = null
+    const res = await api().retryPendingAlerts()
+    if (!res.success) actionError.value = res.error
+    await loadPendingAlerts()
+  }
+
+  async function loadAlertChannel(): Promise<void> {
+    const res = await api().getAlertChannel()
+    if (res.success) alertChannel.value = { ...res.data }
+    else alertChannelMessage.value = res.error
+  }
+
+  function updateAlertChannel(patch: Partial<InspectionAlertChannelConfig>): void {
+    alertChannel.value = { ...alertChannel.value, ...patch }
+  }
+
+  async function saveAlertChannel(): Promise<void> {
+    alertChannelMessage.value = null
+    const res = await api().setAlertChannel(alertChannel.value)
+    if (res.success) {
+      alertChannel.value = { ...res.data }
+      alertChannelMessage.value = '告警通道已保存'
+    } else alertChannelMessage.value = res.error
+  }
+
+  async function testAlertChannel(): Promise<void> {
+    alertChannelMessage.value = null
+    const saved = await api().setAlertChannel(alertChannel.value)
+    if (!saved.success) {
+      alertChannelMessage.value = saved.error
+      return
+    }
+    alertChannel.value = { ...saved.data }
+    const res = await api().testAlertChannel()
+    if (!res.success) alertChannelMessage.value = res.error
+    else alertChannelMessage.value = res.data.detail
+    await loadPendingAlerts()
   }
 
   function closeReport(): void {
     reportMarkdown.value = null
+    reportRunId.value = null
     reportError.value = null
   }
 
@@ -234,14 +441,18 @@ export function useInspectionPack() {
         currentRun.value = { ...run, items: [...run.items] }
       } else if (event.type === 'run-finished') {
         if (currentRun.value?.id === event.run.id) currentRun.value = event.run
+        void loadHistory(event.run.packageName)
+        void loadPendingAlerts()
       }
     })
   }
 
-  onUnmounted(() => {
-    offRunEvent?.()
-    offRunEvent = null
-  })
+  if (getCurrentInstance()) {
+    onUnmounted(() => {
+      offRunEvent?.()
+      offRunEvent = null
+    })
+  }
 
   return {
     registrations,
@@ -263,9 +474,33 @@ export function useInspectionPack() {
     applyProposal,
     rejectProposal,
     reportMarkdown,
+    reportRunId,
     reportError,
     openReport,
+    exportReport,
     closeReport,
+    historyBySystem,
+    historyError,
+    compareLeft,
+    compareRight,
+    comparisonBySystem,
+    loadHistory,
+    compareHistory,
+    resumePending,
+    markItemFalseAlarm,
+    actionError,
+    setPackageEnabled,
+    unregisterPackage,
+    exportPackageDir,
+    pendingAlerts,
+    loadPendingAlerts,
+    retryAlerts,
+    alertChannel,
+    alertChannelMessage,
+    loadAlertChannel,
+    updateAlertChannel,
+    saveAlertChannel,
+    testAlertChannel,
     loadSystems,
     importFromDirectoryPicker,
     loadPlans,

@@ -396,6 +396,7 @@ import { AiService, resolveAiProfile } from './services/ai.service'
 import { resolveRequestBudget } from './services/ai-request-budget'
 import { ConfigService, McpServerConfig, setConfigServiceInstance, DEFAULT_KEYBOARD_SHORTCUTS, type KeyboardShortcuts } from './services/config.service'
 import { InspectionPackService, InspectionPackError } from './services/inspection-pack/inspection-pack.service'
+import { createAlertTransport } from './services/inspection-pack/inspection-alert-transport'
 import type { ValidationIssue } from './services/inspection-pack/inspection-pack'
 import { initLogging, setLogLevel as setBackendLogLevel, getLogDir, createLogger } from './utils/logger'
 import { serializeAgentStepForIpc } from './utils/agent-step-ipc'
@@ -659,13 +660,47 @@ setConfigServiceInstance(configService)
 // 一键巡检包服务：注册目录与源路径经 ConfigService 配置——
 // 键 inspectionPackagesRoot（缺省 <userData>/inspection-packs/）、
 // 键 inspectionSourceRoot（缺省未配置，版本校验即 source-unreachable「未能确认最新」）。
+let inspectionAlertChannelReader: () => ReturnType<InspectionPackService['getAlertChannel']> = () => ({
+  mode: 'local',
+  imPlatform: '',
+  webhookUrl: '',
+  webhookFormat: 'generic'
+})
+
+let inspectionSshExec: (
+  host: string,
+  command: string,
+  timeoutMs: number,
+  stdin?: string
+) => ReturnType<import('./services/ssh.service').SshService['execOnHost']> = async host => ({
+  status: 'not-connected',
+  stdout: '',
+  stderr: '',
+  exitCode: null,
+  durationMs: 0,
+  error: `主机 ${host} 的 SSH 运行时还没就绪`
+})
+
 const inspectionPackService = new InspectionPackService({
   packagesRoot:
     (configService.get('inspectionPackagesRoot' as any) as string | undefined) ||
     path.join(app.getPath('userData'), 'inspection-packs'),
   sourceRoot:
-    (configService.get('inspectionSourceRoot' as any) as string | undefined) || undefined
+    (configService.get('inspectionSourceRoot' as any) as string | undefined) || undefined,
+  sshRunner: {
+    execOnHost: (host, command, timeoutMs, stdin) => inspectionSshExec(host, command, timeoutMs, stdin)
+  },
+  alertTransport: createAlertTransport(
+    {
+      sendIm: async (text, title, platform) => {
+        const { getIMService } = await import('./services/im/im.service')
+        return getIMService().sendNotification(text, { markdown: true, title, platform })
+      }
+    },
+    () => inspectionAlertChannelReader()
+  )
 })
+inspectionAlertChannelReader = () => inspectionPackService.getAlertChannel()
 
 function readUiZoomFactor(): number {
   return clampUiZoomFactor(configService.get('uiZoomFactor'))
@@ -875,6 +910,10 @@ function agentRuntimeDeps(): AgentRuntimeDeps {
 
 /** 懒加载 Agent + 终端运行时（node-pty / ssh2） */
 const rt = () => ensureAgentRuntime(agentRuntimeDeps())
+inspectionSshExec = async (host, command, timeoutMs, stdin) => {
+  const { sshService } = await rt()
+  return sshService.execOnHost(host, command, timeoutMs, stdin)
+}
 
 let skillsChangedWired = false
 async function ensureSkillsChangedBridge(): Promise<void> {
@@ -3920,6 +3959,36 @@ ipcMain.handle('inspectionPack:getRunResult', async (_event, name: string, runId
 
 ipcMain.handle('inspectionPack:getRunReport', async (_event, runId: string) => {
   return runInspectionPack(() => inspectionPackService.getRunReport(runId))
+})
+
+ipcMain.handle('inspectionPack:exportReportFile', async (event, runId: string) => {
+  return runInspectionPack(async () => {
+    const report = await inspectionPackService.getRunReport(runId)
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const dialogOptions = {
+      title: '导出巡检报告',
+      defaultPath: `${runId}.md`,
+      filters: [{ name: 'Markdown', extensions: ['md'] }]
+    }
+    const result = win
+      ? await dialog.showSaveDialog(win, dialogOptions)
+      : await dialog.showSaveDialog(dialogOptions)
+    if (result.canceled || !result.filePath) return { canceled: true as const }
+    await fs.promises.writeFile(result.filePath, report.markdown, 'utf8')
+    return { canceled: false as const, filePath: result.filePath }
+  })
+})
+
+ipcMain.handle('inspectionPack:getAlertChannel', async () => {
+  return runInspectionPack(async () => inspectionPackService.getAlertChannel())
+})
+
+ipcMain.handle('inspectionPack:setAlertChannel', async (_event, config) => {
+  return runInspectionPack(async () => inspectionPackService.setAlertChannel(config))
+})
+
+ipcMain.handle('inspectionPack:testAlertChannel', async () => {
+  return runInspectionPack(() => inspectionPackService.testAlertChannel())
 })
 
 // 通知片：待发队列可查与手动补发；日报投递方法（定时触发挂点，后续任务台/定时器调用）。

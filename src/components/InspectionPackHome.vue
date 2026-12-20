@@ -1,17 +1,20 @@
 <script setup lang="ts">
 /**
- * 一键巡检主页区块（SmartPatrol 页头之下）：已注册系统列表、导入巡检包入口、
- * 每系统套餐选择（默认时点推荐并明示）与一键巡检（先过版本门）、
- * 执行中/执行后的流程式进度视图。数据与执行全部经 inspectionPack IPC。
+ * 一键巡检主页区块（SmartPatrol 页头之下）：已注册系统列表（启停、导出、注销）、
+ * 套餐与一键巡检、历史轮次对比、报告 Markdown、待授权定点补巡、异常项标误报、
+ * 告警通道与待发重试。数据与执行全部经 inspectionPack IPC。
  */
-import { onMounted } from 'vue'
-import { useInspectionPack } from '../composables/useInspectionPack'
+import { onMounted, ref } from 'vue'
+import { useInspectionPack, abnormalItems, pendingAuthorizationItems } from '../composables/useInspectionPack'
+import { useMarkdown } from '../composables/useMarkdown'
 import InspectionRunFlow from './InspectionRunFlow.vue'
 import type { InspectionPlanId } from '../../electron/services/inspection-pack/inspection-items'
+import type { AlertChannelMode, AlertImPlatform, WebhookFormat } from '../../electron/services/inspection-pack/inspection-alert-transport'
 
 const pack = useInspectionPack()
+const { renderMarkdown } = useMarkdown()
 const {
-  systems,
+  registrations,
   listError,
   importing,
   importError,
@@ -26,8 +29,21 @@ const {
   proposalError,
   decidingProposalId,
   reportMarkdown,
-  reportError
+  reportRunId,
+  reportError,
+  historyBySystem,
+  historyError,
+  compareLeft,
+  compareRight,
+  comparisonBySystem,
+  actionError,
+  pendingAlerts,
+  alertChannel,
+  alertChannelMessage
 } = pack
+
+const falseAlarmReason = ref<Record<string, string>>({})
+const channelOpen = ref(false)
 
 const SOURCE_LABELS: Record<string, string> = {
   drift: '漂移',
@@ -35,6 +51,30 @@ const SOURCE_LABELS: Record<string, string> = {
   solidify: '固化',
   manual: '手动'
 }
+
+const CHANNEL_MODES: Array<{ id: AlertChannelMode; label: string }> = [
+  { id: 'local', label: '只留本地' },
+  { id: 'im', label: '旗鱼 IM' },
+  { id: 'webhook', label: 'Webhook' },
+  { id: 'im+webhook', label: 'IM + Webhook' }
+]
+
+const IM_PLATFORMS: Array<{ id: '' | AlertImPlatform; label: string }> = [
+  { id: '', label: '最近联系人' },
+  { id: 'wecom', label: '企微' },
+  { id: 'dingtalk', label: '钉钉' },
+  { id: 'feishu', label: '飞书' },
+  { id: 'slack', label: 'Slack' },
+  { id: 'telegram', label: 'Telegram' },
+  { id: 'wechat', label: '微信' }
+]
+
+const WEBHOOK_FORMATS: Array<{ id: WebhookFormat; label: string }> = [
+  { id: 'generic', label: '通用 JSON' },
+  { id: 'wecom', label: '企微机器人' },
+  { id: 'dingtalk', label: '钉钉机器人' },
+  { id: 'feishu', label: '飞书机器人' }
+]
 
 function proposalTargetText(p: import('../../electron/services/inspection-pack/inspection-pack').PackageChangeProposal): string {
   const t = p.target
@@ -45,21 +85,45 @@ function proposalTargetText(p: import('../../electron/services/inspection-pack/i
   return `脚本 ${t.scriptName}`
 }
 
+function historyLabel(run: { runId: string; planLabel: string; finishedAt: number }): string {
+  const at = new Date(run.finishedAt)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+  return `${stamp} · ${run.planLabel} · ${run.runId.slice(0, 8)}`
+}
+
 onMounted(async () => {
   pack.subscribeRunEvents()
   await pack.loadSystems()
-  for (const reg of systems.value) {
+  await pack.loadAlertChannel()
+  await pack.loadPendingAlerts()
+  for (const reg of registrations.value) {
+    if (!reg.enabled) continue
     void pack.loadPlans(reg.name)
     void pack.loadProposals(reg.name)
+    void pack.loadHistory(reg.name)
   }
 })
 
 async function onImport(): Promise<void> {
   await pack.importFromDirectoryPicker()
-  for (const reg of systems.value) {
+  for (const reg of registrations.value) {
+    if (!reg.enabled) continue
     void pack.loadPlans(reg.name)
     void pack.loadProposals(reg.name)
+    void pack.loadHistory(reg.name)
   }
+}
+
+function onUnregister(name: string): void {
+  if (!window.confirm(`注销巡检包「${name}」？注册副本会从本机删掉。`)) return
+  void pack.unregisterPackage(name)
+}
+
+function onFalseAlarm(name: string, runId: string, itemId: string): void {
+  const reason = (falseAlarmReason.value[itemId] ?? '').trim()
+  if (!reason) return
+  void pack.markItemFalseAlarm(name, runId, itemId, reason)
 }
 </script>
 
@@ -67,9 +131,77 @@ async function onImport(): Promise<void> {
   <section class="pack-home">
     <div class="pack-home-head">
       <h2 class="pack-home-title">一键巡检</h2>
-      <button class="btn-import" :disabled="importing" @click="onImport">
-        {{ importing ? '导入中…' : '导入巡检包' }}
-      </button>
+      <div class="pack-head-actions">
+        <button class="btn-import" @click="channelOpen = !channelOpen">
+          {{ channelOpen ? '收起告警设置' : '告警通道' }}
+        </button>
+        <button class="btn-import" :disabled="importing" @click="onImport">
+          {{ importing ? '导入中…' : '导入巡检包' }}
+        </button>
+      </div>
+    </div>
+
+    <div v-if="channelOpen" class="pack-channel">
+      <div class="pack-proposals-title">告警怎么送出去</div>
+      <p class="pack-channel-hint">
+        红项即时推送，黄项先攒着，日报和「重发」时再一起发。本地 outbox 始终留一份，通道失败会进待发队列。
+      </p>
+      <label class="plan-select">
+        通道
+        <select
+          :value="alertChannel.mode"
+          @change="pack.updateAlertChannel({ mode: ($event.target as HTMLSelectElement).value as AlertChannelMode })"
+        >
+          <option v-for="mode in CHANNEL_MODES" :key="mode.id" :value="mode.id">{{ mode.label }}</option>
+        </select>
+      </label>
+      <label v-if="alertChannel.mode === 'im' || alertChannel.mode === 'im+webhook'" class="plan-select">
+        IM
+        <select
+          :value="alertChannel.imPlatform"
+          @change="pack.updateAlertChannel({ imPlatform: ($event.target as HTMLSelectElement).value as '' | AlertImPlatform })"
+        >
+          <option v-for="platform in IM_PLATFORMS" :key="platform.id" :value="platform.id">{{ platform.label }}</option>
+        </select>
+      </label>
+      <template v-if="alertChannel.mode === 'webhook' || alertChannel.mode === 'im+webhook'">
+        <label class="plan-select pack-channel-url">
+          Webhook
+          <input
+            :value="alertChannel.webhookUrl"
+            placeholder="https://..."
+            @input="pack.updateAlertChannel({ webhookUrl: ($event.target as HTMLInputElement).value })"
+          />
+        </label>
+        <label class="plan-select">
+          格式
+          <select
+            :value="alertChannel.webhookFormat"
+            @change="pack.updateAlertChannel({ webhookFormat: ($event.target as HTMLSelectElement).value as WebhookFormat })"
+          >
+            <option v-for="format in WEBHOOK_FORMATS" :key="format.id" :value="format.id">{{ format.label }}</option>
+          </select>
+        </label>
+      </template>
+      <div class="gate-actions">
+        <button @click="pack.saveAlertChannel()">保存</button>
+        <button @click="pack.testAlertChannel()">发送测试</button>
+      </div>
+      <div v-if="alertChannelMessage" class="pack-channel-msg">{{ alertChannelMessage }}</div>
+    </div>
+
+    <div class="pack-alerts">
+      <div class="pack-proposals-head">
+        <span class="pack-proposals-title">
+          待发告警 {{ pendingAlerts.count }} 条
+          <span v-if="pendingAlerts.yellowCount"> · 黄项攒批 {{ pendingAlerts.yellowCount }} 条</span>
+        </span>
+        <button @click="pack.retryAlerts()">重发待发 / 发出攒批</button>
+      </div>
+      <div v-if="pendingAlerts.lines.length === 0" class="pack-proposals-empty">没有待发，也没有攒着的黄项。</div>
+      <ul v-else class="issue-list">
+        <li v-for="(line, i) in pendingAlerts.lines" :key="i">{{ line }}</li>
+      </ul>
     </div>
 
     <div v-if="importError" class="pack-banner pack-banner-error">
@@ -79,22 +211,24 @@ async function onImport(): Promise<void> {
       </ul>
     </div>
     <div v-if="listError" class="pack-banner pack-banner-error">{{ listError }}</div>
+    <div v-if="actionError" class="pack-banner pack-banner-error">{{ actionError }}</div>
 
-    <div v-if="systems.length === 0" class="pack-empty">
+    <div v-if="registrations.length === 0" class="pack-empty">
       尚未导入任何巡检包。点右上角「导入巡检包」选择包目录（如金证做市商系统巡检包）即可开始。
     </div>
 
-    <div v-for="reg in systems" :key="reg.name" class="pack-system">
+    <div v-for="reg in registrations" :key="reg.name" class="pack-system">
       <div class="pack-system-main">
         <div class="pack-system-info">
           <span class="pack-system-name">{{ reg.name }}</span>
+          <span v-if="!reg.enabled" class="pack-disabled-tag">已停用</span>
           <span class="pack-system-meta">
             版本 {{ reg.registeredVersion }} ·
             {{ reg.source.kind === 'svn' ? 'SVN' : '文件夹' }}导入
           </span>
         </div>
         <div class="pack-system-actions">
-          <label class="plan-select">
+          <label v-if="reg.enabled" class="plan-select">
             套餐
             <select
               :value="planBySystem[reg.name]"
@@ -113,12 +247,18 @@ async function onImport(): Promise<void> {
             </select>
           </label>
           <button
+            v-if="reg.enabled"
             class="btn-start-pack"
             :disabled="startingBySystem[reg.name] || currentRun?.status === 'running'"
             @click="pack.startInspection(reg.name)"
           >
             一键巡检
           </button>
+          <button @click="pack.setPackageEnabled(reg.name, !reg.enabled)">
+            {{ reg.enabled ? '停用' : '启用' }}
+          </button>
+          <button @click="pack.exportPackageDir(reg.name)">导出</button>
+          <button @click="onUnregister(reg.name)">注销</button>
         </div>
       </div>
 
@@ -132,7 +272,48 @@ async function onImport(): Promise<void> {
         </div>
       </div>
 
-      <div class="pack-proposals">
+      <div v-if="reg.enabled" class="pack-history">
+        <div class="pack-proposals-head">
+          <span class="pack-proposals-title">历史轮次</span>
+          <button @click="pack.loadHistory(reg.name)">刷新</button>
+        </div>
+        <div v-if="(historyBySystem[reg.name] ?? []).length === 0" class="pack-proposals-empty">
+          还没有落盘的轮次。
+        </div>
+        <div v-else class="pack-history-row">
+          <select
+            :value="compareLeft[reg.name]"
+            @change="compareLeft[reg.name] = ($event.target as HTMLSelectElement).value"
+          >
+            <option v-for="run in historyBySystem[reg.name]" :key="run.runId" :value="run.runId">
+              {{ historyLabel(run) }}
+            </option>
+          </select>
+          <span>对比</span>
+          <select
+            :value="compareRight[reg.name]"
+            @change="compareRight[reg.name] = ($event.target as HTMLSelectElement).value"
+          >
+            <option value="">选另一轮</option>
+            <option v-for="run in historyBySystem[reg.name]" :key="`r-${run.runId}`" :value="run.runId">
+              {{ historyLabel(run) }}
+            </option>
+          </select>
+          <button @click="pack.compareHistory(reg.name)">看差异</button>
+          <button
+            v-if="compareLeft[reg.name]"
+            @click="pack.openReport(compareLeft[reg.name])"
+          >
+            打开左侧报告
+          </button>
+        </div>
+        <div v-if="historyError" class="pack-proposals-error">{{ historyError }}</div>
+        <ul v-if="(comparisonBySystem[reg.name] ?? []).length" class="issue-list">
+          <li v-for="(line, i) in comparisonBySystem[reg.name]" :key="i">{{ line }}</li>
+        </ul>
+      </div>
+
+      <div v-if="reg.enabled" class="pack-proposals">
         <div class="pack-proposals-head">
           <span class="pack-proposals-title">
             待确认变更建议（{{ (proposalsBySystem[reg.name] ?? []).length }}）
@@ -181,16 +362,43 @@ async function onImport(): Promise<void> {
         :run="currentRun"
       />
 
+      <div
+        v-if="currentRun && currentRun.packageName === reg.name && currentRun.status !== 'running'"
+        class="pack-followup"
+      >
+        <div
+          v-for="item in pendingAuthorizationItems(currentRun)"
+          :key="`auth-${item.itemId}`"
+          class="pack-followup-row"
+        >
+          <span>{{ item.itemId }} {{ item.name }} · 待授权</span>
+          <button @click="pack.resumePending(currentRun.id, [item.itemId])">定点补巡</button>
+        </div>
+        <div
+          v-for="item in abnormalItems(currentRun)"
+          :key="`bad-${item.itemId}`"
+          class="pack-followup-row"
+        >
+          <span>{{ item.itemId }} {{ item.name }} · 异常</span>
+          <input
+            v-model="falseAlarmReason[item.itemId]"
+            placeholder="误报原因"
+          />
+          <button @click="onFalseAlarm(reg.name, currentRun.id, item.itemId)">标为误报</button>
+        </div>
+      </div>
+
       <div v-if="currentRun && currentRun.packageName === reg.name && currentRun.status === 'finished'" class="pack-report-bar">
         <button class="btn-report" @click="pack.openReport(currentRun.id)">查看本轮报告</button>
-        <span v-if="reportError" class="pack-report-error">报告打开失败：{{ reportError }}</span>
+        <button class="btn-report" @click="pack.exportReport(currentRun.id)">导出报告</button>
+        <span v-if="reportError" class="pack-report-error">{{ reportError }}</span>
       </div>
-      <div v-if="reportMarkdown && currentRun && currentRun.packageName === reg.name" class="pack-report">
+      <div v-if="reportMarkdown && reportRunId && (currentRun?.packageName === reg.name || compareLeft[reg.name] === reportRunId)" class="pack-report">
         <div class="pack-report-head">
-          <span>巡检报告（Markdown 原文）</span>
+          <span>巡检报告</span>
           <button class="btn-report-close" @click="pack.closeReport()">收起</button>
         </div>
-        <pre class="pack-report-body">{{ reportMarkdown }}</pre>
+        <div class="pack-report-md" v-html="renderMarkdown(reportMarkdown)"></div>
       </div>
     </div>
   </section>
@@ -207,6 +415,11 @@ async function onImport(): Promise<void> {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 10px;
+}
+.pack-head-actions {
+  display: flex;
+  gap: 8px;
 }
 .pack-home-title {
   font-size: 16px;
@@ -251,14 +464,24 @@ async function onImport(): Promise<void> {
   font-weight: 600;
   margin-right: 8px;
 }
+.pack-disabled-tag {
+  font-size: 12px;
+  margin-right: 8px;
+  color: #8c8c8c;
+}
 .pack-system-meta {
   font-size: 12px;
   opacity: 0.7;
 }
-.pack-system-actions {
+.pack-system-actions,
+.pack-history-row,
+.pack-followup-row,
+.gate-actions,
+.pack-head-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .plan-select {
   font-size: 13px;
@@ -266,10 +489,32 @@ async function onImport(): Promise<void> {
   align-items: center;
   gap: 6px;
 }
+.pack-channel,
+.pack-alerts,
+.pack-history {
+  margin-top: 12px;
+  border: 1px dashed var(--border-color, #d9d9d9);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.pack-channel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.pack-channel-hint,
+.pack-channel-msg {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.8;
+}
+.pack-channel-url input {
+  min-width: 240px;
+}
 .gate-actions {
   margin-top: 8px;
-  display: flex;
-  gap: 8px;
 }
 button {
   cursor: pointer;
@@ -284,6 +529,7 @@ button {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
 }
 .pack-proposals-title {
   font-size: 13px;
@@ -325,6 +571,15 @@ button {
   display: flex;
   gap: 8px;
 }
+.pack-followup {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pack-followup-row {
+  font-size: 13px;
+}
 .pack-report-bar {
   margin-top: 10px;
   display: flex;
@@ -348,13 +603,38 @@ button {
   font-size: 13px;
   font-weight: 600;
 }
-.pack-report-body {
-  margin: 8px 0 0;
+.pack-report-md {
+  margin-top: 8px;
   max-height: 480px;
   overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.6;
+}
+.pack-report-md :deep(h1),
+.pack-report-md :deep(h2),
+.pack-report-md :deep(h3) {
+  font-size: 15px;
+  margin: 12px 0 6px;
+}
+.pack-report-md :deep(table) {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+}
+.pack-report-md :deep(th),
+.pack-report-md :deep(td) {
+  border: 1px solid var(--border-color, #d9d9d9);
+  padding: 4px 6px;
+  text-align: left;
+}
+.pack-report-md :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.pack-report-md :deep(pre) {
+  overflow: auto;
+  padding: 8px;
+  background: rgba(0, 0, 0, 0.04);
+  border-radius: 6px;
 }
 </style>

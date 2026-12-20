@@ -327,7 +327,7 @@ afterEach(async () => {
 
 describe('InspectionPackService · 守卫装配与审计落盘', () => {
   it('已登记脚本项通过、未登记脚本项守卫拦截；审计落盘且回放一致', async () => {
-    const svc = new InspectionPackService({ packagesRoot: root })
+    const svc = new InspectionPackService({ packagesRoot: root, useStubExecutor: true })
     const engine = (
       svc as unknown as { runEngine: InspectionEngine }
     ).runEngine
@@ -347,7 +347,7 @@ describe('InspectionPackService · 守卫装配与审计落盘', () => {
   it('脚本文件存在但哈希与登记不符 → 守卫拦截（哈希绑定在服务装配层生效）', async () => {
     const dir = path.join(root, '样例系统')
     await writeFile(path.join(dir, 'scripts', 'collect.py'), 'print("tampered")', 'utf8')
-    const svc = new InspectionPackService({ packagesRoot: root })
+    const svc = new InspectionPackService({ packagesRoot: root, useStubExecutor: true })
     const engine = (
       svc as unknown as { runEngine: InspectionEngine }
     ).runEngine
@@ -360,7 +360,7 @@ describe('InspectionPackService · 守卫装配与审计落盘', () => {
   })
 
   it('resumeInspectionRun：轮次不存在抛 run-not-found', async () => {
-    const svc = new InspectionPackService({ packagesRoot: root })
+    const svc = new InspectionPackService({ packagesRoot: root, useStubExecutor: true })
     const err = await svc.resumeInspectionRun('run-nope', ['S-01']).catch((e: unknown) => e)
     expect((err as { code?: string }).code).toBe('run-not-found')
   })

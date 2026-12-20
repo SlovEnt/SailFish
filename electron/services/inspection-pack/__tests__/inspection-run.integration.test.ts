@@ -36,7 +36,7 @@ describe.skipIf(!hasRealPack)('联调 · 做市商真实包（扁平 package.yam
     const srcPack = path.join(sourceDir, '金证做市商系统')
     await cp(REAL_PACK_DIR, srcPack, { recursive: true })
 
-    const svc = new InspectionPackService({ packagesRoot: registryRoot })
+    const svc = new InspectionPackService({ packagesRoot: registryRoot, useStubExecutor: true })
     const registration = await svc.importPackage(srcPack)
     expect(registration.name).toBe('金证做市商系统')
     expect(registration.registeredVersion).toBe('v20261213.01')

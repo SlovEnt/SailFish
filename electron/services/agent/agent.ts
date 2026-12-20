@@ -5140,12 +5140,10 @@ export abstract class Agent {
     if (firstText) return completeIfCut(firstText, first)
     // 只有思考、没有正文：再问一次也多半还是在想，不为此多等一轮
     if (first?.thinkingOnly) return null
-    // 没带工具清单时，没有「转头去调工具」这条路，再问一次也是同一句
-    if (tools.length === 0) return null
 
-    // 模型没写正文、转头去调工具了。再要一次并禁止调用——部分 provider 在
-    // tool_choice='none' 下不再把 tools 计入 prompt，这一次拿不到缓存，
-    // 但比落空强。仍不给正文就交给调用方兜底。
+    // 模型没写正文（转头去调工具，或不带工具清单时只回了空正文）。再要一次
+    // 并禁止调用——部分 provider 在 tool_choice='none' 下不再把 tools 计入
+    // prompt，这一次拿不到缓存，但比落空强。仍不给正文就交给调用方兜底。
     log.warn(`${opts.purpose} returned no text (model chose tools); retrying with tool calls disabled`)
     const retried = await ask('none')
     const retriedText = textOf(retried)

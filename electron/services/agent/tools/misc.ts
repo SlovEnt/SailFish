@@ -18,6 +18,7 @@ import { executeConfigTool } from '../skills/config/executor'
 import { executeSkillCreatorTool } from '../skills/skill-creator/executor'
 import { executePersonalityTool } from '../skills/personality/executor'
 import { executePdfTool } from '../skills/pdf/executor'
+import { executeSoftwareDeployTool } from '../skills/software-deploy/executor'
 import { executeCodingTool } from '../skills/coding/executor'
 import { executeCuaTool } from '../skills/computer-use/executor'
 import { executeChartTool } from '../skills/chart/executor'
@@ -1487,6 +1488,10 @@ export async function executeSkillTool(
 
   if (toolName.startsWith('cua_')) {
     return executeCuaTool(toolName, id, args, toolCallId, config, executor)
+  }
+
+  if (toolName === 'deploy_runbook') {
+    return executeSoftwareDeployTool(toolName, id, args, toolCallId, config, executor)
   }
 
   return { success: false, output: '', error: t('error.unknown_tool', { name: toolName }) }

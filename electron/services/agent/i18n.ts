@@ -2094,6 +2094,12 @@ const translations = {
     'scope.state_yes': '在范围内',
     'scope.state_no': '不在范围内',
     'scope.denied_howto': '要操作范围外的目标，请让用户在输入框用 @主机 / @目录 把它加进这场对话的范围，或删掉范围里的条目解除锁定。',
+    'scope.denied_unclassified': '没有执行：工具 {target} 没有声明作用域，锁定后不能用。MCP、插件和未归类的工具都是这样。',
+    'scope.denied_desktop': '没有执行：工具 {target} 会操作整台电脑的桌面或浏览器，锁了目录之后框不住它。',
+    'scope.denied_remote_directories': '远端目录：\n{list}',
+    'ops.change_blocked': '没有执行',
+    'ops.rollback_advice': '失败回退',
+    'ops.backup_not_applied': '这条命令必须与批准原文一致，所以没有自动改写。变更前可以先执行下面的备份：',
     'scope.target_unbounded': '未限定目录（不限范围）',
 
     // exec 后台任务（assistant 模式 exec/await_exec 工具）
@@ -4431,6 +4437,12 @@ Calendar, Todo, Bitable, Drive and Wiki operations require the user's union_id:
     'scope.state_yes': 'in scope',
     'scope.state_no': 'out of scope',
     'scope.denied_howto': 'To work on a target outside this scope, ask the user to add it with @host / @dir in the composer, or to remove the scope entries to unlock.',
+    'scope.denied_unclassified': 'Not run: tool {target} has no scope declaration, so it cannot run while a scope is locked. This includes MCP, plugin, and any unclassified tool.',
+    'scope.denied_desktop': 'Not run: tool {target} operates the whole desktop or browser, which a directory lock cannot contain.',
+    'scope.denied_remote_directories': 'Remote directories:\n{list}',
+    'ops.change_blocked': 'Not run',
+    'ops.rollback_advice': 'Rollback',
+    'ops.backup_not_applied': 'This command must match the approved text exactly, so it was not rewritten. The backup below can be run first:',
     'scope.target_unbounded': 'no directory given (unbounded)',
 
     // exec background tasks (assistant mode exec/await_exec tools)

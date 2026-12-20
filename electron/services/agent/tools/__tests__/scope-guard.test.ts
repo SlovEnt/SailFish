@@ -38,8 +38,11 @@ vi.mock('../../../config.service', () => ({
 }))
 
 import { checkToolScope, formatScopeDenial } from '../scope-guard'
+import { resolveScopePolicy } from '../scope-policy'
 import { getAgentTools } from '../../tools'
 import { getAllTerminalTools } from '../../skills/terminal/tools'
+import '../../skills'
+import { getAllSkills } from '../../skills/registry'
 import type { ToolExecutorConfig } from '../types'
 import type { SessionScope } from '@shared/types'
 
@@ -147,10 +150,55 @@ describe('checkToolScope', () => {
     expect(checkToolScope('sftp_get', { remote_path: '/tmp/a', local_path: path.join(root, 'a') }, 'pIn', exec)?.success).toBe(false)
   })
 
-  it('没声明作用域元数据的工具（技能/MCP/插件）不拦', () => {
+  it('没声明作用域的工具在锁定后拒绝；对话类工具和只锁主机时的桌面操作仍可用', () => {
     const exec = makeExecutor({ hosts: [HOST_A], directories: [inside] })
-    expect(checkToolScope('some_mcp_tool', { path: '/etc/passwd' }, 'p1', exec)).toBeUndefined()
+    expect(checkToolScope('some_mcp_tool', { path: '/etc/passwd' }, 'p1', exec)?.success).toBe(false)
+    expect(checkToolScope('mcp_remote_shell', { command: 'id' }, 'p1', exec)?.success).toBe(false)
+    expect(checkToolScope('plugin_files_write', { path: '/etc/passwd' }, 'p1', exec)?.success).toBe(false)
     expect(checkToolScope('ask_user', { question: '?' }, 'p1', exec)).toBeUndefined()
+    expect(checkToolScope('cua_click', { x: 1, y: 2 }, 'p1', exec)?.success).toBe(false)
+    expect(checkToolScope('word_read', { path: path.join(inside, 'a.docx') }, 'p1', exec)).toBeUndefined()
+    expect(checkToolScope('word_read', { path: '/etc/passwd' }, 'p1', exec)?.success).toBe(false)
+
+    const hostOnly = makeExecutor({ hosts: [HOST_A], directories: [] })
+    expect(checkToolScope('cua_click', { x: 1, y: 2 }, 'p1', hostOnly)).toBeUndefined()
+    expect(checkToolScope('browser_goto', { url: 'https://example.com' }, 'p1', hostOnly)).toBeUndefined()
+  })
+
+  it('sftp 多主机分发：范围外的会话拒绝，范围内放行', () => {
+    const exec = makeExecutor({ hosts: [HOST_A], directories: [] }, {
+      pIn: { type: 'ssh', ssh: { host: '10.0.0.1', port: 22, username: 'ops' } }
+    })
+    expect(checkToolScope('sftp_put', {
+      local_path: '/tmp/a',
+      remote_path: '/opt/a',
+      targets: [{ session_id: 's1' }, { pane_id: 'pIn' }],
+    }, 'pIn', exec)).toBeUndefined()
+    expect(checkToolScope('sftp_put', {
+      local_path: '/tmp/a',
+      remote_path: '/opt/a',
+      targets: [{ session_id: 's2' }],
+    }, 'pIn', exec)?.success).toBe(false)
+    expect(checkToolScope('sftp_put', {
+      local_path: '/tmp/a',
+      remote_path: '/opt/a',
+      targets: [{ session_id: 's1' }, { session_id: 's2' }],
+      only_failed_ids: ['s1'],
+    }, 'pIn', exec)).toBeUndefined()
+  })
+
+  it('已注册的内置工具在锁定后都有分类，不会掉进默认放行', () => {
+    const tools = [
+      ...getAgentTools(),
+      ...getAgentTools(undefined, { mode: 'ssh' }),
+      ...getAgentTools(undefined, { mode: 'assistant' }),
+      ...getAgentTools(undefined, { mode: 'local' }),
+      ...getAllSkills().flatMap(skill => skill.tools),
+    ]
+    const missing = tools
+      .filter(tool => resolveScopePolicy(tool.function.name, (tool as { _meta?: Parameters<typeof resolveScopePolicy>[1] })._meta).kind === 'unclassified')
+      .map(tool => tool.function.name)
+    expect([...new Set(missing)]).toEqual([])
   })
 
   it('拒绝文案：被拒目标、当前作用域清单、加白/解锁办法都在', () => {

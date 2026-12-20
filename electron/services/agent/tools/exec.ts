@@ -20,6 +20,7 @@
 import * as os from 'os'
 import { t } from '../i18n'
 import { assessCommandRiskDetailed, analyzeCommand } from '../risk-assessor'
+import { reviewDailyOpsCommand, wrapWithBackup } from '../../ops-safety/daily-change'
 import { auditContextFromConfig } from '../audit-context-from-config'
 import { commandNeedsConfirm, isSubAgentBlocked, formatHardBlockedMessage } from '../command-audit/confirm-policy'
 import { resolveCommandToolConfirmation } from '../allowlist/resolve-command-confirm'
@@ -394,9 +395,22 @@ export async function executeCommandDirect(
   config: AgentConfig,
   executor: ToolExecutorConfig
 ): Promise<ToolResult> {
-  const command = args.command as string
+  let command = args.command as string
   if (!command) {
     return { success: false, output: '', error: t('hint.command_empty') }
+  }
+
+  const opsReview = reviewDailyOpsCommand(command)
+  if (opsReview.decision === 'block') {
+    const errorMsg = `${t('ops.change_blocked')}: ${opsReview.detail}`
+    executor.addStep({
+      type: 'tool_call',
+      content: `🚫 ${command}`,
+      toolName: 'exec',
+      toolArgs: { command },
+      riskLevel: 'blocked',
+    })
+    return { success: false, output: '', error: errorMsg }
   }
 
   const skillId = typeof args.skill_id === 'string' ? args.skill_id.trim() : ''
@@ -503,6 +517,9 @@ export async function executeCommandDirect(
     }
   }
 
+  if (process.platform !== 'win32' && opsReview.prelude) {
+    command = wrapWithBackup(command, opsReview)
+  }
   const manager = getExecManager()
   const task = manager.spawn({ command, cwd, maxSeconds, env: skillEnv, owner: executor.agentId, description })
   if (isTrue(args.service)) manager.markService(task)

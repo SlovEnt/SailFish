@@ -5,6 +5,7 @@
 import stripAnsi from 'strip-ansi'
 import { t } from '../i18n'
 import { assessCommandRiskDetailed, analyzeCommand, isSudoCommand, detectPasswordPrompt } from '../risk-assessor'
+import { reviewDailyOpsCommand, wrapWithBackup } from '../../ops-safety/daily-change'
 import { auditContextFromConfig } from '../audit-context-from-config'
 import { commandNeedsConfirm, isSubAgentBlocked, formatHardBlockedMessage } from '../command-audit/confirm-policy'
 import { resolveCommandToolConfirmation } from '../allowlist/resolve-command-confirm'
@@ -70,6 +71,25 @@ export async function executeCommand(
   let command = args.command as string
   if (!command) {
     return { success: false, output: '', error: t('hint.command_empty') }
+  }
+
+  const opsReview = reviewDailyOpsCommand(command)
+  if (opsReview.decision === 'block') {
+    const errorMsg = `${t('ops.change_blocked')}: ${opsReview.detail}`
+    executor.addStep({
+      type: 'tool_call',
+      content: `🚫 ${command}`,
+      toolName: 'execute_command',
+      toolArgs: { command },
+      riskLevel: 'blocked',
+    })
+    executor.addStep({
+      type: 'tool_result',
+      content: errorMsg,
+      toolName: 'execute_command',
+      toolResult: errorMsg,
+    })
+    return { success: false, output: '', error: errorMsg }
   }
 
   // 检查命令长度（PTY canonical mode 下 MAX_CANON 截断风险，按平台/模式动态阈值）
@@ -202,6 +222,17 @@ export async function executeCommand(
       })
       return confirm.result
     }
+  }
+
+  const windowsLocal = !isSsh && process.platform === 'win32'
+  if (!windowsLocal && opsReview.prelude) {
+    command = wrapWithBackup(command, opsReview)
+  } else if (opsReview.decision === 'advise' && opsReview.detail) {
+    executor.addStep({
+      type: 'tool_result',
+      content: `${t('ops.rollback_advice')}: ${opsReview.detail}`,
+      toolName: 'execute_command',
+    })
   }
 
   // 策略3: 限时执行

@@ -29,6 +29,16 @@ import { ResumableUploadError } from '../../sftp.service'
 import { TOOL_EXECUTION_TIMEOUT_MS } from '../tool-timeout'
 import { MAX_WAIT_SECONDS, type BackgroundWatch } from '../background-watch'
 import { riskNeedsConfirm } from '../command-audit/confirm-policy'
+import { assessRemoteWritePath, remoteWritePolicyFor } from '../../ops-safety/remote-path'
+import {
+  mapPool,
+  planDistribution,
+  summarizeDistribution,
+  SFTP_DISTRIBUTE_CONCURRENCY,
+  type DistributionHostResult,
+  type DistributionTarget,
+} from './sftp-distribute'
+import { getConfigService } from '../../config.service'
 
 /** 传输进度更新节流间隔（ms）——更短意义不大，渲染卡顿，prompt cache 也不喜欢 */
 const PROGRESS_THROTTLE_MS = 300
@@ -77,7 +87,28 @@ function formatResumableUploadFacts(result: ResumableUploadResult): string[] {
     `duration_ms: ${result.durationMs}`
   ]
   if (result.checksumMethod) lines.push(`checksum_method: ${result.checksumMethod}`)
+  if (result.checksumTool) lines.push(`checksum_tool: ${result.checksumTool}`)
+  if (result.checksumAlgorithm) lines.push(`checksum_algorithm: ${result.checksumAlgorithm}`)
+  if (result.checksumAlgorithm && result.checksumAlgorithm !== 'sha256') {
+    lines.push(`checksum_note: 远端没有 SHA-256 工具，已用 ${result.checksumAlgorithm} 在远端完成校验，没有把文件读回本地`)
+  }
   return lines
+}
+
+function remotePolicy(config: AgentConfig, executor: ToolExecutorConfig) {
+  const scope = executor.getSessionScope?.()
+  const hostLocked = !!scope && (scope.hosts.length > 0 || scope.localAllowed === false)
+  return remoteWritePolicyFor({
+    hostLocked,
+    remoteDirectories: scope?.remoteDirectories,
+    extraFreeDirs: config.commandRiskPolicy?.extraFreeDirs,
+  })
+}
+
+function rejectRemotePath(remotePath: string, config: AgentConfig, executor: ToolExecutorConfig): ToolResult | undefined {
+  const verdict = assessRemoteWritePath(remotePath, remotePolicy(config, executor))
+  if (verdict.ok) return undefined
+  return { success: false, output: '', error: verdict.reason }
 }
 
 /**
@@ -157,6 +188,13 @@ export async function sftpPut(
   if (!localPath || !remotePath) {
     return { success: false, output: '', error: t('sftp.path_required') }
   }
+
+  if (Array.isArray(args.targets) && args.targets.length > 0) {
+    return distributeSftpPut(localPath, remotePath, args, toolCallId, config, executor)
+  }
+
+  const remoteDenied = rejectRemotePath(remotePath, config, executor)
+  if (remoteDenied) return remoteDenied
 
   // 本地文件预检：必须存在且是文件，否则上传必失败，提前 bail 避免发起无意义连接
   let localStats: fs.Stats
@@ -302,7 +340,13 @@ export async function sftpPut(
   }
 
   const uploadDone = sftpService
-    .uploadResumable(ptyId, localPath, remotePath, transferId, { resume, overwrite })
+    .uploadResumable(ptyId, localPath, remotePath, transferId, {
+      resume,
+      overwrite,
+      mode: typeof args.mode === 'string' ? args.mode : undefined,
+      owner: typeof args.owner === 'string' ? args.owner : undefined,
+      group: typeof args.group === 'string' ? args.group : undefined,
+    })
     .then((result) => {
       settled = true
       finishSuccess = result
@@ -713,4 +757,112 @@ export async function sftpGet(
   } finally {
     sftpService.off('transfer-progress', onProgress)
   }
+}
+
+async function distributeSftpPut(
+  localPath: string,
+  remotePath: string,
+  args: Record<string, unknown>,
+  _toolCallId: string,
+  config: AgentConfig,
+  executor: ToolExecutorConfig
+): Promise<ToolResult> {
+  let localStats: fs.Stats
+  try {
+    localStats = fs.statSync(localPath)
+  } catch {
+    return { success: false, output: '', error: t('sftp.local_not_exists', { path: localPath }) }
+  }
+  if (!localStats.isFile()) {
+    return { success: false, output: '', error: t('sftp.local_not_file', { path: localPath }) }
+  }
+  const sftpService = executor.getSftpService?.()
+  if (!sftpService) return { success: false, output: '', error: t('error.sftp_not_initialized') }
+
+  const plan = planDistribution(args, remotePath)
+  const overwrite = args.overwrite === true
+  const resume = args.resume !== false
+  const mode = typeof args.mode === 'string' ? args.mode : undefined
+  const owner = typeof args.owner === 'string' ? args.owner : undefined
+  const group = typeof args.group === 'string' ? args.group : undefined
+
+  const uploaded = await mapPool(plan.run, SFTP_DISTRIBUTE_CONCURRENCY, async (target) => {
+    const denied = rejectRemotePath(target.remotePath, config, executor)
+    if (denied) {
+      return hostResult(target, 'failed', denied.error)
+    }
+    if (executor.isAborted()) return hostResult(target, 'failed', t('sftp.transfer_cancelled'))
+    const opened = await connectDistributionTarget(target, executor)
+    if ('error' in opened) return hostResult(target, 'failed', opened.error)
+    try {
+      if (!overwrite) {
+        const kind = await sftpService.exists(opened.key, target.remotePath)
+        if (kind !== false) {
+          return hostResult(target, 'failed', t('sftp.remote_exists_no_overwrite', { path: target.remotePath }))
+        }
+      }
+      const result = await sftpService.uploadResumable(
+        opened.key,
+        localPath,
+        target.remotePath,
+        newTransferId(),
+        { resume, overwrite, mode, owner, group }
+      )
+      return hostResult(target, 'success', undefined, formatResumableUploadFacts(result).join('\n'))
+    } catch (error) {
+      const message = error instanceof Error ? error.message : t('sftp.upload_failed')
+      return hostResult(target, 'failed', message)
+    } finally {
+      if (opened.close) {
+        try { await sftpService.disconnect(opened.key) } catch { /* 分发连接用完即关 */ }
+      }
+    }
+  })
+
+  const all = [...uploaded, ...plan.skipped]
+  const output = summarizeDistribution(all)
+  const failed = all.some(item => item.status === 'failed')
+  if (uploaded.length === 0 && !failed) {
+    return { success: true, output }
+  }
+  return failed
+    ? { success: false, output, error: '部分主机上传失败' }
+    : { success: true, output }
+}
+
+function hostResult(
+  target: DistributionTarget,
+  status: DistributionHostResult['status'],
+  error?: string,
+  detail?: string
+): DistributionHostResult {
+  return { id: target.id, kind: target.kind, remotePath: target.remotePath, status, error, detail }
+}
+
+async function connectDistributionTarget(
+  target: DistributionTarget,
+  executor: ToolExecutorConfig
+): Promise<{ key: string; close: boolean } | { error: string }> {
+  const sftpService = executor.getSftpService?.()
+  if (!sftpService) return { error: t('error.sftp_not_initialized') }
+  if (target.kind === 'pane') {
+    const conn = await ensureSftpConnected(target.id, executor, 'sftp_put')
+    if (!conn.ok) return { error: conn.result.error || t('error.ssh_config_unavailable') }
+    return { key: target.id, close: false }
+  }
+  const session = getConfigService().getSshSessions().find(item => item.id === target.id)
+  if (!session) return { error: `找不到已保存的 SSH 会话 ${target.id}` }
+  const key = `sftp-dist-${target.id}`
+  if (!sftpService.hasSession(key)) {
+    await sftpService.connect(key, {
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      password: session.password,
+      privateKeyPath: session.privateKeyPath,
+      passphrase: session.passphrase,
+    })
+    return { key, close: true }
+  }
+  return { key, close: false }
 }

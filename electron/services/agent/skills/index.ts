@@ -39,4 +39,5 @@ import './chinese-document-regulation'
 import './coding'
 import './archive'
 import './computer-use'
+import './software-deploy'
 

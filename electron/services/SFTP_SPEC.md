@@ -23,7 +23,7 @@ SFTP 文件传输服务。基于 SSH 会话提供文件系统操作——浏览�
 | `async stat(sessionId, remotePath): Promise<FileStats \| null>` | 获取远程文件属性 | agent/tools |
 | `async exists(sessionId, remotePath): Promise<false \| "d" \| "-" \| "l">` | 检查路径存在及类型 | agent/tools |
 | `async upload(sessionId, local, remote, transferId): Promise<void>` | 上传单文件（fastPut 直传，无续传无校验） | UI 文件管理 |
-| `async uploadResumable(sessionId, local, remote, transferId, options?): Promise<ResumableUploadResult>` | 断点续传上传：写 `.part` → 校验 SHA-256 → 改名落名；失败抛 `ResumableUploadError` 携带现场 | agent/tools（sftp_put） |
+| `async uploadResumable(sessionId, local, remote, transferId, options?): Promise<ResumableUploadResult>` | 断点续传上传：写 `.part` → 远端摘要校验 → 改名落名；可选 chmod/chown。失败抛 `ResumableUploadError` 携带现场 | agent/tools（sftp_put） |
 | `async download(sessionId, remote, local, transferId): Promise<void>` | 下载单文件 | agent/tools |
 | `async uploadDir(sessionId, localDir, remoteDir): Promise<void>` | 上传整个目录 | agent/tools |
 | `async downloadDir(sessionId, remoteDir, localDir): Promise<void>` | 下载整个目录 | agent/tools |
@@ -82,3 +82,5 @@ interface TransferProgress {
 - **续传写禁用 `'w'` + start**——ssh2 的 `'w'` 映射 TRUNC，先截断再偏移写会把半截文件前半段清成空洞；续传必须用 `'r+'` 定位写（整传才用 `'w'`）
 - **校验不过不落名**——`uploadResumable` 只在 SHA-256 一致后才把 `.part` 改名到目标路径；校验不一致时删 `.part` 并报错，目标路径上永不出现半截/坏文件
 - **续传前提是远程 exec + Unix**——探测（`uname -s`）不通过（Windows 远程、exec 受限）时回退 fastPut 直传，结果 `mode: 'legacy'` 并注明未校验，不得假装续传/校验过
+- **远端摘要优先，读回是最后手段**——依次尝试 sha256sum、shasum、python3、python、openssl dgst、perl；都没有再用 md5sum 或 cksum+大小。结果写明 checksum_tool 和 checksum_algorithm。只有这些都失败才 SFTP 读回算 SHA-256
+- **权限在落名之后**——options.mode / owner / group 只在文件已经落到目标路径后执行。失败时文件还在，错误里说明权限或属主没改成

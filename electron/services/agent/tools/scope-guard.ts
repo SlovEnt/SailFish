@@ -1,9 +1,11 @@
 /**
  * 作用域守卫：工具真正执行前，按这场对话的 `@` 锁定核对它要动手的目标。
  *
- * 只读工具自己的 `_meta` 声明决定核对方式（hostScope / scopeCheck / scopePathFields），
- * 判定本身在 session-scope 里（与伙计 RemoteGrant 同一口径）。没锁、工具没声明、或
- * 目标认不出来（窗格已不在等，工具自己会报错）时放行到工具原有流程。
+ * 没锁过：不拦截。
+ * 锁了之后：工具必须已分类（_meta 的 hostScope / scopeCheck / scopePathFields，
+ * 或 scope-policy 里的豁免、桌面、本机文件）。MCP、插件和任何没分类的工具直接拒绝。
+ * 判定本身在 session-scope 里（与伙计 RemoteGrant 同一口径）。
+ * 目标认不出来（窗格已不在）时，锁了机器就不放行。
  */
 import * as os from 'os'
 import type { SessionScope } from '@shared/types'
@@ -13,6 +15,8 @@ import { t } from '../i18n'
 import { SessionScopeLock, scopeLockOf, type ScopeVerdict } from '../session-scope'
 import { getMetaByName } from '../tool-metadata'
 import { announcedLocalCwd, resolveToolLocalPath } from './file'
+import { resolveScopePolicy } from './scope-policy'
+import { effectiveDistributionTargets } from './sftp-distribute'
 import type { ToolExecutorConfig, ToolResult } from './types'
 import { resolveTargetPtyId } from './utils'
 
@@ -27,15 +31,64 @@ export function checkToolScope(
   const lock = scopeLockOf(executor.getSessionScope?.())
   if (!lock) return undefined
   const meta = getMetaByName(executor.getToolCatalog?.(), toolName)
-  if (!meta) return undefined
+  const policy = resolveScopePolicy(toolName, meta)
+
+  if (policy.kind === 'exempt') return undefined
+  if (policy.kind === 'unclassified') {
+    log.warn(`作用域拦截 ${toolName}: 未分类`)
+    return {
+      success: false,
+      output: '',
+      error: formatScopeDenial(lock.raw, { kind: 'unclassified', target: toolName }),
+    }
+  }
+  if (policy.kind === 'desktop') {
+    if (!lock.localAllowed) {
+      return {
+        success: false,
+        output: '',
+        error: formatScopeDenial(lock.raw, { kind: 'local', target: 'local' }),
+      }
+    }
+    if (lock.dirLocked) {
+      log.warn(`作用域拦截 ${toolName}: 桌面操作不能限制在锁定目录内`)
+      return {
+        success: false,
+        output: '',
+        error: formatScopeDenial(lock.raw, { kind: 'desktop', target: toolName }),
+      }
+    }
+    return undefined
+  }
 
   const verdicts: Array<ScopeVerdict | undefined> = []
 
-  if (meta.hostScope === 'pane') {
+  if (policy.kind === 'local-files') {
+    if (lock.hostLocked && !lock.localAllowed) verdicts.push(lock.checkLocal())
+    if (lock.dirLocked) {
+      let sawPath = false
+      for (const field of policy.fields) {
+        const raw = args[field]
+        if (typeof raw !== 'string' || !raw.trim()) continue
+        sawPath = true
+        const resolved = resolveToolLocalPath(raw, defaultPtyId ?? '', executor)
+        if (resolved) verdicts.push(lock.checkLocalPath(resolved, os.homedir()))
+      }
+      if (!sawPath && policy.requireWhenDirLocked) {
+        verdicts.push({ allowed: false, deny: { kind: 'directory', target: t('scope.target_unbounded') } })
+      }
+    }
+  }
+
+  const declared = policy.kind === 'declared' ? meta : undefined
+  const targetsPresent = declared?.scopeCheck === 'remoteTargets'
+    && effectiveDistributionTargets(args).length > 0
+
+  if (declared?.hostScope === 'pane' && !targetsPresent) {
     verdicts.push(checkPane(lock, resolveTargetPtyId(args, defaultPtyId ?? '') || undefined, executor))
   }
 
-  switch (meta.scopeCheck) {
+  switch (declared?.scopeCheck) {
     case 'local':
       verdicts.push(lock.checkLocal())
       verdicts.push(checkExecCwd(lock, args, defaultPtyId, executor))
@@ -46,14 +99,20 @@ export function checkToolScope(
     case 'dispatchHosts':
       verdicts.push(checkDispatchHosts(lock, args))
       break
+    case 'remoteTargets':
+      verdicts.push(checkRemoteTargets(lock, args, defaultPtyId, executor))
+      break
+    case 'remoteHostArg':
+      verdicts.push(checkRemoteHostArg(lock, args))
+      break
   }
 
-  if (meta.scopePathFields) {
-    for (const field of meta.scopePathFields) {
+  if (declared?.scopePathFields) {
+    for (const field of declared.scopePathFields) {
       const raw = args[field]
       if (typeof raw !== 'string' || !raw.trim()) {
         // 字段缺省按「不限范围」理解的工具：目录锁定后缺省即拒绝，不能跳过核对
-        if (meta.scopePathRequired && lock.dirLocked) {
+        if (declared.scopePathRequired && lock.dirLocked) {
           verdicts.push({ allowed: false, deny: { kind: 'directory', target: t('scope.target_unbounded') } })
         }
         continue
@@ -169,6 +228,38 @@ function checkPaneOpen(
   }
 }
 
+/** 多主机分发：每个 pane_id / session_id 都要在作用域内。only_failed_ids 收窄后，只核对真正会跑的那些。 */
+function checkRemoteTargets(
+  lock: SessionScopeLock,
+  args: Record<string, unknown>,
+  defaultPtyId: string | undefined,
+  executor: ToolExecutorConfig
+): ScopeVerdict | undefined {
+  const targets = effectiveDistributionTargets(args)
+  if (targets.length === 0) return undefined
+  for (const target of targets) {
+    if (target.kind === 'pane') {
+      const verdict = checkPane(lock, target.id, executor)
+      if (verdict && !verdict.allowed) return verdict
+      continue
+    }
+    const verdict = lock.checkSession(target.id, sessionAddress(target.id))
+    if (!verdict.allowed) return verdict
+  }
+  void defaultPtyId
+  return undefined
+}
+
+/** remote_exec 的 host 参数是已存会话 id */
+function checkRemoteHostArg(
+  lock: SessionScopeLock,
+  args: Record<string, unknown>
+): ScopeVerdict | undefined {
+  const host = typeof args.host === 'string' ? args.host.trim() : ''
+  if (!host) return undefined
+  return lock.checkSession(host, sessionAddress(host))
+}
+
 /** 派伙计：名单里每台已存会话都必须在本场作用域内（伙计自己的授权流程照旧，这里只多一道上限） */
 function checkDispatchHosts(
   lock: SessionScopeLock,
@@ -199,17 +290,21 @@ function checkDispatchHosts(
 /** 拒绝文案：被拒的目标、当前作用域、怎么加白或解锁，一次说清 */
 export function formatScopeDenial(
   scope: SessionScope,
-  deny: { kind: 'host' | 'directory' | 'local'; target: string }
+  deny: { kind: 'host' | 'directory' | 'local' | 'unclassified' | 'desktop'; target: string }
 ): string {
   const hostList = scope.hosts.map(h => `- ${h.name}（${h.address}）`).join('\n')
   const dirList = scope.directories.map(d => `- ${d}`).join('\n')
+  const remoteList = (scope.remoteDirectories ?? []).map(d => `- ${d}`).join('\n')
   const parts: string[] = []
   if (deny.kind === 'host') parts.push(t('scope.denied_host', { target: deny.target }))
   else if (deny.kind === 'directory') parts.push(t('scope.denied_directory', { target: deny.target }))
+  else if (deny.kind === 'unclassified') parts.push(t('scope.denied_unclassified', { target: deny.target }))
+  else if (deny.kind === 'desktop') parts.push(t('scope.denied_desktop', { target: deny.target }))
   else parts.push(t('scope.denied_local'))
   parts.push(t('scope.denied_scope_title'))
   if (scope.hosts.length > 0) parts.push(t('scope.denied_hosts', { list: hostList }))
   if (scope.directories.length > 0) parts.push(t('scope.denied_directories', { list: dirList }))
+  if (remoteList) parts.push(t('scope.denied_remote_directories', { list: remoteList }))
   parts.push(t('scope.denied_local_state', { state: t(scope.localAllowed === false ? 'scope.state_no' : 'scope.state_yes') }))
   parts.push(t('scope.denied_howto'))
   return parts.join('\n')

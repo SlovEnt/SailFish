@@ -97,7 +97,7 @@ export const terminalOnlyTools: ToolDefinition[] = [
         }
       }
     },
-    _meta: { parallelizable: true, allowedForSubAgent: false }
+    _meta: { parallelizable: true, allowedForSubAgent: false, hostScope: 'pane' }
   } as ToolDefinitionWithMeta,
   {
     type: 'function',
@@ -118,7 +118,7 @@ export const terminalOnlyTools: ToolDefinition[] = [
         }
       }
     },
-    _meta: { parallelizable: true, allowedForSubAgent: false }
+    _meta: { parallelizable: true, allowedForSubAgent: false, hostScope: 'pane' }
   } as ToolDefinitionWithMeta,
   {
     type: 'function',

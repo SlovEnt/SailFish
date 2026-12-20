@@ -24,6 +24,7 @@ import { isHardBlocked, riskNeedsConfirm } from '../command-audit/confirm-policy
 import { getSystemPathSeverity, getWorkspaceZone } from '../command-audit/workspace-guard'
 import type { RiskLevel } from '@shared/types/agent'
 import { getWorkspacePath, getScratchPath } from '../workspace-paths'
+import { assessRemoteWritePath, remoteWritePolicyFor } from '../../ops-safety/remote-path'
 import { isAbortError } from '../../../utils/abort'
 import { externalizeToolOutput, externalizeFailedError } from '../tool-output-externalize'
 
@@ -2337,6 +2338,17 @@ export async function writeRemoteTextFile(
 
   if (!filePath) {
     return { success: false, output: '', error: t('error.file_path_required') }
+  }
+
+  {
+    const scope = executor.getSessionScope?.()
+    const hostLocked = !!scope && (scope.hosts.length > 0 || scope.localAllowed === false)
+    const verdict = assessRemoteWritePath(filePath, remoteWritePolicyFor({
+      hostLocked,
+      remoteDirectories: scope?.remoteDirectories,
+      extraFreeDirs: config.commandRiskPolicy?.extraFreeDirs,
+    }))
+    if (!verdict.ok) return { success: false, output: '', error: verdict.reason }
   }
 
   const validModes = ['create', 'overwrite', 'append']

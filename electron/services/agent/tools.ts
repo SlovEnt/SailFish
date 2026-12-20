@@ -187,8 +187,16 @@ export interface ToolMeta {
    * - 'local'：目标恒为本机（本机命令）；参数里的 cwd 一并按本机目录核对
    * - 'paneOpen'：会新开连接（开窗/分屏），目标在 target 参数里；focus/ensure_connected 按 pane_id 核对
    * - 'dispatchHosts'：参数里带一批已存会话 id（tasks/batch 条目的 hosts），逐个核对
+   * - 'remoteTargets'：sftp 多主机分发的 targets（pane_id / session_id）；没有 targets 时不额外核对
+   * - 'remoteHostArg'：参数 host 是已存会话 id
    */
-  scopeCheck?: 'local' | 'paneOpen' | 'dispatchHosts'
+  scopeCheck?: 'local' | 'paneOpen' | 'dispatchHosts' | 'remoteTargets' | 'remoteHostArg'
+
+  /**
+   * 明确声明本工具不对本机目录、远程主机或桌面动手。
+   * 锁定后，既没有这项、也没有 hostScope / scopeCheck / scopePathFields 的工具会被拒绝。
+   */
+  scopeExempt?: boolean
 
   /**
    * 参数里的本机路径字段：锁定目录后，这些字段解析出的本机路径必须落在锁定目录内。
@@ -1107,7 +1115,11 @@ ${execWaitAndUsage}`
 行为：远程已存在时除非 overwrite=true 否则报错；上传成功后不再回写终端，避免污染输出。
 
 传输口径（Linux/Unix 远程主机）：上传先写远程临时文件 <remote_path>.part，全部字节传完并通过 SHA-256 校验后才改名落到目标路径——目标路径上不会出现半截文件。中途中断（断线、超时、取消）后，以相同参数再次调用会接着 .part 的已有进度续传，不重头再来；resume=false 时删掉半截重新整传。成功结果包含 SHA-256 校验结论，校验不一致的文件不会落名；安装包、镜像等大文件以本工具返回的校验通过为准（终端 scp 没有续传、没有校验，还占着终端且输出不可靠）。
-续传与校验要求远程主机能执行 sha256sum（Linux/Unix）。Windows 远程主机走兼容直传：无续传、无校验，结果里会如实注明。
+续传与校验优先在远端完成。Linux/Unix 上依次尝试 sha256sum、shasum、python3、python、openssl、perl；这些都没有时再用 md5sum，或 cksum 加文件大小。只有远端完全算不出摘要时才把文件读回本地。结果里的 checksum_tool / checksum_algorithm 写明实际用了哪一种。Windows 远程主机走兼容直传：无续传、无校验，结果里会如实注明。
+
+多台主机分发时传 targets（每项 pane_id 或 session_id，remote_path 可省略并沿用顶层 remote_path）。结果按主机给出成功或失败原因。only_failed_ids 里放上次结果的 failed_host_ids 时，只重跑这些主机。mode 是落名后的八进制权限（如 0644），owner / group 是落名后的属主。
+
+远端路径：没锁作用域时拒绝写入 /proc、/sys、/dev、/boot、/bin、/sbin、/lib 等系统位置。锁了主机后只允许写入部署目录（/opt、/home、/tmp、/usr/local 等），或本场作用域 remoteDirectories、额外自由区里点名的目录。
 
 **窗格选择**：本工具只能针对 SSH 窗格执行。当前默认窗格是 SSH 时直接用；是本地终端时必须先 manage_pane(action=list) 找到 SSH 窗格的 ptyId（或用 manage_pane action=split 创建一个），再通过 pane_id 指定。`,
         parameters: {
@@ -1131,7 +1143,36 @@ ${execWaitAndUsage}`
             },
             wait_seconds: {
               type: 'number',
-              description: '前台最多等待秒数（默认 15，0 = 立即转后台，最大 180）。超时或用户发来新消息时自动转后台继续上传，不阻塞对话，完成后自动通知。'
+              description: '前台最多等待秒数（默认 15，0 = 立即转后台，最大 180）。超时或用户发来新消息时自动转后台继续上传，不阻塞对话，完成后自动通知。多主机分发时整批等待，不逐台转后台。'
+            },
+            targets: {
+              type: 'array',
+              description: '多主机分发目标。每项含 pane_id 或 session_id，remote_path 可省略。不传则只上传到当前 SSH 窗格。',
+              items: {
+                type: 'object',
+                properties: {
+                  pane_id: { type: 'string', description: '已打开的 SSH 窗格 ptyId' },
+                  session_id: { type: 'string', description: '已保存的 SSH 会话 id' },
+                  remote_path: { type: 'string', description: '这台主机上的目标绝对路径。省略则用顶层 remote_path' }
+                }
+              }
+            },
+            only_failed_ids: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '只重跑这些主机。取值是上次分发结果里的 failed_host_ids（pane_id 或 session_id）。不传则 targets 里的主机都传。'
+            },
+            mode: {
+              type: 'string',
+              description: '落名后的权限，八进制，如 644 或 0755。不传则不改权限。'
+            },
+            owner: {
+              type: 'string',
+              description: '落名后的属主用户名。不传则不改属主。'
+            },
+            group: {
+              type: 'string',
+              description: '落名后的属组。只在同时给了 owner 时生效。'
             },
             pane_id: {
               type: 'string',
@@ -1146,6 +1187,7 @@ ${execWaitAndUsage}`
         supportedModes: ['local', 'ssh'],
         phase: 'writing_file',
         hostScope: 'pane',
+        scopeCheck: 'remoteTargets',
         scopePathFields: ['local_path'],
         // 大文件按大小放宽单次执行的等待上限（600 秒基础 + 大小/保守速率），
         // 解析处统一封顶 4 小时；其他工具不受影响
@@ -1624,6 +1666,7 @@ sessionId 也可以写进 dispatch_agents 的 hosts，让伙计在后台连那�
       _meta: {
         supportedModes: ['assistant'],
         requiresRemoteAccess: true,
+        scopeCheck: 'remoteHostArg',
         parallelizable: true,
         argRole: { summaryLine: 'command' },
         streamDisplay: { titleKey: 'tool.remote_exec', titleField: 'command' },

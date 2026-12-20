@@ -25,6 +25,7 @@
  * 不是形式化证明；它与执行身份层（OS 级只读账号，本棒未接真实 SSH、
  * 落点见回报）与审计回放层合起来才是完整保证。
  */
+import { detectCatastrophicCommand } from '../ops-safety/daily-change'
 
 export type GuardDecisionKind = 'admit' | 'block' | 'needs-human'
 
@@ -1077,6 +1078,8 @@ function evaluateSegment(seg: ScannedSegment, ctx: GuardContext): GuardDecision 
 
 /** 一条完整命令（可含管道/逻辑连接/命令替换）的守卫判定。 */
 export function evaluateCommand(command: string, ctx: GuardContext): GuardDecision {
+  const catastrophic = detectCatastrophicCommand(command)
+  if (catastrophic) return block(catastrophic.reasonCode, catastrophic.detail)
   const scanned = scanCommand(command)
   let result = admit('readonly-whitelist', '空命令')
   for (const sub of scanned.substitutions) {

@@ -4,6 +4,7 @@
  */
 import type { ToolResult, ToolExecutorConfig } from './types'
 import { t } from '../i18n'
+import { reviewDailyOpsCommand } from '../../ops-safety/daily-change'
 
 export async function remoteExecTool(args: Record<string, unknown>, executor: ToolExecutorConfig): Promise<ToolResult> {
   const access = executor.getRemoteAccess?.()
@@ -14,8 +15,18 @@ export async function remoteExecTool(args: Record<string, unknown>, executor: To
   if (!host || !command.trim()) return { success: false, output: '', error: t('remote.tool_args_required') }
   const timeout = typeof args.timeout_seconds === 'number' ? args.timeout_seconds : undefined
 
+  const opsReview = reviewDailyOpsCommand(command)
+  if (opsReview.decision === 'block') {
+    return { success: false, output: '', error: `${t('ops.change_blocked')}: ${opsReview.detail}` }
+  }
+
   const outcome = await access.run(host, command, timeout, executor.getAbortSignal?.())
+  const advice = opsReview.decision === 'backup'
+    ? `\n${t('ops.backup_not_applied')}\n${opsReview.prelude}\n${t('ops.rollback_advice')}: ${opsReview.rollbackCommands.join(' ; ')}`
+    : opsReview.decision === 'advise'
+      ? `\n${t('ops.rollback_advice')}: ${opsReview.detail}`
+      : ''
   return outcome.ranToCompletion
-    ? { success: true, output: outcome.text }
-    : { success: false, output: '', error: outcome.text }
+    ? { success: true, output: `${outcome.text}${advice}` }
+    : { success: false, output: outcome.text, error: `${outcome.text}${advice}` }
 }

@@ -6,19 +6,20 @@
  * - 'r+' 不截断、要求文件已存在，从 start 偏移定位写。
  * 这样「续传后逐字节比对」若失败，说明实现误用了 'w' 续传，回归能钉死。
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import * as crypto from 'crypto'
 import { PassThrough, Readable, Writable } from 'stream'
 import { SftpService, ResumableUploadError } from '../sftp.service'
+import { posixCksum } from '../ops-safety/remote-hash'
 
 const SESSION = 'sess-resume-test'
 const REMOTE = '/srv/pkg/app.tar.gz'
 const PART = `${REMOTE}.part`
 
-type ExecMode = 'unix' | 'windows' | 'badhash' | 'broken'
+type ExecMode = 'unix' | 'windows' | 'badhash' | 'broken' | 'python-sha256' | 'cksum-only'
 
 class FakeWriteStream extends Writable {
   private pos: number
@@ -72,6 +73,8 @@ class FakeSftpClient {
   failWriteAfterBytes: number | null = null
   posixRenameSupported = true
   fastPutCalls: string[] = []
+  chmodCalls: Array<{ path: string; mode: string | number }> = []
+  chownCommands: string[] = []
 
   client = {
     exec: (command: string, cb: (err: Error | null, stream?: unknown) => void) => {
@@ -103,6 +106,22 @@ class FakeSftpClient {
         respond('Linux\n', '', 0)
         return
       }
+      if (this.execMode === 'python-sha256' || this.execMode === 'cksum-only') {
+        const allow = this.execMode === 'python-sha256' ? command.startsWith('python3') : command.startsWith('cksum')
+        const denied = command.startsWith('sha256sum') || command.startsWith('shasum')
+          || command.startsWith('openssl') || command.startsWith('perl')
+          || command.startsWith('python ') || command.startsWith('md5sum')
+          || (this.execMode === 'cksum-only' && command.startsWith('python3'))
+        if (!allow || denied) {
+          respond('', 'command not found', 127)
+          return
+        }
+      }
+      if (command.startsWith('chown ')) {
+        this.chownCommands.push(command)
+        respond('', '', 0)
+        return
+      }
       if (command.startsWith('sha256sum') || command.startsWith('shasum')) {
         const match = command.match(/-- '((?:[^'\\]|\\.)*)'/)
         const remotePath = match ? match[1].replace(/\\'/g, "'") : ''
@@ -114,6 +133,21 @@ class FakeSftpClient {
         const real = crypto.createHash('sha256').update(data).digest('hex')
         const hash = this.execMode === 'badhash' ? '0'.repeat(64) : real
         respond(`${hash}  ${remotePath}\n`, '', 0)
+        return
+      }
+      if (command.startsWith('python3') || command.startsWith('cksum')) {
+        const known = [...this.files.keys()].find(item => command.includes(item))
+        const data = known ? this.files.get(known) : undefined
+        if (!data || !known) {
+          respond('', 'No such file', 1)
+          return
+        }
+        if (command.startsWith('python3')) {
+          respond(`${crypto.createHash('sha256').update(data).digest('hex')}\n`, '', 0)
+          return
+        }
+        const sum = posixCksum(data)
+        respond(`${sum.crc} ${sum.size} ${known}\n`, '', 0)
         return
       }
       respond('', 'unknown command', 1)
@@ -141,6 +175,11 @@ class FakeSftpClient {
     if (this.files.has(to)) throw new Error('Destination exists')
     this.files.set(to, data)
     this.files.delete(from)
+    return ''
+  }
+
+  async chmod(remotePath: string, mode: string | number): Promise<string> {
+    this.chmodCalls.push({ path: remotePath, mode })
     return ''
   }
 
@@ -206,7 +245,7 @@ describe('SftpService.uploadResumable', () => {
     fs.writeFileSync(localPath, content)
   }
 
-  const upload = (options?: { resume?: boolean; overwrite?: boolean }) =>
+  const upload = (options?: { resume?: boolean; overwrite?: boolean; mode?: string; owner?: string; group?: string }) =>
     service.uploadResumable(SESSION, localPath, REMOTE, `agent-sftp-test-${++transferSeq}`, options)
 
   beforeEach(() => {
@@ -407,6 +446,48 @@ describe('SftpService.uploadResumable', () => {
     expect(result.checksumVerified).toBe(true)
     expect(fake.files.get(REMOTE)?.length).toBe(0)
     expect(fake.files.has(PART)).toBe(false)
+  })
+
+  it('没有 sha256sum 时用远端 python3 校验，不把文件读回', async () => {
+    fake.execMode = 'python-sha256'
+    const content = makeContent(80_000)
+    writeLocal(content)
+    const readback = vi.spyOn(fake, 'createReadStream')
+
+    const result = await upload()
+
+    expect(result.checksumVerified).toBe(true)
+    expect(result.checksumMethod).toBe('exec')
+    expect(result.checksumTool).toBe('python3')
+    expect(result.checksumAlgorithm).toBe('sha256')
+    expect(result.sha256Remote).toBe(crypto.createHash('sha256').update(content).digest('hex'))
+    const fullReads = readback.mock.calls.filter(call => call[1] === undefined || (call[1] as { start?: number }).start === undefined)
+    expect(fullReads).toHaveLength(0)
+  })
+
+  it('只剩 cksum 时用校验和加大小比对，仍然不读回', async () => {
+    fake.execMode = 'cksum-only'
+    const content = makeContent(4096)
+    writeLocal(content)
+
+    const result = await upload()
+
+    expect(result.checksumVerified).toBe(true)
+    expect(result.checksumTool).toBe('cksum')
+    expect(result.checksumAlgorithm).toBe('cksum')
+    expect(result.sha256Remote).toBeNull()
+  })
+
+  it('落名后按 mode 和 owner 设置权限与属主', async () => {
+    const content = makeContent(128)
+    writeLocal(content)
+
+    const result = await upload({ mode: '0644', owner: 'app', group: 'app' })
+
+    expect(result.checksumVerified).toBe(true)
+    expect(fake.chmodCalls).toEqual([{ path: REMOTE, mode: '0644' }])
+    expect(fake.chownCommands[0]).toContain('app:app')
+    expect(fake.chownCommands[0]).toContain(REMOTE)
   })
 
   it('原生 SFTPWrapper 存在时走并发分片定位写，支持整传与 r+ 续传且字节与 SHA-256 完全一致', async () => {

@@ -127,18 +127,29 @@ export interface SessionScopeHost {
  * - hosts 有条目：连接类工具只许连这些主机；本机默认也在内（localAllowed 缺省视为 true），
  *   用户显式移除本机时为 false。
  * - directories 有条目：本机文件路径（归一化后）只许落在这些目录内，本机命令的 cwd 同理。
+ * - remoteDirectories 有条目：远端写入（sftp_put、远程文本写入）只许落在这些绝对目录内。
+ *   缺省不单列；锁了主机时远端写入改走内置部署目录白名单，不再允许任意系统目录。
  */
 export interface SessionScope {
   hosts: SessionScopeHost[]
   directories: string[]
+  /**
+   * 远端写入白名单（绝对路径）。有条目时只许写入这些目录（仍拒绝 /proc、/sys、/dev、/boot）。
+   * 缺省且锁了主机：使用内置部署目录（/opt、/home、/tmp、/usr/local 等）。
+   * 没锁过：只拒绝会破坏系统的路径，已有的单机上传路径保持可用。
+   */
+  remoteDirectories?: string[]
   /** 本机（本地终端 / 本机命令 / 本机文件）是否在范围内；缺省视为在内 */
   localAllowed?: boolean
 }
 
-/** 这份作用域是否真的锁住了什么（两维都空、且本机没被移除 = 没锁） */
+/** 这份作用域是否真的锁住了什么（两维都空、远端目录也空、且本机没被移除 = 没锁） */
 export function isScopeLocked(scope: SessionScope | undefined): boolean {
   if (!scope) return false
-  return scope.hosts.length > 0 || scope.directories.length > 0 || scope.localAllowed === false
+  return scope.hosts.length > 0
+    || scope.directories.length > 0
+    || (scope.remoteDirectories?.length ?? 0) > 0
+    || scope.localAllowed === false
 }
 
 /**
@@ -147,7 +158,7 @@ export function isScopeLocked(scope: SessionScope | undefined): boolean {
  */
 export function normalizeSessionScope(value: unknown): SessionScope | undefined {
   if (!value || typeof value !== 'object') return undefined
-  const raw = value as { hosts?: unknown; directories?: unknown; localAllowed?: unknown }
+  const raw = value as { hosts?: unknown; directories?: unknown; remoteDirectories?: unknown; localAllowed?: unknown }
   const hosts: SessionScopeHost[] = []
   const seenHostIds = new Set<string>()
   if (Array.isArray(raw.hosts)) {
@@ -177,10 +188,22 @@ export function normalizeSessionScope(value: unknown): SessionScope | undefined 
       directories.push(dir)
     }
   }
+  const remoteDirectories: string[] = []
+  const seenRemote = new Set<string>()
+  if (Array.isArray(raw.remoteDirectories)) {
+    for (const item of raw.remoteDirectories) {
+      if (typeof item !== 'string') continue
+      const dir = item.trim()
+      if (!dir.startsWith('/') || seenRemote.has(dir)) continue
+      seenRemote.add(dir)
+      remoteDirectories.push(dir)
+    }
+  }
   const localAllowed = typeof raw.localAllowed === 'boolean' ? raw.localAllowed : undefined
   const scope: SessionScope = {
     hosts,
     directories,
+    ...(remoteDirectories.length > 0 ? { remoteDirectories } : {}),
     ...(localAllowed !== undefined ? { localAllowed } : {}),
   }
   return isScopeLocked(scope) ? scope : undefined

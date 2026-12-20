@@ -38,6 +38,15 @@ describe('normalizeSessionScope（收规范形）', () => {
     expect(scope?.hosts).toEqual([HOST_A])
     expect(scope?.directories).toEqual(['/data/a', '/data/b'])
   })
+
+  it('远端目录白名单单独也能锁住，相对路径丢掉', () => {
+    const scope = normalizeSessionScope({
+      hosts: [],
+      directories: [],
+      remoteDirectories: ['/opt/app', 'relative', '/opt/app'],
+    })
+    expect(scope?.remoteDirectories).toEqual(['/opt/app'])
+  })
 })
 
 describe('scopeLockOf', () => {

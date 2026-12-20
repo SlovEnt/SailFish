@@ -12,6 +12,14 @@ import { requestLocalNetworkAccessIfDenied } from '../utils/local-network-permis
 import { createLogger } from '../utils/logger'
 import { t } from '../i18n/main-i18n'
 import { downloadDirTree } from './sftp-download-tree'
+import {
+  buildRemoteHashProbes,
+  createPosixCksum,
+  parseCksumOutput,
+  parseHexDigest,
+  type RemoteHashAlgorithm,
+  type RemoteHashTool,
+} from './ops-safety/remote-hash'
 
 const log = createLogger('SFTP')
 
@@ -65,6 +73,12 @@ export interface ResumableUploadOptions {
   resume?: boolean
   /** 落名时目标已存在是否允许覆盖（与工具层的覆盖确认口径一致，动手前已确认过） */
   overwrite?: boolean
+  /** 落名后的权限，八进制字符串（644 / 0755）。不传则不改。 */
+  mode?: string
+  /** 落名后的属主用户名。不传则不改。 */
+  owner?: string
+  /** 落名后的属组，只在给了 owner 时生效。 */
+  group?: string
 }
 
 export interface ResumableUploadResult {
@@ -81,8 +95,12 @@ export interface ResumableUploadResult {
   sha256Local: string | null
   sha256Remote: string | null
   checksumVerified: boolean
-  /** 远程哈希的取得方式：exec = 远程 sha256sum/shasum；readback = SFTP 读回本地计算 */
+  /** 远程哈希的取得方式：exec = 在远端算；readback = SFTP 读回本地计算 */
   checksumMethod?: 'exec' | 'readback'
+  /** exec 时实际用的命令。sha256sum 不可用时会降级，避免把大文件读回来。 */
+  checksumTool?: RemoteHashTool | 'readback'
+  /** 实际比对的算法。不是 sha256 时也会在结果里写明。 */
+  checksumAlgorithm?: RemoteHashAlgorithm
   /** legacy 模式下未做校验的原因（如实标注，不假装校验过） */
   checksumSkippedReason?: string
   /** 半截文件被判定不可续、删掉重传的原因 */
@@ -523,6 +541,7 @@ export class SftpService extends EventEmitter {
           this.clearCancelledTransfer(transferId)
           throw new Error('传输已取消')
         }
+        await this.applyRemoteAttrs(sessionId, remotePath, options)
         progress.status = 'completed'
         progress.percent = 100
         progress.transferredBytes = totalBytes
@@ -612,20 +631,20 @@ export class SftpService extends EventEmitter {
       progress.transferredBytes = totalBytes
       progress.percent = 100
       this.emit('transfer-progress', { ...progress })
-      const remoteHash = await this.remoteSha256(sessionId, tempPath, transferId)
+      const remoteHash = await this.remoteDigest(sessionId, tempPath, localPath, sha256Local, transferId)
       if (!remoteHash) {
         throw new ResumableUploadError(
           'verify',
-          '无法取得远程文件的 SHA-256（exec 与读回计算都失败），未落名',
+          '无法取得远程文件摘要（远端命令与读回计算都失败），未落名',
           { tempPath, totalBytes, sentBytes, resumedFrom, partBytes: totalBytes }
         )
       }
-      if (remoteHash.hash !== sha256Local) {
+      if (!remoteHash.matched) {
         // 内容坏了的 .part 不能留作续传起点，删掉，下次整传
         await this.deleteQuiet(sessionId, tempPath)
         throw new ResumableUploadError(
           'checksum',
-          `SHA-256 校验不一致（本地 ${sha256Local}，远程 ${remoteHash.hash}），文件未落名，半截文件已删除`,
+          `${remoteHash.algorithm} 校验不一致（本地 ${remoteHash.localHash}，远程 ${remoteHash.hash}，工具 ${remoteHash.tool}），文件未落名，半截文件已删除`,
           { tempPath, totalBytes, sentBytes, resumedFrom, partBytes: 0 }
         )
       }
@@ -669,6 +688,7 @@ export class SftpService extends EventEmitter {
         }
       }
 
+      await this.applyRemoteAttrs(sessionId, remotePath, options)
       progress.status = 'completed'
       progress.percent = 100
       progress.transferredBytes = totalBytes
@@ -681,9 +701,11 @@ export class SftpService extends EventEmitter {
         sentBytes,
         resumedFrom,
         sha256Local,
-        sha256Remote: remoteHash.hash,
+        sha256Remote: remoteHash.algorithm === 'sha256' ? remoteHash.hash : null,
         checksumVerified: true,
         checksumMethod: remoteHash.method,
+        checksumTool: remoteHash.tool,
+        checksumAlgorithm: remoteHash.algorithm,
         restartReason,
         renameFallback,
         durationMs: Date.now() - startedAt
@@ -1007,37 +1029,69 @@ export class SftpService extends EventEmitter {
   }
 
   /**
-   * 远程文件全量 SHA-256：优先 exec 跑 sha256sum（无则 shasum -a 256），
-   * 都不行时 SFTP 全量读回本地计算（流量翻倍，只作兜底）。全军覆没返回 null。
+   * 远程文件摘要。优先在远端算 SHA-256（sha256sum / shasum / python / openssl / perl），
+   * 再降级 md5sum 或 cksum+大小。这些都失败才 SFTP 读回本地算 SHA-256。
    */
-  private async remoteSha256(
+  private async remoteDigest(
     sessionId: string,
     remotePath: string,
+    localPath: string,
+    sha256Local: string,
     transferId?: string
-  ): Promise<{ hash: string; method: 'exec' | 'readback' } | null> {
+  ): Promise<{
+    hash: string
+    localHash: string
+    matched: boolean
+    method: 'exec' | 'readback'
+    tool: RemoteHashTool | 'readback'
+    algorithm: RemoteHashAlgorithm
+  } | null> {
     if (transferId && this.isTransferCancelled(transferId)) {
       this.clearCancelledTransfer(transferId)
       throw new ResumableUploadError('cancelled', '传输已取消', {
         tempPath: remotePath, totalBytes: 0, sentBytes: 0, resumedFrom: 0, partBytes: 0
       })
     }
-    const quoted = shellQuote(remotePath)
-    for (const command of [`sha256sum -- ${quoted}`, `shasum -a 256 -- ${quoted}`]) {
+    for (const probe of buildRemoteHashProbes(remotePath)) {
       try {
-        const result = await this.execRemote(sessionId, command, 30 * 60_000)
+        const result = await this.execRemote(sessionId, probe.command, 30 * 60_000)
         if (transferId && this.isTransferCancelled(transferId)) {
           this.clearCancelledTransfer(transferId)
           throw new ResumableUploadError('cancelled', '传输已取消', {
             tempPath: remotePath, totalBytes: 0, sentBytes: 0, resumedFrom: 0, partBytes: 0
           })
         }
-        const match = result.stdout.trim().match(/^([0-9a-fA-F]{64})\b/)
-        if (result.exitCode === 0 && match) {
-          return { hash: match[1].toLowerCase(), method: 'exec' }
+        if (result.exitCode !== 0) continue
+        if (probe.algorithm === 'cksum') {
+          const parsed = parseCksumOutput(result.stdout)
+          if (!parsed) continue
+          const local = await this.hashLocalCksum(localPath, transferId)
+          const hash = `${parsed.crc}:${parsed.size}`
+          return {
+            hash,
+            localHash: `${local.crc}:${local.size}`,
+            matched: parsed.crc === String(local.crc) && parsed.size === local.size,
+            method: 'exec',
+            tool: probe.tool,
+            algorithm: 'cksum',
+          }
+        }
+        const length = probe.algorithm === 'sha256' ? 64 : 32
+        const hash = parseHexDigest(result.stdout, length)
+        if (!hash) continue
+        const localHash = probe.algorithm === 'sha256'
+          ? sha256Local
+          : await this.hashLocalMd5(localPath, transferId)
+        return {
+          hash,
+          localHash,
+          matched: hash === localHash,
+          method: 'exec',
+          tool: probe.tool,
+          algorithm: probe.algorithm,
         }
       } catch (err) {
         if (err instanceof ResumableUploadError) throw err
-        // 换下一条命令/兜底
       }
     }
     try {
@@ -1066,10 +1120,79 @@ export class SftpService extends EventEmitter {
         sink.on('finish', resolve)
         readStream.pipe(sink)
       })
-      return { hash: hash.digest('hex'), method: 'readback' }
+      const digest = hash.digest('hex')
+      return {
+        hash: digest,
+        localHash: sha256Local,
+        matched: digest === sha256Local,
+        method: 'readback',
+        tool: 'readback',
+        algorithm: 'sha256',
+      }
     } catch (err) {
       if (err instanceof ResumableUploadError) throw err
       return null
+    }
+  }
+
+  private async hashLocalMd5(localPath: string, transferId?: string): Promise<string> {
+    const hash = crypto.createHash('md5')
+    const stream = fs.createReadStream(localPath)
+    for await (const chunk of stream) {
+      if (transferId && this.isTransferCancelled(transferId)) {
+        stream.destroy()
+        throw new ResumableUploadError('cancelled', '传输已取消', {
+          tempPath: localPath, totalBytes: 0, sentBytes: 0, resumedFrom: 0, partBytes: 0
+        })
+      }
+      hash.update(chunk as Buffer)
+    }
+    return hash.digest('hex')
+  }
+
+  private async hashLocalCksum(localPath: string, transferId?: string): Promise<{ crc: number; size: number }> {
+    const hasher = createPosixCksum()
+    const stream = fs.createReadStream(localPath)
+    for await (const chunk of stream) {
+      if (transferId && this.isTransferCancelled(transferId)) {
+        stream.destroy()
+        throw new ResumableUploadError('cancelled', '传输已取消', {
+          tempPath: localPath, totalBytes: 0, sentBytes: 0, resumedFrom: 0, partBytes: 0
+        })
+      }
+      hasher.update(chunk as Buffer)
+    }
+    return hasher.digest()
+  }
+
+  /** 落名之后按调用方要求改权限和属主。失败时文件已经在目标路径上。 */
+  private async applyRemoteAttrs(
+    sessionId: string,
+    remotePath: string,
+    options: ResumableUploadOptions
+  ): Promise<void> {
+    const mode = typeof options.mode === 'string' ? options.mode.trim() : ''
+    const owner = typeof options.owner === 'string' ? options.owner.trim() : ''
+    const group = typeof options.group === 'string' ? options.group.trim() : ''
+    if (mode) {
+      if (!/^0?[0-7]{3,4}$/.test(mode)) {
+        throw new Error(`权限格式无效: ${mode}（需要八进制，如 644 或 0755）。文件已在 ${remotePath}`)
+      }
+      await this.chmod(sessionId, remotePath, mode)
+    }
+    if (owner || group) {
+      if (!owner || !/^[A-Za-z_][A-Za-z0-9_-]{0,31}$/.test(owner)) {
+        throw new Error(`属主用户名无效: ${owner || '(空)'}。文件已在 ${remotePath}`)
+      }
+      if (group && !/^[A-Za-z_][A-Za-z0-9_-]{0,31}$/.test(group)) {
+        throw new Error(`属组名无效: ${group}。文件已在 ${remotePath}`)
+      }
+      const spec = group ? `${owner}:${group}` : owner
+      const result = await this.execRemote(sessionId, `chown ${spec} ${shellQuote(remotePath)}`, 60_000)
+      if (result.exitCode !== 0) {
+        const detail = (result.stderr || result.stdout || 'chown 失败').trim()
+        throw new Error(`设置属主失败: ${detail}。文件已在 ${remotePath}`)
+      }
     }
   }
 

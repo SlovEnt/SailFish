@@ -14,6 +14,11 @@
  * hosts 与 scriptRef，经 SshService.execOnHost / execRemote 做非交互采集，
  * 把逐台输出整形成 CollectResult.data。命令准入由 GuardedExecutor 在
  * collect 之前完成，本接口不自己过滤命令。
+ *
+ * 本地采集器形态（路线 B，inspection-collector-executor.ts）：条目以
+ * collector 字段绑定包内登记的整轮流水线，由 CollectorExecutor 在本机
+ * 整轮跑一次、产物按条目回填；CollectorAwareExecutor 按条目形态在
+ * 采集器与逐项执行器之间分发，服务层装配在 GuardedExecutor 之内。
  */
 import type { InspectionItem } from './inspection-items'
 import type { GuardRequest } from './inspection-guard'
@@ -21,6 +26,18 @@ import type { GuardRequest } from './inspection-guard'
 export interface CollectContext {
   runId: string
   item: InspectionItem
+  /**
+   * 本轮（定点补巡时为本次补巡批次）的条目清单：整轮型执行器（本地
+   * 采集器）据此算出与本项绑定同一采集器的条目全集，整轮只跑一次；
+   * 逐项型执行器忽略。引擎缺省提供，执行器单独被调用时可缺省。
+   */
+  runItems?: InspectionItem[]
+}
+
+/** 单项采集超时覆盖（整轮型执行器用）：未给的项沿用引擎默认口径。 */
+export interface CollectTimeoutOverrides {
+  softTimeoutMs?: number
+  hardTimeoutMs?: number
 }
 
 /** 采集到的数据：逐台（键=IP，执行端判定条目用空对象）→ 字段名 → 字段值。 */
@@ -73,6 +90,12 @@ export interface InspectionExecutor {
    * 任一 block/needs-human 即不调 collect。
    */
   planCommands?(ctx: CollectContext): GuardRequest[] | undefined
+  /**
+   * 本项采集的软/硬超时覆盖：整轮型执行器（本地采集器整轮预算以分钟
+   * 计）按自身预算申报，引擎据此赛跑与记软超时，不套单项默认口径；
+   * 返回 undefined = 用引擎默认（软 20 秒 / 硬 90 秒）。
+   */
+  collectTimeoutsFor?(ctx: CollectContext): CollectTimeoutOverrides | undefined
 }
 
 /** 桩行为：按条目 id 编程，联调与单测共用。 */

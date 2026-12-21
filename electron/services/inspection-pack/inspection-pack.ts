@@ -30,6 +30,23 @@ export interface PackageHost {
   os?: string
 }
 
+/**
+ * 包内本地采集器登记（路线 B）：整轮在本机跑一次的流水线脚本（如
+ * collect_ksmm.py），不是逐台下发。collectors 是它的登记面：
+ * 入口/配套脚本按 scripts 清单同口径登记哈希 +正文全文扫描；
+ * commands 是采集器整轮将下发到各主机的命令串全集，运行前整批预告
+ * 守卫逐条过检，任一条不过整批不跑。条目在 items.yaml 以 collector
+ * 字段引用本表的键。
+ */
+export interface PackageCollectorDef {
+  /** 入口脚本名（包内 scripts/ 下，须在 scripts 清单登记）。 */
+  script: string
+  /** 配套脚本名（判定器等）：与入口同批登记 +全文扫描，runner 只拉起入口。 */
+  extraScripts?: string[]
+  /** 整轮下发到各主机的命令串全集（预告守卫用，逐条过只读判定）。 */
+  commands: string[]
+}
+
 /** package.yaml 解析后的清单。parts 为五部分各自版本（可选，存在时逐项校验格式）。 */
 export interface PackageManifest {
   name: string
@@ -46,6 +63,8 @@ export interface PackageManifest {
    * 字段缺失 = 脚本待收编，守卫无从核验、同样 block（script-registry-absent），不凭条目引用放行。
    */
   scripts?: Record<string, string>
+  /** 本地采集器登记表（collectors 清单）：采集器名 → 定义（路线 B）。字段缺失 = 本包无采集器。 */
+  collectors?: Record<string, PackageCollectorDef>
   /** 本版入库的 SVN 修订号，只作溯源、不参与版本比较。 */
   svnRevision?: number
   /** 清单所在目录相对包根的路径（索引条目才有；package.yaml 本身不写）。 */
@@ -131,6 +150,16 @@ export function serializePackageManifest(manifest: PackageManifest): string {
   if (manifest.ipRanges.length > 0) doc.ip_ranges = manifest.ipRanges
   if (manifest.parts && Object.keys(manifest.parts).length > 0) doc.parts = manifest.parts
   if (manifest.scripts && Object.keys(manifest.scripts).length > 0) doc.scripts = manifest.scripts
+  if (manifest.collectors && Object.keys(manifest.collectors).length > 0) {
+    const cols: Record<string, unknown> = {}
+    for (const [k, def] of Object.entries(manifest.collectors)) {
+      const entry: Record<string, unknown> = { script: def.script }
+      if (def.extraScripts && def.extraScripts.length > 0) entry.extraScripts = def.extraScripts
+      entry.commands = def.commands
+      cols[k] = entry
+    }
+    doc.collectors = cols
+  }
   return yamlDump(doc)
 }
 
@@ -459,6 +488,72 @@ function validateManifestObject(
     }
   }
 
+  let collectors: Record<string, PackageCollectorDef> | undefined
+  if (raw.collectors !== undefined && raw.collectors !== null) {
+    if (!isRecord(raw.collectors)) {
+      issues.push({ path: `${basePath}.collectors`, code: 'invalid-type', message: 'collectors（本地采集器登记表）必须是对象（采集器名→定义）' })
+    } else {
+      collectors = {}
+      for (const [k, v] of Object.entries(raw.collectors)) {
+        const cp = `${basePath}.collectors.${k}`
+        if (!isRecord(v)) {
+          issues.push({ path: cp, code: 'invalid-type', message: `采集器 ${k} 必须是对象（script/commands）` })
+          continue
+        }
+        let ok = true
+        let script = ''
+        if (typeof v.script !== 'string' || !v.script.trim()) {
+          issues.push({ path: `${cp}.script`, code: 'missing-field', message: `采集器 ${k} 缺少 script（入口脚本名）` })
+          ok = false
+        } else script = v.script.trim()
+        const commands: string[] = []
+        if (v.commands !== undefined && v.commands !== null) {
+          if (!Array.isArray(v.commands)) {
+            issues.push({ path: `${cp}.commands`, code: 'invalid-type', message: `采集器 ${k} 的 commands 必须是命令字符串数组` })
+            ok = false
+          } else {
+            v.commands.forEach((c, i) => {
+              if (typeof c === 'string' && c.trim()) commands.push(c.trim())
+              else {
+                issues.push({
+                  path: `${cp}.commands[${i}]`,
+                  code: 'invalid-type',
+                  message: `采集器 ${k} 的 commands[${i}] 必须是非空字符串（下发到主机的命令串）`
+                })
+                ok = false
+              }
+            })
+          }
+        }
+        let extraScripts: string[] | undefined
+        if (v.extraScripts !== undefined && v.extraScripts !== null) {
+          if (!Array.isArray(v.extraScripts)) {
+            issues.push({ path: `${cp}.extraScripts`, code: 'invalid-type', message: `采集器 ${k} 的 extraScripts 必须是脚本名字符串数组` })
+            ok = false
+          } else {
+            extraScripts = []
+            v.extraScripts.forEach((s, i) => {
+              if (typeof s === 'string' && s.trim()) extraScripts!.push(s.trim())
+              else {
+                issues.push({
+                  path: `${cp}.extraScripts[${i}]`,
+                  code: 'invalid-type',
+                  message: `采集器 ${k} 的 extraScripts[${i}] 必须是非空字符串（配套脚本名）`
+                })
+                ok = false
+              }
+            })
+          }
+        }
+        if (ok) {
+          const def: PackageCollectorDef = { script, commands }
+          if (extraScripts && extraScripts.length > 0) def.extraScripts = extraScripts
+          collectors[k] = def
+        }
+      }
+    }
+  }
+
   let svnRevision: number | undefined
   if (raw.svnRevision !== undefined && raw.svnRevision !== null) {
     if (typeof raw.svnRevision === 'number' && Number.isInteger(raw.svnRevision) && raw.svnRevision >= 0)
@@ -482,6 +577,7 @@ function validateManifestObject(
   const manifest: PackageManifest = { name, aliases, group, version, hosts, ipRanges }
   if (parts && Object.keys(parts).length > 0) manifest.parts = parts
   if (scripts && Object.keys(scripts).length > 0) manifest.scripts = scripts
+  if (collectors && Object.keys(collectors).length > 0) manifest.collectors = collectors
   if (svnRevision !== undefined) manifest.svnRevision = svnRevision
   if (path !== undefined) manifest.path = path
   return { manifest, issues }

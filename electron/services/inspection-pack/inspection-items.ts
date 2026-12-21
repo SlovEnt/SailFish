@@ -56,6 +56,12 @@ export interface InspectionItem {
   rulesRef?: string
   /** 脚本引用（包内脚本名或采集说明文本）。 */
   scriptRef: string
+  /**
+   * 本地采集器名（package.yaml collectors 登记键，路线 B）：本项不逐台
+   * 下发命令/脚本，由整轮在本机跑一次的采集器流水线采集、产物按条目
+   * 回填。缺省 = 命令/包内脚本形态（按 scriptRef 判定）。
+   */
+  collector?: string
   /** 风险定级（纯只读/提权只读，设计 5.4）。 */
   riskLevel?: string
   /** 基线与定级文本（自 01-巡检项.md 对应条目抽取，md 缺失/未命中时不填）。 */
@@ -275,6 +281,17 @@ export function parsePackageItems(itemsYamlText: string, itemsMdText?: string): 
     if (!scriptRef)
       fail(`${base}.scriptRef`, 'missing-field', `巡检项 ${id || base} 缺少 scriptRef（脚本引用）`)
 
+    let collector: string | undefined
+    if (raw.collector !== undefined && raw.collector !== null) {
+      if (typeof raw.collector === 'string' && raw.collector.trim()) collector = raw.collector.trim()
+      else
+        fail(
+          `${base}.collector`,
+          'invalid-type',
+          `巡检项 ${id || base} 的 collector 必须是采集器名字符串（package.yaml collectors 的登记键）`
+        )
+    }
+
     if (!ok) return
     seenIds.add(id)
     const item: InspectionItem = {
@@ -289,6 +306,7 @@ export function parsePackageItems(itemsYamlText: string, itemsMdText?: string): 
       scriptRef
     }
     if (joinGroup) item.joinGroup = joinGroup
+    if (collector) item.collector = collector
     const joinRule = parseJoinRule(raw.joinRule, base, issues)
     if (joinRule) item.joinRule = joinRule
     if (typeof raw.rulesRef === 'string' && raw.rulesRef.trim()) item.rulesRef = raw.rulesRef.trim()

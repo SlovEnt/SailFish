@@ -33,6 +33,7 @@ import {
   type DiscoveryQuery,
   type DiscoveryResult,
   type PackageChangeProposal,
+  type PackageCollectorDef,
   type PackageIndex,
   type PackageManifest,
   type PackageRegistration,
@@ -76,6 +77,13 @@ import { StubExecutor, type StubBehavior, type InspectionExecutor } from './insp
 import { GuardedExecutor } from './inspection-guarded-executor'
 import type { GuardContext } from './inspection-guard'
 import { SshInspectionExecutor, type InspectionHostExec } from './ssh-inspection-executor'
+import {
+  CollectorAwareExecutor,
+  CollectorExecutor,
+  LocalCollectorRunner,
+  type CollectorRunner,
+  type ResolvedCollector
+} from './inspection-collector-executor'
 import type { AlertTransport, InspectionAlertChannelConfig } from './inspection-alert-transport'
 import { parseAuditLog, type CommandAuditRecord } from './inspection-audit'
 import {
@@ -156,6 +164,14 @@ export interface InspectionPackServiceOptions {
   /** 单条远程命令超时（毫秒），交给 SSH 执行器。 */
   sshCommandTimeoutMs?: number
   /**
+   * 本地采集器进程口（路线 B）：缺省 LocalCollectorRunner 真跑包内
+   * 采集器；单测注入替身。采集器定义取 package.yaml 的 collectors
+   * 登记，随守卫上下文在每轮发起前按目标包刷新。
+   */
+  collectorRunner?: CollectorRunner
+  /** 本地采集器整轮预算（毫秒），缺省 10 分钟。 */
+  collectorTimeoutMs?: number
+  /**
    * 真实告警通道。不传则只落本地 outbox。通道开关在 alerts/channel.json，
    * 默认 local，即使注入了也不外发，直到设置页改成 im / webhook。
    */
@@ -228,6 +244,15 @@ export class InspectionPackService {
   private guardPackageContext: Partial<GuardContext> = {}
   /** 当前轮次的包目录，供 SSH 执行器读取包内脚本正文。 */
   private packageScriptDir: string | null = null
+  /**
+   * 当前包的采集器登记面（路线 B）：与 guardPackageContext 在同一
+   * 刷新点（refreshGuardContext）按目标包更新，CollectorExecutor
+   * 经 resolveCollector 按名取用。并发多包轮次的限制同守卫上下文。
+   */
+  private collectorPackageContext: {
+    packageDir: string
+    collectors: Record<string, PackageCollectorDef>
+  } | null = null
   /** 终态落盘（含真实通道）完成后，报告和待发队列才稳定可读。 */
   private finalizeChain: Promise<void> = Promise.resolve()
 
@@ -251,13 +276,23 @@ export class InspectionPackService {
     this.packagesRoot = options.packagesRoot
     this.sourceRoot = options.sourceRoot
     const useStub = options.useStubExecutor === true || options.stubBehaviors !== undefined
-    const inner: InspectionExecutor = useStub
+    const baseInner: InspectionExecutor = useStub
       ? new StubExecutor({ behaviors: options.stubBehaviors ?? {} })
       : new SshInspectionExecutor({
           runner: options.sshRunner ?? disconnectedHostExec,
           readScript: name => this.readPackageScriptSync(name),
           commandTimeoutMs: options.sshCommandTimeoutMs
         })
+    // 路线 B：collector 条目由本地采集器执行器整轮跑，其余条目走
+    // 逐项执行器，分发包在守卫之内（预告/超时申报都经守卫透传）。
+    const collectorExecutor = new CollectorExecutor({
+      runner:
+        options.collectorRunner ??
+        new LocalCollectorRunner({ timeoutMs: options.collectorTimeoutMs }),
+      timeoutMs: options.collectorTimeoutMs,
+      resolveCollector: name => this.resolveCollector(name)
+    })
+    const inner: InspectionExecutor = new CollectorAwareExecutor(baseInner, collectorExecutor)
     this.runEngine = new InspectionEngine(
       new GuardedExecutor(inner, {
         contextFor: () => this.guardPackageContext,
@@ -288,6 +323,25 @@ export class InspectionPackService {
         .then(() => undefined)
         .catch(() => undefined)
     })
+  }
+
+  /**
+   * 按名解析当前包的采集器（CollectorExecutor 注入点）：登记面未刷新
+   * 或包内无此采集器返回 null，执行器据此转待授权显形。
+   */
+  private resolveCollector(name: string): ResolvedCollector | null {
+    const ctx = this.collectorPackageContext
+    if (!ctx) return null
+    const def = ctx.collectors[name]
+    if (!def) return null
+    return {
+      name,
+      script: def.script,
+      extraScripts: def.extraScripts ?? [],
+      commands: def.commands,
+      scriptPath: path.join(ctx.packageDir, 'scripts', def.script),
+      packageDir: ctx.packageDir
+    }
   }
 
   private readPackageScriptSync(scriptName: string): string | null {
@@ -592,6 +646,11 @@ export class InspectionPackService {
     const next: Partial<GuardContext> = { packageName }
     const pkgDir = path.join(this.packagesRoot, manifest.path ?? packageName)
     this.packageScriptDir = pkgDir
+    // 采集器登记面与守卫上下文同一刷新点更新（路线 B）。
+    this.collectorPackageContext = {
+      packageDir: pkgDir,
+      collectors: manifest.collectors ?? {}
+    }
     if (manifest.scripts) {
       next.packageScripts = { ...manifest.scripts }
       const actual: Record<string, string> = {}

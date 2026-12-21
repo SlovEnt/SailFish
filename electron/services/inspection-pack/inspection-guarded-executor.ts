@@ -21,7 +21,12 @@
  * planCommands 应逐条返回将要下发的命令原文，守卫与审计即按本棒形态
  * 生效，引擎与服务层不用再改。
  */
-import type { CollectContext, CollectResult, InspectionExecutor } from './inspection-executor'
+import type {
+  CollectContext,
+  CollectResult,
+  CollectTimeoutOverrides,
+  InspectionExecutor
+} from './inspection-executor'
 import {
   evaluateGuard,
   sandboxDirForRun,
@@ -64,6 +69,11 @@ export class GuardedExecutor implements InspectionExecutor {
     this.contextFor = options.contextFor
     this.audit = options.audit
     this.readScript = options.readScript
+  }
+
+  /** 超时覆盖透传内层（守卫是透明中间层，不改采集时限口径）。 */
+  collectTimeoutsFor(ctx: CollectContext): CollectTimeoutOverrides | undefined {
+    return this.inner.collectTimeoutsFor?.(ctx)
   }
 
   private buildContext(ctx: CollectContext): GuardContext {

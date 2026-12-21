@@ -27,7 +27,12 @@ import {
   type InspectionItem,
   type InspectionPlanId
 } from './inspection-items'
-import type { CollectResult, CollectedPayload, InspectionExecutor } from './inspection-executor'
+import type {
+  CollectContext,
+  CollectResult,
+  CollectedPayload,
+  InspectionExecutor
+} from './inspection-executor'
 
 export interface InspectionEngineOptions {
   /** 独立并发上限（设计 8.1 口径 6）。 */
@@ -213,6 +218,8 @@ type CollectOutcome =
       summary?: string
       detail?: string
       softTimedOut: boolean
+      /** 本项实际生效的软超时（执行器申报覆盖时为覆盖值，软超时标注文案用）。 */
+      softTimeoutMs: number
     }
   | { kind: 'not-inspected'; reason: InspectionNotInspectedReason; detail: string }
 
@@ -419,7 +426,9 @@ export class InspectionEngine {
         const startedAt = Date.now()
         for (const m of members)
           this.setItem(run, itemRunById.get(m.id)!, { status: 'running', startedAt })
-        const outcomes = await Promise.all(members.map(m => this.collectOne(run, m, semaphore)))
+        const outcomes = await Promise.all(
+          members.map(m => this.collectOne(run, m, semaphore, sources))
+        )
         const finishedAt = Date.now()
         const newPayloads = new Map<string, CollectedPayload>()
         members.forEach((m, idx) => {
@@ -523,8 +532,15 @@ export class InspectionEngine {
   private async collectOne(
     run: InspectionRun,
     item: InspectionItem,
-    semaphore: Semaphore
+    semaphore: Semaphore,
+    runItems?: InspectionItem[]
   ): Promise<CollectOutcome> {
+    const ctx: CollectContext = { runId: run.id, item, runItems }
+    // 超时口径：执行器可按条目申报覆盖（整轮型执行器整轮预算以分钟计，
+    // 不套单项默认软/硬超时）；未申报沿用引擎默认。
+    const overrides = this.executor.collectTimeoutsFor?.(ctx)
+    const softTimeoutMs = overrides?.softTimeoutMs ?? this.options.softTimeoutMs
+    const hardTimeoutMs = overrides?.hardTimeoutMs ?? this.options.hardTimeoutMs
     // 软超时只计实际采集耗时（信号量排队不算条目自己的账）：每次真正调
     // 执行器时起算，返回时比对；超软超时在 outcome 里标注。
     let softTimedOut = false
@@ -533,13 +549,13 @@ export class InspectionEngine {
       let timer: ReturnType<typeof setTimeout> | undefined
       const timeout = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(
-          () => reject(new Error(`__hard_timeout__:${this.options.hardTimeoutMs}`)),
-          this.options.hardTimeoutMs
+          () => reject(new Error(`__hard_timeout__:${hardTimeoutMs}`)),
+          hardTimeoutMs
         )
       })
       try {
-        const result = await Promise.race([this.executor.collect({ runId: run.id, item }), timeout])
-        if (Date.now() - collectStartedAt > this.options.softTimeoutMs) softTimedOut = true
+        const result = await Promise.race([this.executor.collect(ctx), timeout])
+        if (Date.now() - collectStartedAt > softTimeoutMs) softTimedOut = true
         return result
       } finally {
         if (timer) clearTimeout(timer)
@@ -591,7 +607,8 @@ export class InspectionEngine {
         verdict: result.verdict,
         summary: result.summary,
         detail: result.detail,
-        softTimedOut
+        softTimedOut,
+        softTimeoutMs
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
@@ -599,7 +616,7 @@ export class InspectionEngine {
         return {
           kind: 'not-inspected',
           reason: 'timeout',
-          detail: `单项硬超时熔断（${Math.round(this.options.hardTimeoutMs / 1000)} 秒），跳过不拖整轮`
+          detail: `单项硬超时熔断（${Math.round(hardTimeoutMs / 1000)} 秒），跳过不拖整轮`
         }
       }
       return { kind: 'not-inspected', reason: 'executor-error', detail: `采集失败：${message}` }
@@ -775,7 +792,7 @@ export class InspectionEngine {
           const ir = itemRunById.get(item.id)!
           const startedAt = Date.now()
           this.setItem(run, ir, { status: 'running', startedAt })
-          const outcome = await this.collectOne(run, item, semaphore)
+          const outcome = await this.collectOne(run, item, semaphore, selected)
           const finishedAt = Date.now()
           if (outcome.kind === 'not-inspected') {
             this.setItem(run, ir, {
@@ -787,7 +804,7 @@ export class InspectionEngine {
             })
           } else {
             const softNote = outcome.softTimedOut
-              ? `（超软超时 ${Math.round(this.options.softTimeoutMs / 1000)} 秒，记异常）`
+              ? `（超软超时 ${Math.round(outcome.softTimeoutMs / 1000)} 秒，记异常）`
               : ''
             const abnormal = outcome.verdict === 'abnormal' || outcome.softTimedOut
             this.setItem(run, ir, {
@@ -807,7 +824,7 @@ export class InspectionEngine {
         for (const m of unit.members)
           this.setItem(run, itemRunById.get(m.id)!, { status: 'running', startedAt })
         const outcomes = await Promise.all(
-          unit.members.map(m => this.collectOne(run, m, semaphore))
+          unit.members.map(m => this.collectOne(run, m, semaphore, selected))
         )
         const finishedAt = Date.now()
         const payloads = new Map<string, CollectedPayload>()

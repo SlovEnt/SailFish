@@ -42,6 +42,9 @@ describe('日常运维变更护栏', () => {
     expect(wrapped).toContain('sailfish-prechange-backup')
     expect(wrapped).toContain('cp -a --')
     expect(wrapped).toContain('sailfish-rollback')
+    // 必须包进子 shell：裸 exit 在交互终端里会退出登录 shell、断开 SSH（2026-12-22 实测回归）
+    expect(wrapped.startsWith('( ')).toBe(true)
+    expect(wrapped.endsWith(' )')).toBe(true)
     expect(wrapWithBackup(wrapped, review)).toBe(wrapped)
   })
 

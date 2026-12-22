@@ -164,11 +164,13 @@ export function reviewDailyOpsCommand(command: string, now = new Date()): DailyC
   }
 }
 
-/** 把备份前置到原命令上。原命令放在花括号里，失败时打印回退命令。 */
+/** 把备份前置到原命令上。原命令放在花括号里，失败时打印回退命令。
+ * 整体包进子 shell 执行：exit 只退出子 shell、子 shell 退出码即原命令退出码；
+ * 若裸用 exit，在交互终端窗格里执行会把登录 shell 一并退出、SSH 随之断开（2026-12-22 实测）。 */
 export function wrapWithBackup(command: string, review: DailyChangeReview): string {
   if (!review.prelude) return command
   if (command.includes('sailfish-prechange-backup')) return command
-  return `${review.prelude}; { ${command}; }; _sf_ec=$?; if [ "$_sf_ec" -ne 0 ]; then echo ${shellQuote(`sailfish-rollback: ${review.rollbackCommands.join(' ; ')}`)}; fi; exit $_sf_ec`
+  return `( ${review.prelude}; { ${command}; }; _sf_ec=$?; if [ "$_sf_ec" -ne 0 ]; then echo ${shellQuote(`sailfish-rollback: ${review.rollbackCommands.join(' ; ')}`)}; fi; exit $_sf_ec )`
 }
 
 function buildPrelude(files: string[], backupPaths: string[]): string {

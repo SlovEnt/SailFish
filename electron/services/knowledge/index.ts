@@ -114,6 +114,7 @@ export interface ConversationSearchResult extends RecalledConversation {
  * 0.02 表示至少在一个通道排名靠前，或在两个通道都有匹配
  */
 import { MIN_RRF_SCORE, AUTO_RECALL_LIMIT, AUTO_RECALL_SIMILARITY } from './recall-params'
+import { RecallTime, recallTimeLabel } from './recall-time'
 import {
   CARD_SIMILARITY,
   EXCERPT_CHARS,
@@ -1283,10 +1284,12 @@ export class KnowledgeService extends EventEmitter {
     // 本地向量搜索
     if (this.settings.embeddingMode === 'local') {
       const queryEmbedding = await this.embeddingService.embedSingle(query)
+      const time = new RecallTime(query, this.documentsIndex)
       const localResults = await this.vectorStorage.hybridSearch(
         query,
         queryEmbedding,
-        searchOptions
+        searchOptions,
+        time
       )
       results.push(...localResults)
     }
@@ -1301,7 +1304,6 @@ export class KnowledgeService extends EventEmitter {
       }
     }
 
-    // 去重（按内容相似度）
     results = this.deduplicateResults(results)
 
     // 重排序
@@ -1369,23 +1371,25 @@ export class KnowledgeService extends EventEmitter {
     })
   }
 
-  /**
-   * 结果去重
-   */
+  /** 文件按出处和完整片段去重；主机记忆、对话等仍按原有前缀规则去重。 */
   private deduplicateResults(results: SearchResult[]): SearchResult[] {
-    const seen = new Set<string>()
-    const unique: SearchResult[] = []
-
-    for (const result of results) {
-      // 使用内容的前 100 个字符作为去重键
-      const key = result.content.slice(0, 100).trim()
-      if (!seen.has(key)) {
-        seen.add(key)
-        unique.push(result)
+    const byDocument = new Map<string, Set<string>>()
+    const otherPrefixes = new Set<string>()
+    return results.filter(result => {
+      const doc = result.source === 'local' ? this.documentsIndex.get(result.docId) : undefined
+      if (doc && isLibraryFileType(doc.fileType)) {
+        const text = result.content.trim()
+        const seen = byDocument.get(doc.id)
+        if (seen?.has(text)) return false
+        if (seen) seen.add(text)
+        else byDocument.set(doc.id, new Set([text]))
+        return true
       }
-    }
-
-    return unique
+      const prefix = result.content.slice(0, 100).trim()
+      if (otherPrefixes.has(prefix)) return false
+      otherPrefixes.add(prefix)
+      return true
+    })
   }
 
   /**
@@ -1580,25 +1584,26 @@ export class KnowledgeService extends EventEmitter {
   ): Promise<string> {
     const folder = options?.pathPrefix || ''
     const scoped = new Map(this.libraryDocs(folder).map(doc => [doc.id, doc]))
+    const time = new RecallTime(query, scoped)
     const embedding = await this.embeddingService.embedSingle(query)
 
-    const cardHits = this.cardVectors.search(embedding, MAX_IMPRESSIONS * 2)
-      .filter(hit => hit.score >= CARD_SIMILARITY && scoped.has(hit.docId))
+    const cardHits = time.order(this.cardVectors.search(embedding, MAX_IMPRESSIONS * 2)
+      .filter(hit => hit.score >= CARD_SIMILARITY && scoped.has(hit.docId)))
       .slice(0, MAX_IMPRESSIONS)
 
     const nameHits = (await this.vectorStorage.searchNames(embedding))
       .filter(hit => hit.score >= NAME_SIMILARITY)
-    const pickedNames = pickCatalogNameHits(nameHits, folder)
+    const pickedNames = pickCatalogNameHits(nameHits, folder, time)
     const cardIds = cardHits.map(hit => hit.docId).filter(id => !pickedNames.fileIds.includes(id))
 
     const rawKeyword = await this.vectorStorage.keywordSearch(query, 30, { hostId: options?.hostId })
-    const keyword: { docId: string; score: number; excerpt: string }[] = bestKeywordPerDoc(
+    const keyword = time.order(bestKeywordPerDoc(
       rawKeyword
         .filter(hit => scoped.has(hit.docId))
         .map(hit => ({ docId: hit.docId, score: hit.score, excerpt: hit.content })),
       MIN_KEYWORD_SCORE,
-      MAX_KEYWORD_DOCS
-    )
+      rawKeyword.length
+    )).slice(0, MAX_KEYWORD_DOCS)
 
     const fused = fuseByDocument([...pickedNames.fileIds, ...cardIds], keyword)
     const docs = new Map([...scoped.values()].map(doc => [doc.id, this.impressionDoc(doc)]))
@@ -1608,7 +1613,7 @@ export class KnowledgeService extends EventEmitter {
       limit: AUTO_RECALL_LIMIT,
       similarity: AUTO_RECALL_SIMILARITY,
       hostId: options?.hostId,
-    })
+    }, time)
     const excerpts: { docId: string; text: string }[] = []
     for (const hit of hybrid) {
       if (!scoped.has(hit.docId) || hit.score < MIN_RRF_SCORE) continue
@@ -1643,7 +1648,9 @@ export class KnowledgeService extends EventEmitter {
 
     this.noteCardTouches(fused.map(hit => hit.docId))
 
-    const body = renderLibraryRecall({ fused, docs, excerpts, folders: pickedNames.folders })
+    const body = renderLibraryRecall({
+      fused: time.preferTarget(fused), docs, excerpts, folders: pickedNames.folders, time,
+    })
     const parts: string[] = []
     if (body) parts.push(body)
     if (memoryParts.length > 0) parts.push(memoryParts.join('\n'))
@@ -1727,7 +1734,8 @@ export class KnowledgeService extends EventEmitter {
       if (doc && isLibraryFileType(doc.fileType) && !inFolder(doc.folder || '', options?.pathPrefix || '')) {
         continue
       }
-      const header = `### ${result.metadata.filename}`
+      const label = recallTimeLabel(doc)
+      const header = `### ${result.metadata.filename}${label ? ` · ${label}` : ''}`
       const room = RECALL_CHAR_BUDGET - used - header.length - 2
       if (room < 80) break
       const text = capChunkText(this.sanitizeText(result.content), Math.min(room, EXCERPT_CHARS))
